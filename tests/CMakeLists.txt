@@ -309,8 +309,11 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
     if(NOT HKDFGUARD_FUZZ_SEEDS_RESULT EQUAL 0)
         message(FATAL_ERROR "tests/fuzz/Make-AbiSeeds.ps1 failed")
     endif()
-    # Reconfigure, and so regenerate the seeds, when the script changes.
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/Make-AbiSeeds.ps1)
+    # Reconfigure, and so regenerate the seeds, when the script or the
+    # encrypt and decrypt vectors it reads change.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/Make-AbiSeeds.ps1
+        ${CMAKE_CURRENT_SOURCE_DIR}/../docs/specs/aead-sessions-v1-vectors.json)
 
     # One C ABI target. Its ctest run (fuzz/RunSmoke.cmake) starts from a
     # fresh corpus: every seed once, then up to `runs` inputs in all, or
@@ -340,6 +343,13 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
     hkdfguard_add_abi_fuzzer(fuzz_open_file 3000 240)
     hkdfguard_add_abi_fuzzer(fuzz_string_bounds 2000 240)
     hkdfguard_add_abi_fuzzer(fuzz_api_threads 200 240)
+    # Encrypt and decrypt (spec docs/specs/aead-sessions-v1.md 11.4; fuzz/fuzz_aead.h).
+    hkdfguard_add_abi_fuzzer(fuzz_decrypt 5000 240)
+    hkdfguard_add_abi_fuzzer(fuzz_encrypt_round_trip 3000 240)
+    hkdfguard_add_abi_fuzzer(fuzz_aead_threads 300 240)
+    # hkdfguard decrypt's argument parser: the CLI compiled in whole, without
+    # its wmain (tools/hkdfguard_cli.cpp, HKDFGUARD_CLI_NO_WMAIN).
+    hkdfguard_add_abi_fuzzer(fuzz_cli_decrypt 20000 120)
 endif()
 
 # bench_hkdfguard: latency and throughput benchmarks, built only on request:

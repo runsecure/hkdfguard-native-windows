@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-Writes the seeds for the five C ABI libFuzzer targets (fuzz_abi.h).
+Writes the seeds for the C ABI libFuzzer targets (fuzz_abi.h, fuzz_aead.h) and
+fuzz_cli_decrypt.
 
 .DESCRIPTION
     powershell -File tests\fuzz\Make-AbiSeeds.ps1 -OutDir <dir>     # writes <dir>\<target>\
@@ -702,6 +703,349 @@ function Seeds-ApiThreads {
     return BothVersions $seeds
 }
 
+# ---- encrypt and decrypt (fuzz_aead.h), from the spec's vectors ----
+
+# docs/specs/aead-sessions-v1-vectors.json: the values, AAD, plaintexts and
+# algorithms of its valid, invalid and cli cases. The fuzz key file holds
+# another DEK, so a vector's value fails the tag there; the seeds that must
+# succeed have the harness seal the vector's plaintext instead.
+$VectorsPath = Join-Path $PSScriptRoot '..\..\docs\specs\aead-sessions-v1-vectors.json'
+$Vectors = Get-Content -LiteralPath $VectorsPath -Raw | ConvertFrom-Json
+
+function FromHex([string]$Text) {
+    if ($null -eq $Text) { $Text = '' }
+    $bytes = New-Object byte[] ($Text.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($Text.Substring(2 * $i, 2), 16) }
+    return , $bytes
+}
+
+# The cli section names algorithms; the others number them.
+function AlgorithmNumber($Value) {
+    if ($Value -is [string]) {
+        switch ($Value) { 'aesgcm256' { return 1 } 'chachapoly' { return 2 } }
+        throw "AlgorithmNumber: $Value"
+    }
+    return [int]$Value
+}
+
+# fuzz_aead.h's ReadAlgorithm: 0 AES-256-GCM, 1 ChaCha20-Poly1305, 2 then
+# any i16.
+function Alg([int]$Algorithm) {
+    if ($Algorithm -eq 1) { return U8 0 }
+    if ($Algorithm -eq 2) { return U8 1 }
+    return Join (U8 2) (I16 $Algorithm)
+}
+
+# Every case with a value: (name, algorithm, aad, value, plaintext or $null).
+function VectorCases {
+    $out = @()
+    foreach ($v in $Vectors.valid) {
+        $out += , @("valid-$($v.id)", (AlgorithmNumber $v.algorithm), (FromHex $v.aad), (Ascii $v.value), (FromHex $v.plaintext))
+    }
+    foreach ($v in $Vectors.invalid) {
+        $out += , @("invalid-$($v.id)", (AlgorithmNumber $v.algorithm), (FromHex $v.aad), (Ascii $v.value), $null)
+    }
+    foreach ($v in $Vectors.cli.valid) {
+        $out += , @("cli-$($v.id)", (AlgorithmNumber $v.algorithm), (FromHex $v.aad), (Ascii $v.value), (FromHex $v.plaintext))
+    }
+    return , $out
+}
+
+function Seeds-Decrypt {
+    # fuzz_decrypt.cpp's value sources.
+    function Raw([byte[]]$Value) { return Join (U8 0) (Blob $Value) }
+    # $Edits: (offset, xor) pairs. $How: bit 0 the other algorithm, bit 1 other AAD ($OtherAad).
+    function SealedText([byte[]]$Plaintext, $Edits = @(), [int]$How = 0, [byte[]]$OtherAad, [int]$Cut = -1, [byte[]]$Extend) {
+        $Edits = @($Edits)
+        $out = Join (U8 1) (Blob $Plaintext) (U8 $How)
+        if ($How -band 2) { $out = Join $out (Blob $OtherAad) }
+        $out = Join $out (U8 $Edits.Count)
+        foreach ($e in $Edits) { $out = Join $out (U16 $e[0]) (U8 $e[1]) }
+        if ($Cut -lt 0) { $out = Join $out (Flag $false) } else { $out = Join $out (Flag $true) (U16 $Cut) }
+        return Join $out (Blob $Extend)
+    }
+    function SealedBytes([byte[]]$Plaintext, $Edits = @(), [int]$How = 0, [byte[]]$OtherAad) {
+        $Edits = @($Edits)
+        $out = Join (U8 2) (Blob $Plaintext) (U8 $How)
+        if ($How -band 2) { $out = Join $out (Blob $OtherAad) }
+        $out = Join $out (U8 $Edits.Count)
+        foreach ($e in $Edits) { $out = Join $out (U16 $e[0]) (U8 $e[1]) }
+        return , $out
+    }
+    # flags: bit 0 path NULL, bit 1 aad NULL, bit 2 value NULL. $Declared: $null for the value's own length.
+    function D([int]$Algorithm, [byte[]]$Aad, $Source, $Call, [int]$Flags = 0, $Service = (Svc 'fuzz'), $Declared = $null) {
+        $declare = if ($null -eq $Declared) { Flag $false } else { Join (Flag $true) (I16 $Declared) }
+        return Join (Alg $Algorithm) $Service (U8 $Flags) (Blob $Aad) $Source $declare $Call
+    }
+
+    $seeds = [ordered]@{}
+    $cases = VectorCases
+    foreach ($c in $cases) {
+        $name, $alg, $aad, $value, $plaintext = $c
+        $seeds["vector-$name"] = D $alg $aad (Raw $value) (CallB 4096)
+        if ($null -ne $plaintext) {
+            $n = $plaintext.Length
+            $seeds["sealed-$name"] = D $alg $aad (SealedBytes $plaintext) (CallB $n)
+            $seeds["sealed-$name-other-algorithm"] = D $alg $aad (SealedBytes $plaintext @() 1) (CallB $n)
+            $seeds["sealed-$name-other-aad"] = D $alg $aad (SealedBytes $plaintext @() 2 (B 'other')) (CallB $n)
+            # nonce, first ciphertext byte, last tag byte (offsets wrap round the decoded value)
+            $seeds["sealed-$name-nonce-flipped"] = D $alg $aad (SealedBytes $plaintext @(, @(0, 1))) (CallB $n)
+            $seeds["sealed-$name-ciphertext-flipped"] = D $alg $aad (SealedBytes $plaintext @(, @(12, 0x80))) (CallB $n)
+            $seeds["sealed-$name-tag-flipped"] = D $alg $aad (SealedBytes $plaintext @(, @(($n + 27), 1))) (CallB $n)
+            $seeds["sealed-$name-xor-zero"] = D $alg $aad (SealedBytes $plaintext @(, @(5, 0))) (CallB $n)
+            $seeds["sealed-$name-line-ending"] = D $alg $aad (SealedText $plaintext @() 0 $null -1 (B '\r\n')) (CallB $n)
+            $seeds["sealed-$name-padding-cut"] = D $alg $aad (SealedText $plaintext @() 0 $null (4 * [Math]::Floor(($n + 30) / 3) - 1)) (CallB $n)
+            $seeds["sealed-$name-text-char-flipped"] = D $alg $aad (SealedText $plaintext @(, @(3, 0x20))) (CallB $n)
+            $seeds["sealed-$name-declared-one-short"] = D $alg $aad (SealedBytes $plaintext) (CallB $n) 0 (Svc 'fuzz') (4 * [Math]::Floor(($n + 30) / 3) - 1)
+        }
+    }
+
+    # Text that isn't a value: each fails before the key file is read.
+    $good = [Convert]::FromBase64String([Text.Encoding]::ASCII.GetString((Ascii $Vectors.valid[1].value)))
+    $goodText = Ascii $Vectors.valid[1].value
+    $goodAlg = AlgorithmNumber $Vectors.valid[1].algorithm
+    $goodAad = FromHex $Vectors.valid[1].aad
+    $urlSafe = Ascii (([Text.Encoding]::ASCII.GetString($goodText)) -replace '\+', '-' -replace '/', '_')
+    $texts = @(
+        , @('empty', (B ''))
+        , @('one-char', (B 'A'))
+        , @('three-chars', (B 'AAA'))
+        , @('all-padding', (B '===='))
+        , @('27-bytes', (Base64 (Rep 0 27)))
+        , @('28-bytes', (Base64 (Rep 0 28)))
+        , @('29-bytes', (Base64 (Rep 0 29)))
+        , @('28-bytes-unpadded', (Ascii (([Convert]::ToBase64String((Rep 0 28))).TrimEnd('='))))
+        , @('extra-padding', (Join $goodText (B '=')))
+        , @('padding-in-the-middle', (Join (B 'AAA=') $goodText))
+        , @('prefix', (Join (B 'enc::v1::') $goodText))
+        , @('url-safe', $urlSafe)
+        , @('space-inside', (Join (Slice $goodText 0 8) (B ' ') (Slice $goodText 8 ($goodText.Length - 8))))
+        , @('trailing-lf', (Join $goodText (B '\n')))
+        , @('nul-inside', (Join (Slice $goodText 0 8) (B '\0') (Slice $goodText 9 ($goodText.Length - 9))))
+        , @('high-bytes', (Rep 0xFF 44))
+        , @('nonzero-pad-bits', (Ascii ([Convert]::ToBase64String((Rep 0 28)).Substring(0, 36) + 'AB==')))
+        , @('large', (Base64 (Rep 0x41 2900)))
+    )
+    foreach ($t in $texts) {
+        $seeds["text-$($t[0])"] = D $goodAlg $goodAad (Raw $t[1]) (CallB 4096)
+    }
+    $seeds['decoded-but-unauthentic'] = D $goodAlg $goodAad (Raw (Base64 $good)) (CallB 4096)
+
+    # Arguments, algorithms, services and buffers, around a sealed value.
+    $pt = B 'Server=db.internal;Password=correct horse'
+    $n = $pt.Length
+    foreach ($c in (Calls $n)) {
+        $seeds["buffer-$($c[0])"] = D 1 (B 'aad') (SealedBytes $pt) (CallB $c[1] $c[2] $c[3])
+    }
+    foreach ($a in @(0, 3, -1, 255, 32767, -32768)) {
+        $seeds["algorithm-$a"] = D $a (B 'aad') (SealedBytes $pt) (CallB $n)
+    }
+    $seeds['chacha'] = D 2 (B 'aad') (SealedBytes $pt) (CallB $n)
+    $seeds['service-upper'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 0 (Svc 'upper')
+    $seeds['service-other'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 0 (Svc 'other')
+    $seeds['service-null'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 0 (Svc 'null')
+    $seeds['service-dotdot'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 0 (Svc 'raw' (B '..'))
+    $seeds['path-null'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 1
+    $seeds['aad-null-with-length'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 2
+    $seeds['aad-null-empty'] = D 1 (B '') (SealedBytes $pt) (CallB $n) 2
+    $seeds['value-null'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 4
+    $seeds['value-null-declared-zero'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 4 (Svc 'fuzz') 0
+    $seeds['declared-negative'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 0 (Svc 'fuzz') -1
+    $seeds['declared-zero'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 0 (Svc 'fuzz') 0
+    $seeds['declared-most-negative'] = D 1 (B 'aad') (SealedBytes $pt) (CallB $n) 0 (Svc 'fuzz') -32768
+    $seeds['empty-plaintext'] = D 1 (B '') (SealedBytes (B '')) (CallB 0)
+    $seeds['empty-plaintext-out-null'] = D 1 (B '') (SealedBytes (B '')) (CallB 0 $true)
+    $seeds['large-aad'] = D 1 (Rep 0x61 2000) (SealedBytes $pt) (CallB $n)
+    $seeds['everything-wrong'] = D -1 $null (Raw (B '')) (CallB -1 $true $true) 7 (Svc 'null') -1
+    return $seeds
+}
+
+function Seeds-EncryptRoundTrip {
+    # flags: bit 0 aad NULL, bit 1 plaintext NULL, bit 2 out_len NULL, bit 3 out NULL.
+    # $Cap: 'exact', 'short', @('over', n) or @('any', i16).
+    function E([int]$Algorithm, [byte[]]$Aad, [byte[]]$Plaintext, $Cap = 'exact', [int]$Flags = 0, [int]$Flip = 0) {
+        switch ($Cap) {
+            'exact' { $c = U8 0 }
+            'short' { $c = U8 1 }
+            default {
+                if ($Cap[0] -eq 'over') { $c = Join (U8 2) (U8 $Cap[1]) } else { $c = Join (U8 3) (I16 $Cap[1]) }
+            }
+        }
+        return Join (Alg $Algorithm) (U8 $Flags) (Blob $Aad) (Blob $Plaintext) $c (U16 $Flip)
+    }
+
+    $seeds = [ordered]@{}
+    foreach ($c in (VectorCases)) {
+        $name, $alg, $aad, $value, $plaintext = $c
+        if ($null -eq $plaintext) { continue }
+        $seeds["vector-$name"] = E $alg $aad $plaintext
+        $seeds["vector-$name-flip-last-bit"] = E $alg $aad $plaintext 'exact' 0 (8 * ($plaintext.Length + 28) - 1)
+    }
+    # Lengths around base64's groups of three and the cipher's blocks.
+    foreach ($n in @(0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 1023, 1024, 3000)) {
+        $seeds["length-$n"] = E 1 (B 'aad') (Rep 0x5A $n)
+        $seeds["length-$n-chacha"] = E 2 (B 'aad') (Rep 0x5A $n)
+    }
+    $pt = B 'plaintext'
+    $seeds['cap-short'] = E 1 (B 'aad') $pt 'short'
+    $seeds['cap-over-one'] = E 1 (B 'aad') $pt @('over', 1)
+    $seeds['cap-over-255'] = E 1 (B 'aad') $pt @('over', 255)
+    foreach ($cap in @(0, 1, -1, -32768, 32767, 51, 52, 53)) {
+        $seeds["cap-$cap"] = E 1 (B 'aad') $pt @('any', $cap)
+    }
+    $seeds['aad-null-with-length'] = E 1 (B 'aad') $pt 'exact' 1
+    $seeds['aad-null-empty'] = E 1 (B '') $pt 'exact' 1
+    $seeds['plaintext-null-with-length'] = E 1 (B 'aad') $pt 'exact' 2
+    $seeds['plaintext-null-empty'] = E 1 (B 'aad') (B '') 'exact' 2
+    $seeds['out-len-null'] = E 1 (B 'aad') $pt 'exact' 4
+    $seeds['out-null'] = E 1 (B 'aad') $pt 'exact' 8
+    $seeds['out-null-cap-zero'] = E 1 (B 'aad') $pt @('any', 0) 8
+    $seeds['everything-null'] = E 1 (B 'aad') $pt 'exact' 15
+    foreach ($a in @(0, 3, -1, 255, 32767, -32768)) {
+        $seeds["algorithm-$a"] = E $a (B 'aad') $pt
+    }
+    $seeds['empty-everything'] = E 1 (B '') (B '')
+    $seeds['large-aad'] = E 1 (Rep 0x61 2000) $pt
+    $seeds['binary-plaintext'] = E 1 (B '') (Range 0 256)
+    $seeds['flip-nonce'] = E 1 (B 'aad') $pt 'exact' 0 0
+    $seeds['flip-tag'] = E 1 (B 'aad') $pt 'exact' 0 (8 * ($pt.Length + 27))
+    return $seeds
+}
+
+function Seeds-AeadThreads {
+    # fuzz_aead_threads.cpp's operations. Files: 0 a.key, 1 b.key (the same DEK), 2 c.key.
+    function RoundTrip([int]$File, [int]$Alg, [int]$Len, [int]$Byte) { return Join (U8 0) (U8 $File) (U8 $Alg) (U8 $Len) (U8 $Byte) }
+    function Stored([int]$File, [int]$Alg) { return Join (U8 1) (U8 $File) (U8 $Alg) }
+    function Tampered([int]$File, [int]$Alg, [int]$Offset, [int]$Xor) { return Join (U8 2) (U8 $File) (U8 $Alg) (U16 $Offset) (U8 $Xor) }
+    function Cross([int]$File, [int]$Alg) { return Join (U8 3) (U8 $File) (U8 $Alg) }
+    function TickAfter([int]$Seconds) { return Join (U8 4) (U8 $Seconds) }
+    function Replace([int]$File, [bool]$Other) { return Join (U8 6) (U8 $File) (Flag $Other) }
+    $evict = U8 5
+    $failingTick = U8 7
+    $substituteTick = U8 8
+
+    # $Plans: one list of operations per thread; at most 16 each.
+    function Threads($Plans) {
+        $Plans = @($Plans)
+        if ($Plans.Count -lt 1 -or $Plans.Count -gt 4) { throw "Threads: $($Plans.Count) threads" }
+        $out = U8 ($Plans.Count - 1)
+        foreach ($plan in $Plans) {
+            $plan = @($plan)
+            if ($plan.Count -gt 16) { throw "Threads: $($plan.Count) operations" }
+            $out = Join $out (U8 $plan.Count)
+            foreach ($op in $plan) { $out = Join $out $op }
+        }
+        return , $out
+    }
+    function Repeat($Ops, [int]$Count) {
+        $out = @()
+        for ($i = 0; $i -lt $Count; $i++) { foreach ($op in @($Ops)) { $out += , $op } }
+        return , $out
+    }
+    function Ops { return , @($args) }
+
+    $seeds = [ordered]@{}
+    $rt = @()
+    foreach ($t in 0..3) { $rt += , (Repeat (Ops (RoundTrip ($t % 3) ($t % 2) (16 * $t + 1) (0x11 * ($t + 1)))) 8) }
+    $seeds['round-trips-on-four-threads'] = Threads $rt
+    $seeds['round-trips-one-file'] = Threads @((Repeat (Ops (RoundTrip 0 0 32 1)) 8), (Repeat (Ops (RoundTrip 0 0 32 2)) 8),
+        (Repeat (Ops (RoundTrip 0 1 0 3)) 8), (Repeat (Ops (RoundTrip 0 1 200 4)) 8))
+    $seeds['stored-and-cross'] = Threads @((Ops (Stored 0 0) (Stored 1 0) (Stored 2 0) (Stored 0 1) (Stored 1 1) (Stored 2 1)),
+        (Ops (Cross 0 0) (Cross 1 0) (Cross 2 0) (Cross 0 1) (Cross 1 1) (Cross 2 1)),
+        (Ops (Tampered 0 0 0 1) (Tampered 1 0 12 0x80) (Tampered 2 0 34 1) (Tampered 0 1 5 0)))
+    $seeds['round-trips-against-evictions'] = Threads @((Repeat (Ops (RoundTrip 0 0 64 5) (Stored 1 0)) 8), (Repeat (Ops $evict) 4),
+        (Repeat (Ops (RoundTrip 2 1 3 6) (Cross 0 0)) 8))
+    $seeds['round-trips-against-replacements'] = Threads @((Repeat (Ops (RoundTrip 0 0 64 7)) 12),
+        (Repeat (Ops (Replace 0 $true) (Replace 0 $false)) 6), (Repeat (Ops (Replace 0 $false) (TickAfter 61)) 4),
+        (Repeat (Ops (Stored 0 0) (Cross 2 0)) 6))
+    $seeds['replacements-without-ticks'] = Threads @((Repeat (Ops (RoundTrip 1 0 10 8) (Stored 1 1)) 6),
+        (Repeat (Ops (Replace 1 $true) (Replace 1 $false) (Replace 2 $true)) 5))
+    $seeds['round-trips-against-ticks'] = Threads @((Repeat (Ops (RoundTrip 0 0 1 9)) 10), (Repeat (Ops (TickAfter 60)) 6),
+        (Repeat (Ops (TickAfter 255)) 3), (Repeat (Ops (Stored 2 1)) 10))
+    $seeds['failing-refreshes'] = Threads @((Repeat (Ops (RoundTrip 0 0 16 10) (Stored 2 0)) 8), (Repeat (Ops $failingTick) 4),
+        (Repeat (Ops (Cross 1 0)) 8))
+    $seeds['failing-then-recovering'] = Threads @((Ops $failingTick $failingTick $failingTick (RoundTrip 0 0 4 11) (TickAfter 60) (RoundTrip 0 0 4 12)),
+        (Repeat (Ops (Stored 0 0)) 6))
+    $seeds['refresh-reveals-another-dek'] = Threads @((Repeat (Ops (RoundTrip 2 0 16 13)) 8), (Repeat (Ops $substituteTick) 4),
+        (Repeat (Ops (Stored 2 0) (Stored 0 0)) 4))
+    $seeds['everything-on-one-thread'] = Threads @(, @((RoundTrip 0 0 8 14), (Stored 1 1), (Tampered 2 0 3 4), (Cross 0 0), (TickAfter 30),
+        $evict, (Replace 0 $true), $failingTick, $substituteTick, (RoundTrip 1 1 0 15), (Cross 2 1), (Stored 0 0)))
+    $seeds['everything-on-four-threads'] = Threads @((Ops (RoundTrip 0 0 8 16) (Stored 1 1) (Tampered 2 0 3 4)),
+        (Ops (Cross 0 0) (TickAfter 30) $evict), (Ops (Replace 0 $true) $failingTick $substituteTick),
+        (Ops (RoundTrip 1 1 0 17) (Cross 2 1) (Stored 0 0)))
+    $seeds['two-threads'] = Threads @((Repeat (Ops (RoundTrip 0 0 100 18)) 6), (Repeat (Ops (RoundTrip 1 0 100 19)) 6))
+    $seeds['one-thread'] = Threads @(, @((RoundTrip 0 0 1 20)))
+    $seeds['no-operations'] = Threads @(, @())
+    # Found: a session opened while MoveFileExW replaced its key file gets FILE_IO (the file is held open for deletion).
+    $seeds['found-open-during-replacement'] = [Convert]::FromBase64String('AwwAAABABwAAAEAVAAAAQAcAAABABwAAAEAHAAAAQAcAAABABwAAAEAHAAAAQAcAAABABwAAAEAHAAAAQAcMBgABBgAABgABBgAABgABBgAABgABBgAABgABBgAABgABBgAACAYAAAQ9BgAA//////////8EPQYAAAQ9BgAABD0MAQAAAwIAAQAAAwIAAQAAAwIAAQAAAwIAAQAAAwIAAQAAAwIA')
+    return $seeds
+}
+
+function Seeds-CliDecrypt {
+    # fuzz_cli_decrypt.cpp's input: the arguments after `hkdfguard decrypt`, NUL-separated, as UTF-8.
+    function Argv { return , [Text.Encoding]::UTF8.GetBytes(($args | ForEach-Object { [string]$_ }) -join "`0") }
+
+    $seeds = [ordered]@{}
+    foreach ($v in $Vectors.cli.valid) {
+        $base = @('-kf', 'C:\keys\app.key', '-sn', 'myapp.prod', '--algorithm', $v.algorithm, '--purpose', $v.purpose,
+            '--secret-name', $v.secret_name, '--value', $v.value)
+        $seeds["vector-$($v.id)"] = Argv @base
+        $seeds["vector-$($v.id)-raw"] = Argv @($base + '--raw')
+        $seeds["vector-$($v.id)-base64"] = Argv @($base + '--base64')
+        $seeds["vector-$($v.id)-aad-hex"] = Argv '--key-file-path' 'k.key' '--service-name' 's' '-alg' $v.algorithm '--aad-hex' $v.aad '-v' $v.value
+    }
+    foreach ($v in $Vectors.cli.equivalent_names) {
+        $seeds["equivalent-$($v.id)"] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' $v.secret_name '--value-stdin'
+    }
+    foreach ($v in $Vectors.cli.invalid) {
+        if ($v.PSObject.Properties.Name -contains 'secret_name') {
+            $seeds["invalid-$($v.id)"] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' $v.secret_name '--value-stdin'
+        }
+        if ($v.PSObject.Properties.Name -contains 'value') {
+            $seeds["invalid-$($v.id)"] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'Name' '--value' $v.value
+        }
+    }
+    $good = @('-kf', 'k.key', '-sn', 's', '-alg', 'aesgcm256', '-sid', 'Name', '--value-file', 'v.txt')
+    $seeds['purpose-none'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'chachapoly' '--purpose' 'none' '--value-stdin'
+    $seeds['purpose-none-with-name'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'chachapoly' '--purpose' 'none' '-sid' 'X' '--value-stdin'
+    $seeds['purpose-cache'] = Argv @($good + @('--purpose', 'cache'))
+    $seeds['purpose-unknown'] = Argv @($good + @('--purpose', 'Configuration'))
+    $seeds['aad-hex-empty'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '--aad-hex' '' '--value-stdin'
+    $seeds['aad-hex-odd'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '--aad-hex' 'abc' '--value-stdin'
+    $seeds['aad-hex-not-hex'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '--aad-hex' 'zz' '--value-stdin'
+    $seeds['aad-hex-with-name'] = Argv @($good + @('--aad-hex', '00'))
+    $seeds['aad-hex-last'] = Argv @($good + '--aad-hex')
+    $seeds['algorithm-old-spelling'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aes-256-gcm' '-sid' 'N' '--value-stdin'
+    $seeds['algorithm-twice'] = Argv @($good + @('-alg', 'aesgcm256'))
+    $seeds['key-file-twice'] = Argv @($good + @('--key-file-path', 'other.key'))
+    $seeds['two-sources'] = Argv @($good + '--value-stdin')
+    $seeds['two-values'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '-v' 'AAAA' '--value' 'BBBB'
+    $seeds['raw-and-base64'] = Argv @($good + @('--raw', '--base64'))
+    $seeds['raw-twice'] = Argv @($good + @('--raw', '--raw'))
+    $seeds['value-starts-with-dash'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value' '-AAAA'
+    $seeds['value-is-a-flag'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value' '--raw'
+    $seeds['value-empty'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value' ''
+    $seeds['value-then-unknown'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value' 'SECRETVALUE1' '--bogus'
+    $seeds['missing-value-at-end'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value'
+    $seeds['missing-key-file'] = Argv '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value-stdin'
+    $seeds['missing-algorithm'] = Argv '-kf' 'k.key' '-sn' 's' '-sid' 'N' '--value-stdin'
+    $seeds['missing-source'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N'
+    $seeds['missing-secret-name'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '--value-stdin'
+    foreach ($f in @('--dek-stdin', '--dek-file', '--force', '-f', '--group', '-g', '--fingerprint', '-fp', '--corrupt', '--provider', '--version', '--Value', '-V', '-kF')) {
+        $seeds["other-flag-$($f.TrimStart('-'))$(if ($f -cmatch '[A-Z]') { '-upper' })"] = Argv @($good + $f)
+    }
+    $seeds['help-first'] = Argv '--help'
+    $seeds['help-after-flags'] = Argv @($good + '-h')
+    $seeds['help-as-a-value'] = Argv '-kf' '--help'
+    $seeds['help-after-an-error'] = Argv '--bogus' '--help'
+    $seeds['dash-path'] = Argv '-kf' '.\-name.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value-stdin'
+    $seeds['non-ascii-name'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' ([string][char]0x00C9 + 'x' + [char]0x00DF) '--value-stdin'
+    $seeds['long-name'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' ('n' * 3000) '--value-stdin'
+    $seeds['no-arguments'] = [byte[]]@()
+    $seeds['one-empty-argument'] = [byte[]]@(0)
+    return $seeds
+}
+
 # The targets' ctest runs use -max_len=4096: a longer input is never run.
 $MaxSeedLen = 4096
 
@@ -711,6 +1055,10 @@ $targets = [ordered]@{
     'fuzz_open_file'       = { Seeds-OpenFile }
     'fuzz_string_bounds'   = { Seeds-StringBounds }
     'fuzz_api_threads'     = { Seeds-ApiThreads }
+    'fuzz_decrypt'            = { Seeds-Decrypt }
+    'fuzz_encrypt_round_trip' = { Seeds-EncryptRoundTrip }
+    'fuzz_aead_threads'       = { Seeds-AeadThreads }
+    'fuzz_cli_decrypt'        = { Seeds-CliDecrypt }
 }
 
 $root = [IO.Path]::GetFullPath($OutDir)

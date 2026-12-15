@@ -3785,6 +3785,10 @@ namespace {
     }
 } // namespace
 
+// tests/fuzz/fuzz_cli_decrypt.cpp compiles this file into a libFuzzer
+// target, which brings its own entry point, to reach the argument parsers
+// above. Never defined in the tool's own build.
+#ifndef HKDFGUARD_CLI_NO_WMAIN
 int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): process entry point
     // Before anything is read: this process holds a plaintext DEK (wrap) or
     // a decrypted secret (decrypt), so it
@@ -3856,3 +3860,4 @@ int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): pr
     PrintUsage();
     return 2;
 }
+#endif // HKDFGUARD_CLI_NO_WMAIN
