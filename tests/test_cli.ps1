@@ -104,6 +104,10 @@ function Invoke-Cli {
             try { [Console]::InputEncoding = $savedInputEncoding } catch { }
         }
     }
+    # stderr is drained in the background from the start: read after stdout,
+    # anything over the pipe's buffer (the usage text is) would block the
+    # child writing it while this waits on stdout - a deadlock.
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
     # The child may legitimately exit before consuming all of stdin (e.g.
     # the oversized-input scenario), which can surface here as a broken
     # pipe; that's the child's behavior under test, not a harness error.
@@ -116,7 +120,7 @@ function Invoke-Cli {
         try { $stdinStream.Close() } catch [System.IO.IOException] { }
     }
     $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
+    $stderr = $stderrTask.Result
     $proc.WaitForExit()
     return [PSCustomObject]@{ ExitCode = $proc.ExitCode; StdOut = $stdout; StdErr = $stderr }
 }
@@ -190,9 +194,9 @@ try {
     # ---- 3. An unrecognized top-level command. ----
     $r = Invoke-Cli @("frobnicate")
     Check ($r.ExitCode -eq 2) "unrecognized command exits 2"
-    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `retire` or `status`') "an unknown subcommand gets the macOS tool's message"
+    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `retire`, `status` or `decrypt`') "an unknown subcommand gets the other platforms' wording, naming every subcommand"
     $r = Invoke-Cli @()
-    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `retire` or `status`') "a missing subcommand gets the macOS tool's message"
+    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `retire`, `status` or `decrypt`') "a missing subcommand gets the other platforms' wording, naming every subcommand"
     Check ($r.StdErr -match "--dek-stdin \| --dek-file <path>") "the usage text shows both DEK sources"
     $r = Invoke-Cli @("provision", "--service-name", "svc", "--force")
     Check (($r.ExitCode -eq 2) -and ($r.StdErr -match 'is not valid for `provision`; it belongs to `wrap`')) "provision refuses wrap-only flags, as on Linux"

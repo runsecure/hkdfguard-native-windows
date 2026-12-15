@@ -5,6 +5,7 @@
 #include "key_file.h"
 
 #include "../include/hkdfguard.h"
+#include "ct_classify.h" // CtEq, CtInRange, CtSelect, CtBase64 - shared with base64_strict.cpp
 #include "hkdf_errors.h"
 #include "event_log.h"   // LogDeveloperModeKeyFile
 #include "key_acl.h"     // ResolveDeployerPrincipals
@@ -35,16 +36,24 @@ namespace hkdfguard {
         // legitimately contain any Unicode character, so it is converted rather
         // than restricted to a charset - but never with replacement characters,
         // which could silently open a different file than the one named.
-        std::wstring PathToWide(const char *path) {
+        // The length of `path` in bytes, after checking it as PathToWide
+        // does, converting nothing; `wide_len` gets its UTF-16 length.
+        size_t CheckPath(const char *path, int &wide_len) {
             size_t len = strnlen(path, kMaxPathBytes + 1);
             if (len == 0 || len > kMaxPathBytes) {
                 throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT, "path is empty or too long");
             }
-            int wide_len = MultiByteToWideChar(
+            wide_len = MultiByteToWideChar(
                 CP_UTF8, MB_ERR_INVALID_CHARS, path, static_cast<int>(len), nullptr, 0);
             if (wide_len <= 0) {
                 throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT, "path is not valid UTF-8");
             }
+            return len;
+        }
+
+        std::wstring PathToWide(const char *path) {
+            int wide_len = 0;
+            const size_t len = CheckPath(path, wide_len);
             std::wstring wide(static_cast<size_t>(wide_len), L'\0');
             MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, static_cast<int>(len), wide.data(), wide_len);
             return wide;
@@ -409,25 +418,13 @@ namespace hkdfguard {
         static_assert(kMaxPlaintextRawLen < kMaxPlaintextTextLen && kMaxPlaintextRawLen < kTotalLen,
                       "a raw DEK with its line ending must be read, and never be a real payload");
 
-        // Branch-free byte classification for LooksLikePlaintextDek. Every
-        // helper returns 0 or 1 and is straight-line arithmetic on uint32_t,
-        // with no data-dependent branch or table lookup.
-
-        // 1 if a == b, else 0 (inputs below 2^31).
-        uint32_t CtEq(uint32_t a, uint32_t b) {
-            return ((a ^ b) - 1u) >> 31;
-        }
-
-        // 1 if lo <= c <= hi, else 0 (inputs below 2^31): both differences
-        // wrap negative exactly when c is inside.
-        uint32_t CtInRange(uint32_t c, uint32_t lo, uint32_t hi) {
-            return (((lo - 1u) - c) & (c - (hi + 1u))) >> 31 & 1u;
-        }
-
-        // a if cond is 1, b if it is 0.
-        uint32_t CtSelect(uint32_t cond, uint32_t a, uint32_t b) {
-            return b ^ ((a ^ b) & (0u - cond));
-        }
+        // Branch-free byte classification for LooksLikePlaintextDek: the
+        // helpers shared with base64_strict.cpp (ct_classify.h), plus two
+        // classes only the plaintext detector needs.
+        using ct::CtBase64;
+        using ct::CtEq;
+        using ct::CtInRange;
+        using ct::CtSelect;
 
         // ASCII whitespace: space, tab, LF, form feed, CR.
         uint32_t CtIsWhitespace(uint32_t c) {
@@ -436,19 +433,6 @@ namespace hkdfguard {
 
         uint32_t CtIsHex(uint32_t c) {
             return CtInRange(c, '0', '9') | CtInRange(c, 'a', 'f') | CtInRange(c, 'A', 'F');
-        }
-
-        // Membership of c in the base64 alphabet whose 62nd and 63rd
-        // characters are c62 and c63; its 6-bit value goes to `value`.
-        uint32_t CtBase64(uint32_t c, uint32_t c62, uint32_t c63, uint32_t &value) {
-            uint32_t upper = CtInRange(c, 'A', 'Z');
-            uint32_t lower = CtInRange(c, 'a', 'z');
-            uint32_t digit = CtInRange(c, '0', '9');
-            uint32_t s62 = CtEq(c, c62);
-            uint32_t s63 = CtEq(c, c63);
-            value = ((c - 'A') & (0u - upper)) | ((c - ('a' - 26u)) & (0u - lower)) |
-                    ((c + (52u - '0')) & (0u - digit)) | (62u & (0u - s62)) | (63u & (0u - s63));
-            return upper | lower | digit | s62 | s63;
         }
 
         // 32 raw bytes, optionally followed by one line ending (LF or CRLF),
@@ -599,11 +583,16 @@ namespace hkdfguard {
         return PathToWide(path);
     }
 
+    size_t CheckKeyFilePath(const char *path) {
+        int wide_len = 0;
+        return CheckPath(path, wide_len);
+    }
+
     // Reads exactly kTotalLen bytes of a wrapped-key file into `out` and
     // validates them - see hkdfguard_open_file in hkdfguard.h for the
     // contract. Throws HkdfGuardError on every failure; the caller zeroes
     // `out`.
-    void ReadWrappedKeyFile(const char *path, uint8_t *out) {
+    void ReadWrappedKeyFile(const char *path, uint8_t *out, FILE_ID_INFO *file_id) {
         std::wstring wide_path = PathToWide(path);
         std::wstring expected = StripExtendedPrefix(ExpectedFullPath(wide_path));
         RequireLocalDrivePath(expected);
@@ -786,6 +775,26 @@ namespace hkdfguard {
                 throw HkdfGuardError(HKDFGUARD_ERR_FILE_MALFORMED, e.what());
             }
             throw;
+        }
+
+        // The file's identity, for an encrypt/decrypt session's change
+        // detection (docs/specs/aead-sessions-v1.md section 5.2 step 3.7):
+        // from this handle, the one the payload was read through, so it
+        // names exactly the file whose bytes are in `out`. FileIdInfo gives
+        // the 128-bit ID ReFS needs; a file system that doesn't answer it
+        // gets the 64-bit index from GetFileInformationByHandle above,
+        // which is unique there.
+        if (file_id != nullptr) {
+            FILE_ID_INFO id{};
+            if (GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id))) {
+                *file_id = id;
+            } else {
+                *file_id = FILE_ID_INFO{};
+                file_id->VolumeSerialNumber = info.dwVolumeSerialNumber;
+                const DWORD index[2] = {info.nFileIndexLow, info.nFileIndexHigh};
+                static_assert(sizeof(index) <= sizeof(file_id->FileId.Identifier));
+                std::memcpy(file_id->FileId.Identifier, index, sizeof(index));
+            }
         }
     }
 

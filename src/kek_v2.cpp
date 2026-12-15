@@ -4,6 +4,7 @@
 #include "handle_traits.h" // ScopedNCryptProv, ScopedNCryptKey
 #include "key_acl.h"       // ApplyKeyAcl, ValidateKeyUseGroups, VerifyExistingKeyAcl, VerifyKeyAcl
 #include "policy.h"        // LoadEffectivePolicy, LoadKeyUseGroupsPolicy, LoadDeployerGroupsPolicy
+#include "reveal_staging.h" // HKDFGUARD_REVEAL_PROBE
 #include "sp800_108.h"
 
 #include <windows.h>
@@ -260,7 +261,9 @@ namespace hkdfguard {
                 std::memcpy(out, value.data(), kFingerprintLen);
             }
 
-            void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen], SecureBuffer<32> &out) override {
+            void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen],
+                             std::span<uint8_t, 32> out) override {
+                HKDFGUARD_REVEAL_PROBE(out.data(), out.size(), "K_wrap");
                 Prf(WrapBlock(1, service, header, kHeaderLen), out.data());
             }
 
@@ -310,7 +313,9 @@ namespace hkdfguard {
                 std::memcpy(out, value.data(), kFingerprintLen);
             }
 
-            void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen], SecureBuffer<32> &out) override {
+            void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen],
+                             std::span<uint8_t, 32> out) override {
+                HKDFGUARD_REVEAL_PROBE(out.data(), out.size(), "K_wrap");
                 KspDerive(key_.get(), kWrapLabel, WrapContext(service, header, kHeaderLen), out.data());
             }
 

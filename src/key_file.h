@@ -19,7 +19,12 @@ namespace hkdfguard {
     // opened. See hkdfguard_open_file in hkdfguard.h for the full contract
     // and codes. Throws HkdfGuardError on every failure; the caller zeroes
     // `out`.
-    void ReadWrappedKeyFile(const char *path, uint8_t *out);
+    //
+    // With `file_id`, also returns the file's identity - its volume serial
+    // number and 128-bit file ID (FILE_ID_INFO) - read from the handle the
+    // payload was read through, so an encrypt/decrypt session can tell when
+    // a different file is at the path. Not secret.
+    void ReadWrappedKeyFile(const char *path, uint8_t *out, FILE_ID_INFO *file_id = nullptr);
 
     // Which object in a key file's path a security descriptor belongs to:
     // the file itself, a folder between the drive root and the file (its
@@ -61,4 +66,8 @@ namespace hkdfguard {
     // (HKDFGUARD_ERR_INVALID_ARGUMENT) if it is empty, too long or not valid
     // UTF-8. Used to name the file in the plaintext-key audit event.
     std::wstring KeyFilePathToWide(const char *path);
+
+    // The checks KeyFilePathToWide makes, converting and allocating nothing:
+    // returns the path's length in bytes. Same exception.
+    size_t CheckKeyFilePath(const char *path);
 } // namespace hkdfguard

@@ -1,6 +1,7 @@
 # hkdfguard-cli (built as hkdfguard.exe): the command-line tool that
 # provisions KEKs, wraps a caller-supplied DEK and writes it to a file, and
-# inspects and retires KEKs. Provisioning and wrapping go through
+# inspects and retires KEKs, and decrypts a value. Provisioning, wrapping and
+# decrypting go through
 # HkdfGuard.dll's public C ABI (include/hkdfguard.h) only. The hkdfguard
 # target supplies include/.
 #
@@ -10,8 +11,9 @@
 # 2 KEK has no public key - its fingerprint is a PRF output of the KEK,
 # an HMAC computed by the TPM or the Software KSP - so for it the tool
 # compiles the library's own version 2 key code
-# (kek_v2.cpp and what it uses) rather than a second copy of it. Nothing else
-# from src/ is compiled in; and none of this is in the DLL that
+# (kek_v2.cpp and what it uses) rather than a second copy of it. Apart from
+# the strict base64 codec (decrypt's --base64 output), nothing else from
+# src/ is compiled in; and none of this is in the DLL that
 # applications load, so the library itself still can't delete a key.
 add_executable(hkdfguard-cli
     hkdfguard_cli.cpp
@@ -21,6 +23,8 @@ add_executable(hkdfguard-cli
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/policy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/event_log.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/wire_format.cpp
+    # decrypt --base64: the library's own strict codec, not a second copy.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/base64_strict.cpp
 )
 # The src/ files above are linted in HkdfGuard.dll's build (see
 # HKDFGUARD_CLANG_TIDY); this directory's copies need not be again.

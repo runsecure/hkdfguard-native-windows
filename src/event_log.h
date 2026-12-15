@@ -21,6 +21,9 @@ namespace hkdfguard {
         Wrap,
         GenerateAndWrap,
         Unwrap,
+        Encrypt,        // hkdfguard_encrypt
+        Decrypt,        // hkdfguard_decrypt
+        SessionRefresh, // an encrypt/decrypt session's refresher (session_refresh)
     };
 
     // A KEK was newly created (not merely found already present).
@@ -81,5 +84,81 @@ namespace hkdfguard {
     // process, a warning, so a developer setting left on a production
     // machine is noticed.
     void LogDeveloperModeKeyFile() noexcept;
+
+    // ---- Encrypt and decrypt sessions (docs/specs/aead-sessions-v1.md
+    // section 10). `keyFile` is the key file path as the caller passed it,
+    // converted to UTF-16 (key_file.h KeyFilePathToWide); it is logged in
+    // quotes. `algorithm` is an HKDFGUARD_AEAD_* value, logged as aesgcm256
+    // or chachapoly. Nothing secret is passed to any of these.
+
+    // The HKDFGUARD_ERR_* name of `code`, or for the refresher's own
+    // results, as event 2009's last_result writes them.
+    const wchar_t *AuditCodeName(int32_t code) noexcept;
+
+    // A session opened (1008, information), plus 1010 (warning) when it
+    // opened fail-open (max_refresh_failures 0). `payload` is the key
+    // file's 132 bytes, only hashed. `memoryProtection` is secure_pages.h's
+    // kMemProt* bits.
+    void LogSessionOpened(
+        AuditOp op,
+        const std::string &service,
+        const std::wstring &keyFile,
+        uint8_t providerType,
+        uint8_t payloadVersion,
+        const uint8_t *kekFingerprint,
+        const uint8_t *payload,
+        size_t payloadLen,
+        uint32_t refreshSeconds,
+        uint32_t maxRefreshFailures,
+        uint32_t idleSeconds,
+        uint32_t memoryProtection) noexcept;
+
+    // A suspended session's refresh succeeded (1009). `failures`: the
+    // consecutive failures before it.
+    void LogSessionResumed(const std::string &service, const std::wstring &keyFile, uint32_t failures) noexcept;
+
+    // A key's encryption count reached the warning threshold (1011).
+    void LogEncryptionBudgetWarning(
+        AuditOp op, const std::string &service, const std::wstring &keyFile, int algorithm,
+        uint64_t count, uint64_t limit) noexcept;
+
+    // A session's key memory could not be locked and policy allowed that
+    // (1012). Written once per process; later calls do nothing.
+    void LogSessionMemoryUnlocked(
+        AuditOp op, const std::string &service, const std::wstring &keyFile, unsigned long win32Error) noexcept;
+
+    // A session was suspended (2009): after `failures` consecutive refresh
+    // failures, the last `lastResult` (an AuditCodeName, TIMEOUT or
+    // DEK_MISMATCH), or because a call found it past its hard expiry
+    // (`expired`).
+    void LogSessionSuspended(
+        AuditOp op, const std::string &service, const std::wstring &keyFile, bool expired,
+        uint32_t failures, const wchar_t *lastResult) noexcept;
+
+    // A key reached its encryption limit (2010). The caller writes it once
+    // per key per process.
+    void LogEncryptionLimitReached(
+        AuditOp op, const std::string &service, const std::wstring &keyFile, int algorithm, uint64_t limit) noexcept;
+
+    // Decrypt tag-check failures on one session (2011), `failures` since the
+    // last 2011 for it. The caller rate-limits.
+    void LogDecryptAuthFailures(
+        const std::string &service, const std::wstring &keyFile, int algorithm, uint64_t failures) noexcept;
+
+    // A refresh revealed a DEK that differs from the session's, though the
+    // key file is unchanged (2003, op session_refresh): the KEK or the
+    // provider is not the one that wrapped it.
+    void LogRefreshDekMismatch(const std::string &service, const std::wstring &keyFile) noexcept;
+
+    // A session's key file was refused, at open (op Encrypt or Decrypt) or
+    // by a refresh (SessionRefresh): 2006 for HKDFGUARD_ERR_FILE_PLAINTEXT_KEY,
+    // as hkdfguard_open_file writes it; 2003 for FILE_UNTRUSTED and
+    // FILE_MALFORMED (spec section 10). Other codes write nothing here.
+    void LogSessionKeyFileRefused(AuditOp op, const std::wstring &keyFile, int32_t code) noexcept;
+
+    // A session could not get the memory protection policy requires
+    // (2005, HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED), for `reason`.
+    void LogMemoryProtectionFailed(
+        AuditOp op, const std::string &service, const std::wstring &keyFile, const std::wstring &reason) noexcept;
 
 } // namespace hkdfguard

@@ -538,4 +538,121 @@ namespace hkdfguard {
     }
 #endif
 
+    namespace {
+        constexpr wchar_t kSessionRefreshSecondsValue[] = L"SessionRefreshSeconds";
+        constexpr wchar_t kSessionMaxRefreshFailuresValue[] = L"SessionMaxRefreshFailures";
+        constexpr wchar_t kSessionAllowFailOpenValue[] = L"SessionAllowFailOpen";
+        constexpr wchar_t kSessionIdleSecondsValue[] = L"SessionIdleSeconds";
+        constexpr wchar_t kSessionMaxSessionsValue[] = L"SessionMaxSessions";
+        constexpr wchar_t kSessionRequireLockedMemoryValue[] = L"SessionRequireLockedMemory";
+        constexpr wchar_t kSessionUseVbsEnclaveValue[] = L"SessionUseVbsEnclave";
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        SRWLOCK g_testSessionPolicyLock = SRWLOCK_INIT;
+        std::optional<SessionPolicy> g_testSessionPolicyOverride;
+#endif
+    } // namespace
+
+    bool SessionPolicyValid(const SessionPolicy &p) noexcept
+    {
+        return p.refresh_seconds >= 1 && p.refresh_seconds <= 300 &&
+               p.max_refresh_failures <= 100 &&
+               (p.max_refresh_failures != 0 || p.allow_fail_open) &&
+               p.idle_seconds >= 1 && p.idle_seconds <= 86400 &&
+               p.max_sessions >= 1 && p.max_sessions <= kMaxSessionsCeiling;
+    }
+
+    std::optional<uint32_t> ParseSessionDword(bool found, bool readable, unsigned long type, unsigned long value,
+                                              uint32_t lo, uint32_t hi, uint32_t default_value) noexcept
+    {
+        if (!found)
+        {
+            return default_value;
+        }
+        // Present: only a whole REG_DWORD in range. Anything else is a
+        // configuration error, never a default (spec section 9: fail closed).
+        if (!readable || type != REG_DWORD || value < lo || value > hi)
+        {
+            return std::nullopt;
+        }
+        return static_cast<uint32_t>(value);
+    }
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    void SetTestSessionPolicyOverride(std::optional<SessionPolicy> policy)
+    {
+        AcquireSRWLockExclusive(&g_testSessionPolicyLock);
+        g_testSessionPolicyOverride = policy;
+        ReleaseSRWLockExclusive(&g_testSessionPolicyLock);
+    }
+#endif
+
+    std::optional<SessionPolicy> LoadSessionPolicy() noexcept
+    {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        {
+            AcquireSRWLockShared(&g_testSessionPolicyLock);
+            const std::optional<SessionPolicy> overridden = g_testSessionPolicyOverride;
+            ReleaseSRWLockShared(&g_testSessionPolicyLock);
+            if (overridden.has_value())
+            {
+                return SessionPolicyValid(*overridden) ? overridden : std::nullopt;
+            }
+        }
+#endif
+        // As LoadEffectivePolicy: a missing policy key means "never
+        // configured", and every value takes its default; a key that exists
+        // but can't be opened may hold anything, so it fails closed.
+        HKEY probe = nullptr;
+        const LONG openStatus = OpenPolicyKey(probe);
+        if (openStatus == ERROR_SUCCESS)
+        {
+            RegCloseKey(probe);
+        }
+        else if (openStatus == ERROR_FILE_NOT_FOUND || openStatus == ERROR_PATH_NOT_FOUND)
+        {
+            return SessionPolicy{};
+        }
+        else
+        {
+            return std::nullopt;
+        }
+
+        bool valid = true;
+        auto read = [&valid](const wchar_t *name, uint32_t lo, uint32_t hi, uint32_t default_value) -> uint32_t {
+            const PolicyDword dword = ReadPolicyDword(name);
+            if (!dword.opened())
+            {
+                valid = false; // deleted or locked between the probe and now: unknown, so fail closed
+                return default_value;
+            }
+            const std::optional<uint32_t> parsed = ParseSessionDword(
+                dword.queryStatus != ERROR_FILE_NOT_FOUND, dword.readable(), dword.type, dword.value,
+                lo, hi, default_value);
+            if (!parsed.has_value())
+            {
+                valid = false;
+                return default_value;
+            }
+            return *parsed;
+        };
+
+        const SessionPolicy defaults;
+        SessionPolicy policy;
+        policy.refresh_seconds = read(kSessionRefreshSecondsValue, 1, 300, defaults.refresh_seconds);
+        policy.max_refresh_failures = read(kSessionMaxRefreshFailuresValue, 0, 100, defaults.max_refresh_failures);
+        policy.allow_fail_open = read(kSessionAllowFailOpenValue, 0, 1, defaults.allow_fail_open ? 1 : 0) == 1;
+        policy.idle_seconds = read(kSessionIdleSecondsValue, 1, 86400, defaults.idle_seconds);
+        policy.max_sessions = read(kSessionMaxSessionsValue, 1, kMaxSessionsCeiling, defaults.max_sessions);
+        policy.require_locked_memory =
+            read(kSessionRequireLockedMemoryValue, 0, 1, defaults.require_locked_memory ? 1 : 0) == 1;
+        policy.use_vbs_enclave = read(kSessionUseVbsEnclaveValue, 0, 1, defaults.use_vbs_enclave ? 1 : 0) == 1;
+
+        if (!valid || !SessionPolicyValid(policy))
+        {
+            return std::nullopt;
+        }
+        return policy;
+    }
+
 } // namespace hkdfguard

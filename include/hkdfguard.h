@@ -112,6 +112,8 @@ extern "C" {
 //   -64 .. -79    Windows-specific
 //   -80 .. -95    Linux-specific (none defined yet)
 //   -96 .. -111   macOS-specific
+//  -112 .. -127   encrypt and decrypt (common to all platforms; -119..-127
+//                 reserved)
 //
 // A code in a platform band is always a more precise *refinement* of one of
 // the common codes above it (each one's comment names which). A caller that
@@ -162,6 +164,15 @@ extern "C" {
 #define HKDFGUARD_ERR_MAC_KEYCHAIN_WRITE_FAILED           (-98) /* macOS: storing the KEK in the keychain failed; not returned on Windows */
 #define HKDFGUARD_ERR_MAC_KEK_VERIFICATION_FAILED         (-99) /* macOS: verifying an existing KEK's properties failed; not returned on Windows */
 #define HKDFGUARD_ERR_MAC_KEYCHAIN_READ_FAILED           (-100) /* macOS: reading the KEK from the keychain failed; not returned on Windows */
+// ---- Encrypt and decrypt (-112..-127). Common to all platforms. See hkdfguard_encrypt at the end of this header. ----
+#define HKDFGUARD_ERR_SESSION_SUSPENDED (-112)        /* the key file's cached keys are wiped: refreshes have failed; retry later */
+#define HKDFGUARD_ERR_SESSION_LIMIT_REACHED (-113)    /* this process already holds the policy's maximum number of key files */
+#define HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED (-114) /* this key has reached its encryption limit in this process and must be rotated; decryption still works */
+#define HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED (-115)    /* `algorithm` is not an HKDFGUARD_AEAD_* value this build supports */
+#define HKDFGUARD_ERR_CIPHERTEXT_MALFORMED (-116)     /* the value is not strict, padded, standard base64, or decodes to fewer than 28 bytes */
+#define HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED (-117)   /* tag check failed: tampered, truncated, wrong AAD, wrong algorithm, or another DEK */
+#define HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED (-118) /* key memory could not be locked, or put in isolated memory (secretmem / VBS enclave), and the policy requires it */
+/* -119..-127 reserved. */
 
 /*
  * Reports whether a persistent KEK already exists for `service`, without
@@ -684,6 +695,191 @@ HKDFGUARD_API int hkdfguard_harden_process(void);
  * HKDFGUARD_ERR_PROCESS_HARDENING_FAILED.
  */
 HKDFGUARD_API int hkdfguard_harden_process_with_flags(unsigned int flags);
+
+/* ======================================================================
+ * Encrypt and decrypt (spec: docs/specs/aead-sessions-v1.md; ADR-0003)
+ *
+ * hkdfguard_encrypt and hkdfguard_decrypt encrypt and decrypt caller data
+ * with the DEK in a key file. The first call for a (service, key file
+ * path) pair reads the key file with every check hkdfguard_open_file
+ * makes, reveals its DEK as hkdfguard_unwrap_dek would -- the same
+ * provider walk, KEK fingerprint check and policy rules -- into locked,
+ * dump-excluded (WerRegisterExcludedMemoryBlock), guard-paged memory, and
+ * keeps it there. Later calls with the same pair reuse it without reading
+ * the file or reaching a provider. The DEK never crosses this ABI, and the
+ * KEK never leaves its provider.
+ *
+ * The library holds that cached DEK (a "session") on its own: there is no
+ * handle, and nothing to open or close. Its behaviour is set by machine
+ * policy values under HKLM\Software\Policies\HkdfGuard:
+ *   - every SessionRefreshSeconds (default 60) a threadpool callback
+ *     re-reads the key file and re-reveals the DEK, re-checking the KEK
+ *     and the policy;
+ *   - after SessionMaxRefreshFailures (default 3) consecutive failures, the
+ *     keys are wiped and calls return HKDFGUARD_ERR_SESSION_SUSPENDED until
+ *     a refresh succeeds. Independently of the refresher, a call finds a
+ *     session whose last successful reveal is older than
+ *     SessionRefreshSeconds * (SessionMaxRefreshFailures + 1) on the
+ *     interrupt-time clock (QueryInterruptTime, which counts sleep and
+ *     hibernation) suspended, so a starved threadpool or a sleeping machine
+ *     never extends a key's life;
+ *   - a key file whose contents or file ID change ends the session; the
+ *     next call reveals the new DEK;
+ *   - a session unused for SessionIdleSeconds (default 900) is wiped; the
+ *     next call reveals it again;
+ *   - a process holds at most SessionMaxSessions (default 8) of them.
+ * A session is identified by the caller's identity (the token's logon
+ * session, user SID, integrity level, and whether it is restricted or an
+ * AppContainer -- the thread's impersonation token if it has one, else
+ * the process token), the service and the path exactly as passed: two
+ * spellings of one file are two sessions, so use one spelling. A call
+ * made while impersonating another client never uses another identity's
+ * session: it opens its own, with every check made for it. The refresher
+ * impersonates the token that opened the session, so a revoked KEK grant
+ * suspends only that identity's session. A token that can't be
+ * duplicated for impersonation (an identification-level token) can't
+ * open a session: HKDFGUARD_ERR_KEK_ACCESS_DENIED.
+ *
+ * Once a process has encrypted or decrypted, the library's own threadpool
+ * callbacks run its code, so the first session pins the DLL in the
+ * process: FreeLibrary never unloads it after that.
+ *
+ * Values are bare base64 (the standard alphabet, padded, as .NET's
+ * Convert.ToBase64String writes it) of nonce(12) | ciphertext | tag(16),
+ * the format the .NET, Go, Java, Node and Python ports write inside
+ * "enc::v<n>::<base64>". The enc::v<n>:: prefix is the caller's: it is
+ * never written, and never accepted. Nothing in a value records which
+ * algorithm made it, so both calls name it:
+ *   HKDFGUARD_AEAD_AES_256_GCM        keyed by the DEK itself: exactly the
+ *                                     ports' format, both ways;
+ *   HKDFGUARD_AEAD_CHACHA20_POLY1305  keyed by a subkey derived from the
+ *                                     DEK. Needs CNG's ChaCha20-Poly1305
+ *                                     provider (not on Windows 10);
+ *                                     without it, the call returns
+ *                                     HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED.
+ * A value decrypted under the wrong algorithm fails authentication.
+ *
+ * Buffer conventions, shared by both calls (as unwrap's):
+ *   - `out_len` is in/out: in, the capacity of `out` (negative is
+ *     HKDFGUARD_ERR_INVALID_ARGUMENT); on HKDFGUARD_ERR_BUFFER_TOO_SMALL,
+ *     the exact capacity needed. Sizes depend only on the arguments, so a
+ *     size probe (`out` NULL, capacity 0) never reads the key file.
+ *   - `out` may be NULL only with a capacity of 0. Every other pointer may
+ *     be NULL only when its length is 0; `service` and `key_file_path`
+ *     never.
+ *   - `out` must not overlap `aad`, `plaintext` or `value`: an overlap is
+ *     HKDFGUARD_ERR_INVALID_ARGUMENT, with nothing written.
+ *   - On any failure other than HKDFGUARD_ERR_BUFFER_TOO_SMALL, every byte
+ *     of the declared capacity of `out` is zeroed (when `out` and `out_len`
+ *     are non-NULL and the capacity is not negative). A failed tag check
+ *     therefore never leaves plaintext in `out`.
+ *   - Inputs are never modified. Wiping the caller's own plaintext is the
+ *     caller's job.
+ *
+ * Both calls are safe from any thread, concurrently, with the same key
+ * file or different ones.
+ *
+ * On the call that opens a session, either function can also return any
+ * code hkdfguard_open_file returns for the key file, and any code
+ * hkdfguard_unwrap_dek returns for its payload, with the same meaning;
+ * HKDFGUARD_ERR_SESSION_LIMIT_REACHED; or
+ * HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED when the keys can't be locked in
+ * RAM (VirtualLock: the process's minimum working set is too small) and
+ * SessionRequireLockedMemory is 1 (the default), or SessionUseVbsEnclave
+ * is 1 and this build has no enclave support.
+ * ====================================================================== */
+
+/* hkdfguard_encrypt / hkdfguard_decrypt `algorithm`. */
+#define HKDFGUARD_AEAD_AES_256_GCM         1  /* keyed by the DEK: the .NET ports' format */
+#define HKDFGUARD_AEAD_CHACHA20_POLY1305   2  /* keyed by a subkey derived from the DEK */
+
+/* nonce(12) + tag(16): a decoded value is this much longer than its plaintext. */
+#define HKDFGUARD_AEAD_OVERHEAD            28
+
+/* Largest plaintext hkdfguard_encrypt takes: its value, with the NUL, still fits an int. */
+#define HKDFGUARD_AEAD_MAX_PLAINTEXT_LEN   1610612705
+
+/* Characters in the value of an n-byte plaintext, not counting the NUL.
+ * hkdfguard_encrypt needs HKDFGUARD_AEAD_VALUE_LEN(n) + 1 bytes of `out`. */
+#define HKDFGUARD_AEAD_VALUE_LEN(n)        (4 * (((n) + HKDFGUARD_AEAD_OVERHEAD + 2) / 3))
+
+/*
+ * Encrypts `plaintext` with the DEK in `key_file_path` under a fresh
+ * random nonce, authenticating `aad` with it, and writes the value as
+ * NUL-terminated base64.
+ *
+ * service:        as for hkdfguard_unwrap_dek: the service the key file's
+ *                 DEK was wrapped for.
+ * key_file_path:  NUL-terminated UTF-8 path of the key file, with
+ *                 hkdfguard_open_file's rules. Read with its checks on the
+ *                 first call only.
+ * algorithm:      HKDFGUARD_AEAD_AES_256_GCM or
+ *                 HKDFGUARD_AEAD_CHACHA20_POLY1305.
+ * aad, aad_len:   associated data (may be empty); decrypt must be given
+ *                 the same bytes. The ports bind
+ *                 "HkdfGuard.EncryptedConfiguration:" + NAME.
+ * plaintext, plaintext_len:
+ *                 0 .. HKDFGUARD_AEAD_MAX_PLAINTEXT_LEN bytes.
+ * out, out_len:   receives HKDFGUARD_AEAD_VALUE_LEN(plaintext_len)
+ *                 characters and a NUL, so needs that + 1 bytes. On
+ *                 HKDFGUARD_OK, *out_len is the character count without
+ *                 the NUL.
+ *
+ * Checks, in this order: arguments (HKDFGUARD_ERR_INVALID_ARGUMENT, which
+ * includes plaintext_len over the maximum); the algorithm
+ * (HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED); the service
+ * (HKDFGUARD_ERR_INVALID_SERVICE_NAME); capacity
+ * (HKDFGUARD_ERR_BUFFER_TOO_SMALL); the session (see above); suspension or
+ * hard expiry (HKDFGUARD_ERR_SESSION_SUSPENDED); the key's encryption
+ * budget (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31
+ * encryptions per key and algorithm per process, kept across idle
+ * evictions; rotate the DEK to reset it. An RNG or cipher failure is
+ * HKDFGUARD_ERR_CRYPTO_ERROR.
+ */
+HKDFGUARD_API int hkdfguard_encrypt(
+    const char* service,
+    const char* key_file_path,
+    int algorithm,
+    const uint8_t* aad,
+    int aad_len,
+    const uint8_t* plaintext,
+    int plaintext_len,
+    char* out,
+    int* out_len);
+
+/*
+ * Decrypts a value hkdfguard_encrypt wrote -- or a port wrote, without its
+ * enc::v<n>:: prefix -- under the DEK in `key_file_path`.
+ *
+ * service, key_file_path, algorithm, aad, aad_len:  as for encrypt; the
+ *                 same algorithm and AAD the value was encrypted with.
+ * value, value_len:
+ *                 value_len characters of base64; no NUL needed. Anything
+ *                 but strict, padded, standard base64 -- whitespace, a line
+ *                 ending, the URL-safe alphabet, a prefix -- or fewer than
+ *                 28 decoded bytes is HKDFGUARD_ERR_CIPHERTEXT_MALFORMED,
+ *                 reported before the key file is read.
+ * out, out_len:   receives the plaintext: decoded length - 28 bytes.
+ *
+ * Checks, in this order: arguments; the algorithm; the service; the value
+ * (HKDFGUARD_ERR_CIPHERTEXT_MALFORMED); capacity; the session; suspension
+ * or hard expiry; the tag (HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED: tampered,
+ * wrong AAD, wrong algorithm, or another DEK). CNG has no
+ * verify-before-decrypt mode, so plaintext may be written to `out` before
+ * the tag is found bad; it is then zeroed before the call returns.
+ * Authentication failures are audited as event 2011, at most once a
+ * minute per key file after the first. Never uses encryption budget.
+ */
+HKDFGUARD_API int hkdfguard_decrypt(
+    const char* service,
+    const char* key_file_path,
+    int algorithm,
+    const uint8_t* aad,
+    int aad_len,
+    const char* value,
+    int value_len,
+    uint8_t* out,
+    int* out_len);
 
 // Closes the extern "C" block opened above.
 #ifdef __cplusplus

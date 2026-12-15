@@ -294,8 +294,8 @@ ending in a dot or space (Windows drops it), a reserved device name such as `CON
 and a path ending in a separator.
 
 `tools/hkdfguard_cli.cpp` builds `hkdfguard.exe`, a thin
-wrapper around the ABI above with four subcommands: `provision`, `wrap`, `status` and
-`retire`.
+wrapper around the ABI above with five subcommands: `provision`, `wrap`, `status`,
+`retire` and `decrypt`.
 
 It hardens itself before reading anything. It calls
 `hkdfguard_harden_process_with_flags(HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE)`, so
@@ -445,6 +445,18 @@ away from other processes.
                        [--provider tpm|software] [--version 1|2]
   ```
 
+- **`decrypt`** - decrypts one value and prints the plaintext; see "Decrypting a value"
+  below. It calls `hkdfguard_decrypt` like any other caller and never handles the DEK.
+
+  ```
+  hkdfguard.exe decrypt --key-file-path|-kf <path> --service-name|-sn <name>
+                        --algorithm|-alg aesgcm256|chachapoly
+                        (--value|-v <base64> | --value-stdin | --value-file <path>)
+                        (--secret-name|-sid <name> [--purpose configuration|cache]
+                         | --purpose none | --aad-hex <hex>)
+                        [--raw | --base64]
+  ```
+
 Example, from an elevated PowerShell prompt - provisioning a KEK once, then wrapping a
 freshly-generated DEK under it on every later release:
 
@@ -473,10 +485,69 @@ $dekBase64 | .\hkdfguard.exe wrap `
     --dek-stdin --group App_1234 --force
 ```
 
+### Decrypting a value
+
+`decrypt` reveals one value written by `hkdfguard_encrypt`, or by the .NET, Go, Java,
+Node or Python ports, under the DEK in a key file. It is specified in
+[`docs/specs/aead-sessions-v1.md`](docs/specs/aead-sessions-v1.md) section 15, the same
+on every platform.
+
+- **The value** is bare, strict, padded standard base64. The ports write
+  `enc::v<n>::` in front of it: strip that first. Give it as `--value`, which is
+  acceptable because it is ciphertext, or with `--value-stdin` or `--value-file <path>`
+  (at most 1 MiB, one trailing LF or CRLF ignored). A `--value-file` follows the same
+  path rules as `--dek-file`: a local path with no link in it, a regular file, and no
+  8.3 name. Its owner and access list are not checked, because it holds ciphertext.
+- **The AAD** must be the one the value was bound to. `--secret-name` gives the ports'
+  own: `HkdfGuard.EncryptedConfiguration:` (`--purpose configuration`, the default: the
+  .NET encrypted configuration, pipeline output, `secrets.json` and per-file secrets) or
+  `HkdfGuard.Cache:` (`--purpose cache`), followed by the name with ASCII `a`-`z`
+  upper-cased and every other character unchanged. `--purpose none` binds no AAD.
+  `--aad-hex <hex>` gives the AAD outright, for interop testing.
+- **The output** is the plaintext then a newline. The plaintext must be UTF-8, and when
+  stdout is a console it is written as Unicode and refused if it holds a control
+  character that could rewrite the console (a C0 control other than tab or line feed,
+  DEL, or a C1 control). `--raw` writes the exact bytes and nothing else. `--base64`
+  writes their base64 and a newline. Both put stdout in binary mode.
+
+The plaintext is held only in a buffer locked into RAM with `VirtualLock`, and wiped
+before the CLI exits. The value and the AAD are wiped too. If the buffer can't be locked,
+`decrypt` refuses to run. The CLI hardens itself as for `wrap`. Running `decrypt` needs
+no deployer role: only what the application itself needs, which is read access to the
+key file and use of the KEK. The library's audit trail covers it: event 1008 for the
+session, with `hkdfguard.exe` as the process and `op=hkdfguard_decrypt`, and 2011 when
+authentication fails.
+
+On failure it exits `1` and writes nothing to stdout. A value that isn't valid says
+`value is not a valid encrypted value`. A plaintext that text mode refuses says
+`plaintext is not printable text; use --raw or --base64`. A library failure names its
+`HKDFGUARD_ERR_*` code. `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` means the key file,
+service, secret name, purpose or algorithm is wrong, or the value was altered. No
+message contains the value, the plaintext or the AAD.
+
+```powershell
+# A value from appsettings.json, as the .NET configuration provider wrote it.
+$value = 'enc::v1::cHFyc3R1dnd4eXp7ROLIUda7...'
+.\hkdfguard.exe decrypt -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn myapp `
+    -alg aesgcm256 -sid ConnectionStrings:Db -v ($value -replace '^enc::v\d+::', '')
+
+# Straight into the program that needs it, never through a variable.
+$value -replace '^enc::v\d+::', '' |
+    .\hkdfguard.exe decrypt -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn myapp `
+        -alg aesgcm256 -sid ConnectionStrings:Db --value-stdin --raw |
+    .\consumer.exe
+```
+
+Assigning the output to a variable (`$secret = .\hkdfguard.exe decrypt ...`) keeps the
+secret in the shell's memory for as long as the variable lives. Above all, putting it
+in an environment variable hands it to every process started from that shell. Prefer
+piping `--raw` straight into the program that needs it.
+
 `--help`/`-h` at the top level, or after any subcommand, prints the usage text. Exit code `0` is success, `2` is a usage/argument error (nothing was attempted),
 and `1` is an operational failure (parsing succeeded but the operation itself failed -
 see the printed `error: ...` text and `include/hkdfguard.h`'s `HKDFGUARD_ERR_*` codes
-for what it means). There is no `unwrap` subcommand - unwrapping is DLL-only; see
+for what it means). There is no `unwrap` subcommand - `decrypt` reveals a value, never
+the DEK, and unwrapping is DLL-only; see
 "Consuming from other languages" below for calling `hkdfguard_unwrap_dek` directly.
 
 ## Building

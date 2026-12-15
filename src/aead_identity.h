@@ -1,0 +1,76 @@
+#pragma once
+
+// The caller identity of an encrypt/decrypt session
+// (docs/specs/aead-sessions-v1.md section 5.1): the thread's effective
+// token - its impersonation token if it has one, else the process token -
+// reduced to (logon session, user SID, integrity level, restricted,
+// AppContainer). A session is never shared across identities, because every
+// check a reveal makes depends on who is calling. Read on every call; not
+// secret.
+
+#include <windows.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace hkdfguard::aead {
+    // An owned Win32 HANDLE (a token), closed on destruction.
+    class OwnedHandle {
+    public:
+        OwnedHandle() noexcept = default;
+        explicit OwnedHandle(HANDLE handle) noexcept : handle_(handle) {}
+        ~OwnedHandle() { reset(); }
+        OwnedHandle(const OwnedHandle &) = delete;
+        OwnedHandle &operator=(const OwnedHandle &) = delete;
+        OwnedHandle(OwnedHandle &&other) noexcept : handle_(other.release()) {}
+        OwnedHandle &operator=(OwnedHandle &&other) noexcept {
+            if (this != &other) {
+                reset(other.release());
+            }
+            return *this;
+        }
+
+        [[nodiscard]] HANDLE get() const noexcept { return handle_; }
+        HANDLE release() noexcept {
+            HANDLE h = handle_;
+            handle_ = nullptr;
+            return h;
+        }
+        void reset(HANDLE handle = nullptr) noexcept {
+            if (handle_ != nullptr) {
+                CloseHandle(handle_);
+            }
+            handle_ = handle;
+        }
+
+    private:
+        HANDLE handle_ = nullptr;
+    };
+
+    // The identity's bytes: AuthenticationId (8), integrity level RID (4),
+    // restricted (1), AppContainer (1), SID length (1), SID (at most
+    // SECURITY_MAX_SID_SIZE). Fixed size, so building it allocates nothing.
+    struct CallerIdentity {
+        static constexpr size_t kMaxLen = 8 + 4 + 1 + 1 + 1 + SECURITY_MAX_SID_SIZE;
+        uint8_t bytes[kMaxLen] = {};
+        size_t len = 0;
+
+        [[nodiscard]] std::span<const uint8_t> view() const noexcept { return {bytes, len}; }
+    };
+
+    // Reads the calling thread's identity, and its effective token into
+    // `token` (opened TOKEN_QUERY | TOKEN_DUPLICATE) for a session's open
+    // to duplicate. Throws HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR) if
+    // the token can't be opened (anything but ERROR_NO_TOKEN from
+    // OpenThreadToken) or read: such a call opens nothing.
+    CallerIdentity ReadCallerIdentity(OwnedHandle &token);
+
+    // A duplicate of `token` the refresher can impersonate
+    // (SecurityImpersonation, TokenImpersonation). Throws
+    // HkdfGuardError(HKDFGUARD_ERR_KEK_ACCESS_DENIED) if it can't be had at
+    // impersonation level - a client that allowed only identification, say
+    // - since no refresh could then re-check this identity (spec 5.2 step
+    // 3.8).
+    OwnedHandle DuplicateForRefresh(HANDLE token);
+} // namespace hkdfguard::aead

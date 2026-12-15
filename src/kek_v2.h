@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 
 // The version 2 KEK (docs/adr/0001-post-quantum-payload-version-2.md): a
@@ -58,8 +59,12 @@ namespace hkdfguard {
         virtual void Fingerprint(uint8_t out[kFingerprintLen]) = 0;
 
         // The wrapping key for a payload with this `header`:
-        // PRF(KEK, the wrap block for `service` and `header`).
-        virtual void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen], SecureBuffer<32> &out) = 0;
+        // PRF(KEK, the wrap block for `service` and `header`). The provider
+        // writes it straight into `out` (NCryptSignHash, NCryptKeyDerivation),
+        // with no buffer of this library's in between, so a session's reveal
+        // gets it directly in its staging region.
+        virtual void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen],
+                                 std::span<uint8_t, 32> out) = 0;
 
     protected:
         V2Kek(uint8_t provider_type, uint32_t key_id) : provider_type_(provider_type), key_id_(key_id) {}

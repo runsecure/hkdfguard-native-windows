@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # HkdfGuard.dll's and hkdfguard.exe's version resources (src/version.rc.in),
 # Build-Msi.ps1 reads it as the MSI's default ProductVersion, and the release
 # workflow refuses a tag that doesn't match it. Bump it for every release.
-project(hkdfguard-native-windows VERSION 0.9.2 LANGUAGES CXX)
+project(hkdfguard-native-windows VERSION 0.9.3 LANGUAGES CXX)
 
 # The ProductName and CompanyName in both binaries' version resources.
 set(HKDFGUARD_PRODUCT_NAME "HkdfGuard for Windows")
@@ -102,6 +102,23 @@ add_library(hkdfguard SHARED
     # its SP 800-108 derivation.
     src/kek_v2.cpp
     src/sp800_108.cpp
+    # Encrypt and decrypt (docs/adr/0003-native-aead-sessions.md): service
+    # names, shared with every entry point; the reveal unwrap and the
+    # sessions share; and the locked, guard-paged memory sessions keep keys in.
+    src/service_name.cpp
+    src/reveal_core.cpp
+    src/secure_pages.cpp
+    # The sessions themselves: the value format and its ciphers, the strict
+    # base64 codec, the caller identity, the per-process keys and budget,
+    # the slab, the cache, the refresher, and the two functions.
+    src/base64_strict.cpp
+    src/aead_format.cpp
+    src/aead_identity.cpp
+    src/aead_keys.cpp
+    src/aead_slab.cpp
+    src/aead_cache.cpp
+    src/aead_refresh.cpp
+    src/aead.cpp
 )
 
 # Event log message table: mc.exe (Windows SDK) compiles

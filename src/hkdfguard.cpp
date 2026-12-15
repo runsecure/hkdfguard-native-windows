@@ -12,8 +12,12 @@
 #include "process_hardening.h" // HardenProcess - hkdfguard_harden_process's implementation
 #include "kek_store.h" // the version 1 KEK
 #include "kek_v2.h"    // the version 2 KEK
+#include "aead.h"     // EncryptImpl, DecryptImpl - hkdfguard_encrypt / hkdfguard_decrypt
 #include "key_file.h" // ReadWrappedKeyFile - hkdfguard_open_file's implementation
+#include "reveal_core.h"    // UnwrapCore, RequirePayloadVersion - shared with encrypt/decrypt sessions
+#include "reveal_staging.h" // StackStaging, kRevealStagingBytes
 #include "secure_buffer.h"
+#include "service_name.h"   // NormalizeService, ServiceToWide
 #include "wire_format.h"
 
 // bcrypt.h: BCryptGenRandom for each payload's salt and for
@@ -33,8 +37,6 @@
 using namespace hkdfguard;
 
 namespace {
-    constexpr size_t kMaxServiceLen = 128; // bytes, excluding the null terminator
-
     // Serializes every setup call (hkdfguard_create_kek,
     // hkdfguard_kek_exists) so that, with the floor in GatedSetup, their
     // combined rate is capped at one per LoadSetupMinDelayMs() however many
@@ -96,8 +98,8 @@ namespace {
         std::forward<F>(f)();
     }
 
-    // The version 1 KEK that WrapDekCore / hkdfguard_unwrap_dek opened. It is
-    // opened exactly when the payload version is not 2, so it is always
+    // The version 1 KEK that WrapDekCore opened (reveal_core.cpp has
+    // unwrap's own). It is opened exactly when the payload version is not 2, so it is always
     // present where this is called; should that ever not hold, this fails
     // the call instead of reading an empty optional.
     const ResolvedKek &OpenedV1Kek(const std::optional<ResolvedKek> &kek) {
@@ -105,90 +107,6 @@ namespace {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "no version 1 KEK is open");
         }
         return *kek;
-    }
-
-    // Allowed service-name characters: ASCII letters, digits and '.'.
-    bool IsValidServiceChar(char c) noexcept {
-        return
-                (c >= 'A' && c <= 'Z') ||
-                (c >= 'a' && c <= 'z') ||
-                (c >= '0' && c <= '9') ||
-                c == '.';
-    }
-
-    // Lowercases an ASCII letter; anything else is returned unchanged.
-    // Avoids <cctype>'s tolower because it is locale-dependent; the
-    // service-name charset is pure ASCII (see IsValidServiceChar).
-    char ToLowerServiceChar(char c) noexcept {
-        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-    }
-
-    // Validates `service` (null/length/charset - see IsValidServiceChar) and
-    // returns a lowercase-normalized copy of it as a narrow ASCII string.
-    // Every entry point's `service` passes through here, so names differing
-    // only in case (e.g. "MyApp" and "myapp") are the same service
-    // everywhere downstream: the same persisted KEK name (see
-    // ServiceToWide/kek_store.cpp's KeyName) and the same HKDF info bytes
-    // (see WrapDekCore/hkdfguard_unwrap_dek). Normalizing only the KEK
-    // lookup would make unwrap fail whenever the casing differed.
-    //
-    // Throws HkdfGuardError(HKDFGUARD_ERR_INVALID_SERVICE_NAME) if `service` is null,
-    // empty, too long, contains a character outside the allowed charset,
-    // starts with '.', or contains "..".
-    std::string NormalizeService(const char *service) {
-        if (service == nullptr) {
-            throw HkdfGuardError(HKDFGUARD_ERR_INVALID_SERVICE_NAME, "service is null");
-        }
-        // Bounded read: `service` is a plain C string with no length
-        // parameter, so never read more than kMaxServiceLen + 1 bytes of a
-        // buffer that may not be null-terminated.
-        size_t len = strnlen(service, kMaxServiceLen + 1);
-        if (len == 0 || len > kMaxServiceLen) {
-            throw HkdfGuardError(HKDFGUARD_ERR_INVALID_SERVICE_NAME, "service is empty or too long");
-        }
-
-        std::string normalized(service, len);
-        for (char &c : normalized) {
-            if (!IsValidServiceChar(c)) {
-                throw HkdfGuardError(
-                    HKDFGUARD_ERR_INVALID_SERVICE_NAME,
-                    "service contains invalid characters");
-            }
-            c = ToLowerServiceChar(c);
-        }
-
-        // Dot rules: a service name may not start with '.' or contain two
-        // consecutive dots; a single trailing '.' is allowed. Nothing on
-        // Windows uses the name as a path, but the rules are shared across
-        // platforms so a name valid on one is valid on all, and they keep
-        // names from spelling ".", "..", a hidden-file name, or an empty
-        // label between dots.
-        if (normalized.front() == '.' || normalized.find("..") != std::string::npos) {
-            throw HkdfGuardError(
-                HKDFGUARD_ERR_INVALID_SERVICE_NAME,
-                "service may not start with '.' or contain \"..\"");
-        }
-        return normalized;
-    }
-
-    // Converts an already-NormalizeService()-validated ASCII string into the
-    // wide string used as part of the persisted KEK's name. Every byte in
-    // `normalized` is ASCII alphanumeric or '.', so this conversion cannot
-    // fail; MB_ERR_INVALID_CHARS and HKDFGUARD_ERR_INVALID_SERVICE_NAME are
-    // defense in depth should NormalizeService's contract change.
-    std::wstring ServiceToWide(const std::string &normalized) {
-        // UTF-8 -> UTF-16 for NCrypt key names: one call for the size, one
-        // to convert.
-        int wide_len = MultiByteToWideChar(
-            CP_UTF8, MB_ERR_INVALID_CHARS, normalized.c_str(), static_cast<int>(normalized.size()), nullptr, 0);
-        if (wide_len <= 0) {
-            throw HkdfGuardError(HKDFGUARD_ERR_INVALID_SERVICE_NAME, "service is not valid UTF-8");
-        }
-        std::wstring wide(static_cast<size_t>(wide_len), L'\0');
-        MultiByteToWideChar(
-            CP_UTF8, MB_ERR_INVALID_CHARS, normalized.c_str(), static_cast<int>(normalized.size()), wide.data(),
-            wide_len);
-        return wide;
     }
 
     // Records a failed call in the event log (see event_log.h for which codes
@@ -214,21 +132,6 @@ namespace {
     // narrow form WrapDekCore/hkdfguard_unwrap_dek also need for HKDF's info.
     std::wstring ValidateAndConvertService(const char *service) {
         return ServiceToWide(NormalizeService(service));
-    }
-
-    // The one payload version this host writes and accepts, from the
-    // ClassicalMode policy (policy.h), read on every call; an invalid value
-    // fails closed. Every KEK operation below takes its path from this, and
-    // nothing else: there is no fallback from one version to the other.
-    uint8_t RequirePayloadVersion() {
-        switch (LoadPayloadVersionPolicy()) {
-            case PayloadVersionPolicy::Version2:
-                return kFormatVersion2;
-            case PayloadVersionPolicy::Version1:
-                return kFormatVersion1;
-            default:
-                throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "invalid ClassicalMode policy");
-        }
     }
 
     // The wrap sequence shared by hkdfguard_wrap_dek (caller-supplied DEK)
@@ -340,7 +243,7 @@ namespace {
             // name and wrap/unwrap agree regardless of casing (see
             // NormalizeService).
             if (version == kFormatVersion2) {
-                v2_kek->WrappingKey(normalized_service, header, wrapping_key);
+                v2_kek->WrappingKey(normalized_service, header, wrapping_key.span());
             } else {
                 const ResolvedKek &kek = OpenedV1Kek(v1_kek);
                 DeriveWrappingKey(kek.provider.get(), kek.key.get(), normalized_service, authenticated, wrapping_key);
@@ -557,90 +460,20 @@ extern "C" HKDFGUARD_API int hkdfguard_unwrap_dek(
             return fail(HKDFGUARD_ERR_INVALID_ARGUMENT); // a declared capacity with nowhere to write
         }
 
-        std::wstring service_name = ServiceToWide(normalized_service);
-
-        // Validates the payload's shape/version and hands back pointers
-        // into `wrapped` for each field (see wire_format.h/.cpp) - throws
-        // HKDFGUARD_ERR_PAYLOAD_MALFORMED on anything that doesn't look like a
-        // genuine payload of either version.
-        ParsedWrappedDek parsed = ParseWrappedDek(wrapped, wrapped_len);
-
-        // The one version this host accepts (ClassicalMode), checked before
-        // any key is opened: a payload of the other version is refused
-        // outright, never tried. The version byte is also bound into each
-        // version's key derivation and AAD, so rewriting it gains nothing.
-        const uint8_t version = RequirePayloadVersion();
-        if (parsed.version != version) {
-            throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED,
-                                 "payload version is not the one this host's ClassicalMode policy uses");
-        }
-
-        // Open (never create) the KEK the payload's routing fields select,
-        // of this version.
-        std::optional<ResolvedKek> v1_kek;
-        std::unique_ptr<V2Kek> v2_kek;
-        if (version == kFormatVersion2) {
-            v2_kek = OpenV2KekForUnwrap(service_name, parsed.provider_type, parsed.key_id);
-        } else {
-            v1_kek.emplace(OpenKekForUnwrap(service_name, parsed.provider_type, parsed.key_id));
-        }
-
-        // Is that actually the KEK this payload was wrapped under? Compared
-        // before deriving the wrapping key so a payload for a different or
-        // rotated KEK fails precisely (HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH),
-        // rather than surfacing later as an authentication failure that
-        // looks identical to tampering. (Version 1 spends no TPM operation on
-        // it; version 2's fingerprint is itself a PRF output, computed in the
-        // same TPM session as the wrapping key.) Not constant-time, and
-        // needn't be: both fingerprints are public. This is a check on the
-        // key the routing fields chose, never a search for a key that
-        // matches - see wire_format.h.
-        uint8_t expected_fingerprint[kFingerprintLen];
-        if (version == kFormatVersion2) {
-            v2_kek->Fingerprint(expected_fingerprint);
-        } else {
-            ComputeKekFingerprint(OpenedV1Kek(v1_kek).key.get(), expected_fingerprint);
-        }
-        if (std::memcmp(expected_fingerprint, parsed.fingerprint, kFingerprintLen) != 0) {
-            throw HkdfGuardError(HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH, "payload was not wrapped under this KEK");
-        }
-
-        // Same authenticated bytes as WrapDekCore: the header exactly as
-        // received || the payload's (now verified) fingerprint. Taken from
-        // the received bytes, not re-serialized from the parsed fields, so
-        // the key and the tag check cover what was actually presented - and
-        // copied once, here, so the salt DeriveWrappingKey reads from them
-        // is the salt the AAD covers.
-        std::vector<uint8_t> authenticated = BuildWrappedDekAuthenticated(parsed.header, parsed.fingerprint);
-
+        // Everything after the argument checks - parse, the version rule,
+        // the KEK and its fingerprint, the wrapping key, the decryption - is
+        // the reveal encrypt/decrypt sessions share (reveal_core.h), so both
+        // run every check in the same order with the same codes. Its
+        // transient secrets go in a staging area on this stack frame, wiped
+        // when it returns or throws; the DEK is decrypted straight into the
+        // caller's buffer, with no intermediate plaintext copy.
+        ParsedWrappedDek parsed{};
         {
-            // Scoped so the key is wiped as soon as AesGcmDecrypt is done.
-            SecureBuffer<32> wrapping_key;
-            // The same 32-byte wrapping key derived at wrap time, from the
-            // header as received: version 2's PRF over the SP 800-108
-            // block, or version 1's ECDH(KEK private key, H(salt)) +
-            // HKDF-SHA512 - either possibly inside a TPM/vTPM.
-            if (version == kFormatVersion2) {
-                v2_kek->WrappingKey(normalized_service, parsed.header, wrapping_key);
-            } else {
-                const ResolvedKek &kek = OpenedV1Kek(v1_kek);
-                DeriveWrappingKey(kek.provider.get(), kek.key.get(), normalized_service, authenticated, wrapping_key);
-            }
-
-            // Decrypt directly into the caller's buffer - no intermediate
-            // plaintext staging buffer. The AAD must match what
-            // AesGcmEncrypt used at wrap time, and the key binds the
-            // normalized service name, as in WrapDekCore.
-            // ParsedWrappedDek holds raw pointers into the received payload;
-            // the fixed extents restate the sizes ParseWrappedDek checked.
-            AesGcmDecrypt(
-                wrapping_key.span(),
-                std::span<const uint8_t, kNonceLen>(parsed.nonce, kNonceLen),
-                std::span(parsed.ciphertext, kCiphertextLen),
-                authenticated,
-                std::span<const uint8_t, kTagLen>(parsed.tag, kTagLen),
-                std::span(out, static_cast<size_t>(HKDFGUARD_DEK_LEN)));
-        } // wrapping_key is zeroed here.
+            StackStaging<kRevealStagingBytes> staging;
+            parsed = UnwrapCore(
+                normalized_service, std::span(wrapped, static_cast<size_t>(wrapped_len)), staging.get(),
+                std::span<uint8_t, HKDFGUARD_DEK_LEN>(out, HKDFGUARD_DEK_LEN));
+        } // staging is wiped here.
 
         // `out` holds the only copy of the recovered plaintext DEK.
         *out_len = HKDFGUARD_DEK_LEN;
@@ -799,5 +632,45 @@ extern "C" HKDFGUARD_API int hkdfguard_harden_process_with_flags(unsigned int fl
         return HKDFGUARD_OK;
     } catch (...) {
         return HKDFGUARD_ERR_PROCESS_HARDENING_FAILED;
+    }
+}
+
+// hkdfguard_encrypt and hkdfguard_decrypt (docs/specs/aead-sessions-v1.md
+// section 4.4). The checks, the session, the cipher and the audit are in
+// aead.cpp, which catches everything and zeroes `out` on failure as
+// hkdfguard_unwrap_dek does. The catch here only guarantees that nothing
+// crosses the ABI should that ever change.
+extern "C" HKDFGUARD_API int hkdfguard_encrypt(
+    const char *service,
+    const char *key_file_path,
+    int algorithm,
+    const uint8_t *aad, int aad_len,
+    const uint8_t *plaintext, int plaintext_len,
+    char *out, int *out_len) {
+    try {
+        return aead::EncryptImpl(service, key_file_path, algorithm, aad, aad_len, plaintext, plaintext_len, out,
+                                 out_len);
+    } catch (...) {
+        if (out_len != nullptr && out != nullptr && *out_len > 0) {
+            SecureZero(out, static_cast<size_t>(*out_len));
+        }
+        return HKDFGUARD_ERR_INTERNAL_ERROR;
+    }
+}
+
+extern "C" HKDFGUARD_API int hkdfguard_decrypt(
+    const char *service,
+    const char *key_file_path,
+    int algorithm,
+    const uint8_t *aad, int aad_len,
+    const char *value, int value_len,
+    uint8_t *out, int *out_len) {
+    try {
+        return aead::DecryptImpl(service, key_file_path, algorithm, aad, aad_len, value, value_len, out, out_len);
+    } catch (...) {
+        if (out_len != nullptr && out != nullptr && *out_len > 0) {
+            SecureZero(out, static_cast<size_t>(*out_len));
+        }
+        return HKDFGUARD_ERR_INTERNAL_ERROR;
     }
 }

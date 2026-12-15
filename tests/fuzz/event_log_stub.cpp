@@ -57,4 +57,82 @@ namespace hkdfguard {
     void LogDeveloperModeKeyFile() noexcept {
         ++g_sink;
     }
+    const wchar_t *AuditCodeName(int32_t code) noexcept {
+        g_sink += static_cast<uint64_t>(code);
+        return L"(fuzz)";
+    }
+
+    void LogSessionOpened(AuditOp op, const std::string &service, const std::wstring &keyFile, uint8_t providerType,
+                          uint8_t payloadVersion, const uint8_t *kekFingerprint, const uint8_t *payload,
+                          size_t payloadLen, uint32_t refreshSeconds, uint32_t maxRefreshFailures,
+                          uint32_t idleSeconds, uint32_t memoryProtection) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(kekFingerprint, 32);
+        Touch(payload, payloadLen);
+        g_sink += static_cast<uint64_t>(op) + providerType + payloadVersion + refreshSeconds + maxRefreshFailures +
+                  idleSeconds + memoryProtection;
+    }
+
+    void LogSessionResumed(const std::string &service, const std::wstring &keyFile, uint32_t failures) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        g_sink += failures;
+    }
+
+    void LogEncryptionBudgetWarning(AuditOp op, const std::string &service, const std::wstring &keyFile,
+                                    int algorithm, uint64_t count, uint64_t limit) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        g_sink += static_cast<uint64_t>(op) + static_cast<uint64_t>(algorithm) + count + limit;
+    }
+
+    void LogSessionMemoryUnlocked(AuditOp op, const std::string &service, const std::wstring &keyFile,
+                                  unsigned long win32Error) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        g_sink += static_cast<uint64_t>(op) + win32Error;
+    }
+
+    void LogSessionSuspended(AuditOp op, const std::string &service, const std::wstring &keyFile, bool expired,
+                             uint32_t failures, const wchar_t *lastResult) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        if (lastResult != nullptr) {
+            Touch(lastResult, 2);
+        }
+        g_sink += static_cast<uint64_t>(op) + (expired ? 1u : 0u) + failures;
+    }
+
+    void LogEncryptionLimitReached(AuditOp op, const std::string &service, const std::wstring &keyFile,
+                                   int algorithm, uint64_t limit) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        g_sink += static_cast<uint64_t>(op) + static_cast<uint64_t>(algorithm) + limit;
+    }
+
+    void LogDecryptAuthFailures(const std::string &service, const std::wstring &keyFile, int algorithm,
+                                uint64_t failures) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        g_sink += static_cast<uint64_t>(algorithm) + failures;
+    }
+
+    void LogRefreshDekMismatch(const std::string &service, const std::wstring &keyFile) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+    }
+
+    void LogSessionKeyFileRefused(AuditOp op, const std::wstring &keyFile, int32_t code) noexcept {
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        g_sink += static_cast<uint64_t>(op) + static_cast<uint64_t>(code);
+    }
+
+    void LogMemoryProtectionFailed(AuditOp op, const std::string &service, const std::wstring &keyFile,
+                                   const std::wstring &reason) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(reason.data(), reason.size() * sizeof(wchar_t));
+        g_sink += static_cast<uint64_t>(op);
+    }
 } // namespace hkdfguard

@@ -3,7 +3,7 @@
 // KEK, writing the wrapped payload to a file, and retires (deletes) a KEK
 // once nothing needs it.
 //
-// Four subcommands, strictly separated:
+// Five subcommands, strictly separated:
 //
 //   provision --service-name|-sn <name>
 //       Calls hkdfguard_create_kek, which creates the KEK if it is missing
@@ -44,9 +44,23 @@
 //       is not visible to other processes via a command-line/process listing
 //       (e.g. a WMI query).
 //
+//   decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
+//           --algorithm|-alg aesgcm256|chachapoly \
+//           (--value|-v <base64> | --value-stdin | --value-file <path>) \
+//           (--secret-name|-sid <name> [--purpose configuration|cache] |
+//            --purpose none | --aad-hex <hex>) [--raw | --base64]
+//       Decrypts one value - written by hkdfguard_encrypt, or by a .NET, Go,
+//       Java, Node or Python port once its enc::v<n>:: prefix is stripped -
+//       by calling hkdfguard_decrypt like any other caller, and prints the
+//       plaintext (docs/specs/aead-sessions-v1.md section 15). The AAD is the
+//       ports' own, built from --purpose and --secret-name. Never handles the
+//       DEK: the library's session reveals it, under its own protection and
+//       audit. Needs only what an application needs: to read the key file
+//       and use the KEK.
+//
 // Calls into HkdfGuard.dll through its stable C ABI - hkdfguard_kek_exists,
-// hkdfguard_create_kek, hkdfguard_kek_fingerprint and hkdfguard_wrap_dek -
-// for everything it does with the KEK the policy selects. retire and status
+// hkdfguard_create_kek, hkdfguard_kek_fingerprint, hkdfguard_wrap_dek and
+// hkdfguard_decrypt - for everything it does with the KEK the policy selects. retire and status
 // need more than the ABI gives - one provider's key, and a delete - because
 // the ABI deliberately has no way to delete a key or address one provider's
 // copy. For a payload version 1 KEK they open the persisted key directly
@@ -54,7 +68,8 @@
 // version 2 KEK can't be inspected that way - its fingerprint needs the KEK
 // itself - so for it they use the library's own version 2 key code,
 // compiled into this tool (see "Payload version 2 KEKs" below, and
-// tools/CMakeLists.txt). Nothing else from src/ is compiled in.
+// tools/CMakeLists.txt). Apart from the strict base64 codec decrypt's
+// --base64 output uses, nothing else from src/ is compiled in.
 //
 // The KEK's `service` identity is exactly --service-name's value, passed
 // straight through to the hkdfguard_* calls, so every subcommand given the
@@ -102,6 +117,7 @@
 #include "dacl_walk.h"      // WalkAllowAces - the ACE walk shared with hkdfguard_open_file's trust checks
 // The library's version 2 key code, compiled into this tool for retire and
 // status only (see "Payload version 2 KEKs" below, and tools/CMakeLists.txt).
+#include "base64_strict.h" // Base64Encode - decrypt's --base64 output
 #include "hkdf_errors.h"  // hkdfguard::HkdfGuardError
 #include "kek_v2.h"  // InspectV2Kek, DeleteV2Kek
 #include "key_acl.h" // IsOverBroadSid, IsHostLocalAccountDomain - the --group check
@@ -112,7 +128,8 @@
 #include <bcrypt.h>
 #include <ncrypt.h> // retire/status: opening, inspecting and deleting the persisted KEK
 #include <sddl.h> // ConvertSidToStringSidW
-#include <io.h> // _get_osfhandle: whether stdout/stderr is a console (Print)
+#include <io.h> // _get_osfhandle: whether stdout/stderr is a console (Print); _setmode
+#include <fcntl.h> // _O_BINARY: decrypt's --raw and --base64 output
 
 #include <algorithm>
 #include <array>
@@ -125,6 +142,7 @@
 #include <exception>
 #include <cctype>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -235,6 +253,35 @@ namespace {
         std::string serviceName;
     };
 
+    // Where decrypt's value comes from. Unlike a DEK it may be an argument:
+    // it is ciphertext.
+    enum class ValueSource { Argument, Stdin, File };
+
+    // decrypt's output (docs/specs/aead-sessions-v1.md section 15.5).
+    enum class DecryptOutput { Text, Raw, Base64 };
+
+    struct DecryptArgs {
+        std::string keyFilePath;
+        std::string serviceName;
+        int algorithm = 0; // HKDFGUARD_AEAD_*
+        ValueSource valueSource = ValueSource::Argument;
+        std::string value;          // --value's text, or --value-file's path
+        std::vector<uint8_t> aad{}; // built from --purpose and --secret-name, or --aad-hex
+        DecryptOutput output = DecryptOutput::Text;
+
+        DecryptArgs() = default;
+        // The value and the AAD are wiped on every exit (section 15.4 step
+        // 5). Neither is secret, but neither is kept either.
+        ~DecryptArgs() {
+            SecureZeroMemory(value.data(), value.size());
+            SecureZeroMemory(aad.data(), aad.size());
+        }
+        DecryptArgs(const DecryptArgs &) = delete;
+        DecryptArgs &operator=(const DecryptArgs &) = delete;
+        DecryptArgs(DecryptArgs &&) = delete;
+        DecryptArgs &operator=(DecryptArgs &&) = delete;
+    };
+
     enum class ParseOutcome { Run, Help };
 
     // The one usage text, printed for every help request and after every
@@ -249,6 +296,10 @@ namespace {
             L"  %ls retire --service-name|-sn <name> (--fingerprint|-fp <hex> | --corrupt)\n"
             L"       [--provider tpm|software] [--version 1|2]\n"
             L"  %ls status --service-name|-sn <name>\n"
+            L"  %ls decrypt --key-file-path|-kf <path> --service-name|-sn <name> --algorithm|-alg aesgcm256|chachapoly\n"
+            L"       (--value|-v <base64> | --value-stdin | --value-file <path>)\n"
+            L"       (--secret-name|-sid <name> [--purpose configuration|cache] | --purpose none | --aad-hex <hex>)\n"
+            L"       [--raw | --base64]\n"
             L"\n"
             L"provision  ensures a KEK exists for the service. Run once, at deployment time, from an\n"
             L"           elevated prompt; this is the only command that creates keys. Prints the\n"
@@ -269,6 +320,15 @@ namespace {
             L"status     reports the payload version, whether the service has a KEK, which provider\n"
             L"           holds it, and its fingerprint, and lists every other key under its name.\n"
             L"           Read-only: never creates or deletes anything.\n"
+            L"decrypt    decrypts one value written by hkdfguard_encrypt or by a .NET, Go, Java, Node\n"
+            L"           or Python port, and prints the plaintext and a newline (--raw: the exact\n"
+            L"           bytes; --base64: base64 of them and a newline). The value is bare base64:\n"
+            L"           strip an enc::v<n>:: prefix first. The AAD is the ports' own:\n"
+            L"           \"HkdfGuard.EncryptedConfiguration:\" (--purpose configuration, the default)\n"
+            L"           or \"HkdfGuard.Cache:\" (--purpose cache) plus --secret-name with ASCII a-z\n"
+            L"           upper-cased; --purpose none binds no AAD. Needs only what the application\n"
+            L"           needs: to read the key file and use the KEK. Text is refused if it isn't\n"
+            L"           UTF-8, or holds control characters and stdout is a console.\n"
             L"\n"
             L"The DEK is base64 of exactly 32 bytes, read from stdin or a file -- never\n"
             L"from a command-line argument or an environment variable, both of which are\n"
@@ -286,14 +346,22 @@ namespace {
             L"  icacls C:\\HkdfGuardKeys /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F\n"
             L"         *S-1-5-32-545:(OI)(CI)RX\n"
             L"  %ls status -sn svc\n"
-            L"  %ls retire -sn svc -fp <fingerprint printed by provision>\n",
+            L"  %ls retire -sn svc -fp <fingerprint printed by provision>\n"
+            L"  %ls decrypt -kf C:\\HkdfGuardKeys\\app\\key.bin -sn svc -alg aesgcm256 -sid ConnectionStrings:Db\n"
+            L"         -v ($value -replace '^enc::v\\d+::', '')\n"
+            L"  $value -replace '^enc::v\\d+::', '' | %ls decrypt -kf C:\\HkdfGuardKeys\\app\\key.bin -sn svc\n"
+            L"         -alg chachapoly --purpose none --value-stdin --raw\n"
+            L"\n"
+            L"Assigning decrypt's output to a variable, and above all to an environment variable,\n"
+            L"hands the secret to every process started from there: pipe --raw straight into the\n"
+            L"program that needs it instead.\n",
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
-            kProgramName, kProgramName);
+            kProgramName, kProgramName, kProgramName, kProgramName, kProgramName);
     }
 
     // The subcommand list every "missing/unknown subcommand" error names.
-    // Matches the macOS tool's message (tests/test_cli.ps1).
-    constexpr char kSubcommandList[] = "`provision`, `wrap`, `retire` or `status`";
+    // The other platforms' tools word it the same way (tests/test_cli.ps1).
+    constexpr char kSubcommandList[] = "`provision`, `wrap`, `retire`, `status` or `decrypt`";
 
     // Stores a flag's value, refusing a second one rather than letting the
     // last win: `-kf a.key ... -kf b.key` is ambiguous about which file the
@@ -552,6 +620,194 @@ namespace {
         }
         if (!serviceName) throw CliError("status: missing required --service-name|-sn");
         out.serviceName = *serviceName;
+        return ParseOutcome::Run;
+    }
+
+    // The AAD prefixes the ports bind (docs/specs/aead-sessions-v1.md
+    // section 15.3): .NET's ProtectedConfigurationPurpose.AadFor and
+    // ProtectedCacheBase.
+    constexpr char kAadPrefixConfiguration[] = "HkdfGuard.EncryptedConfiguration:";
+    constexpr char kAadPrefixCache[] = "HkdfGuard.Cache:";
+
+    // A decrypt flag's value (argv[i + 1]): present, not empty, and not
+    // starting with '-'. Without that last rule a forgotten value swallows
+    // the next flag: `-kf --value-stdin` would read a key file named
+    // "--value-stdin" and drop the flag. No legitimate value starts with '-':
+    // not base64, a service name, an algorithm or a purpose, and a path can
+    // be written .\-name. The value itself is never echoed.
+    std::string DecryptFlagValue(int argc, char *argv[], int &i, const std::string &flag, const char *longName) {
+        if (i + 1 >= argc) {
+            throw CliError(flag + " requires a value");
+        }
+        std::string value = argv[++i];
+        if (value.empty()) {
+            throw CliError(std::string(longName) + " must not be empty");
+        }
+        if (value.front() == '-') {
+            throw CliError(flag + " requires a value, but the next argument starts with '-'");
+        }
+        return value;
+    }
+
+    // Even-length hex, either case, as bytes; nullopt for anything else. An
+    // empty string is no bytes.
+    std::optional<std::vector<uint8_t>> ParseHexBytes(const std::string &text) {
+        if (text.size() % 2 != 0) {
+            return std::nullopt;
+        }
+        auto nibble = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        std::vector<uint8_t> bytes(text.size() / 2);
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            const int hi = nibble(text[2 * i]);
+            const int lo = nibble(text[2 * i + 1]);
+            if (hi < 0 || lo < 0) {
+                return std::nullopt;
+            }
+            bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+        }
+        return bytes;
+    }
+
+    // The ports' AAD for a secret name: the prefix, then the name's UTF-8
+    // with ASCII a-z upper-cased and every other character unchanged - what
+    // .NET's ToUpperInvariant does to the names the ports use, without
+    // folding anything outside ASCII ("Café" binds "CAFé").
+    std::vector<uint8_t> PortAad(const char *prefix, const std::string &secretName) {
+        std::vector<uint8_t> aad(prefix, prefix + std::strlen(prefix));
+        aad.reserve(aad.size() + secretName.size());
+        for (const char c : secretName) {
+            aad.push_back(static_cast<uint8_t>((c >= 'a' && c <= 'z') ? c - ('a' - 'A') : c));
+        }
+        return aad;
+    }
+
+    // Same argv[2]-onward convention as ParseProvisionArgs above. The rules
+    // of docs/specs/aead-sessions-v1.md section 15.1: every flag at most
+    // once, no value starting with '-', unknown flags and other commands'
+    // flags refused. A --secret-name with an unpaired surrogate never gets
+    // here: wmain refuses any argument that isn't valid Unicode, as .NET
+    // refuses such a name.
+    ParseOutcome ParseDecryptArgs(int argc, char *argv[], DecryptArgs &out) {
+        std::optional<std::string> keyFilePath;
+        std::optional<std::string> serviceName;
+        std::optional<std::string> secretName;
+        std::optional<std::string> algorithm;
+        std::optional<std::string> purpose;
+        std::optional<std::string> aadHex;
+        std::optional<ValueSource> source;
+        std::string value;
+        std::optional<DecryptOutput> output;
+        // A second value source or output mode is refused rather than
+        // letting the last win, as for wrap's DEK sources.
+        auto oneSource = [&](ValueSource s) {
+            if (source) {
+                throw CliError("give exactly one of --value, --value-stdin or --value-file");
+            }
+            source = s;
+        };
+        auto oneOutput = [&](DecryptOutput o) {
+            if (output) {
+                throw CliError("give at most one of --raw or --base64");
+            }
+            output = o;
+        };
+
+        for (int i = 2; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                return ParseOutcome::Help;
+            }
+            if (arg == "--key-file-path" || arg == "-kf") {
+                SetOnce(keyFilePath, "--key-file-path", DecryptFlagValue(argc, argv, i, arg, "--key-file-path"));
+            } else if (arg == "--service-name" || arg == "-sn") {
+                SetOnce(serviceName, "--service-name", DecryptFlagValue(argc, argv, i, arg, "--service-name"));
+            } else if (arg == "--secret-name" || arg == "-sid") {
+                SetOnce(secretName, "--secret-name", DecryptFlagValue(argc, argv, i, arg, "--secret-name"));
+            } else if (arg == "--algorithm" || arg == "-alg") {
+                std::string v = DecryptFlagValue(argc, argv, i, arg, "--algorithm");
+                // Exactly these names. The older "aes-256-gcm" spellings
+                // name other formats elsewhere, so they are not aliases.
+                if (v != "aesgcm256" && v != "chachapoly") {
+                    throw CliError("--algorithm must be `aesgcm256` or `chachapoly`, got \"" + v + "\"");
+                }
+                SetOnce(algorithm, "--algorithm", v);
+            } else if (arg == "--purpose") {
+                std::string v = DecryptFlagValue(argc, argv, i, arg, "--purpose");
+                if (v != "configuration" && v != "cache" && v != "none") {
+                    throw CliError("--purpose must be `configuration`, `cache` or `none`, got \"" + v + "\"");
+                }
+                SetOnce(purpose, "--purpose", v);
+            } else if (arg == "--value" || arg == "-v") {
+                std::string v = DecryptFlagValue(argc, argv, i, arg, "--value");
+                oneSource(ValueSource::Argument);
+                value = std::move(v);
+            } else if (arg == "--value-stdin") {
+                oneSource(ValueSource::Stdin);
+            } else if (arg == "--value-file") {
+                std::string v = DecryptFlagValue(argc, argv, i, arg, "--value-file");
+                oneSource(ValueSource::File);
+                value = std::move(v);
+            } else if (arg == "--aad-hex") {
+                // May be empty (--aad-hex ""), unlike every other value.
+                if (i + 1 >= argc) {
+                    throw CliError("--aad-hex requires a value (\"\" for none)");
+                }
+                std::string v = argv[++i];
+                if (!v.empty() && v.front() == '-') {
+                    throw CliError("--aad-hex requires a value, but the next argument starts with '-'");
+                }
+                SetOnce(aadHex, "--aad-hex", v);
+            } else if (arg == "--raw") {
+                oneOutput(DecryptOutput::Raw);
+            } else if (arg == "--base64") {
+                oneOutput(DecryptOutput::Base64);
+            } else if (arg == "--dek-stdin" || arg == "--dek-file" || arg == "--force" || arg == "-f" ||
+                       arg == "--group" || arg == "-g") {
+                throw CliError(arg + " is not valid for `decrypt`; it belongs to `wrap`");
+            } else if (arg == "--fingerprint" || arg == "-fp" || arg == "--corrupt" || arg == "--provider" ||
+                       arg == "--version") {
+                throw CliError(arg + " is not valid for `decrypt`; it belongs to `retire`");
+            } else {
+                throw CliError("unrecognized argument for `decrypt`: " + arg);
+            }
+        }
+
+        if (!keyFilePath) throw CliError("decrypt: missing required --key-file-path|-kf");
+        if (!serviceName) throw CliError("decrypt: missing required --service-name|-sn");
+        if (!algorithm) throw CliError("decrypt: missing required --algorithm|-alg <aesgcm256|chachapoly>");
+        if (!source) throw CliError("decrypt: missing required --value, --value-stdin or --value-file <path>");
+
+        if (aadHex) {
+            if (secretName || purpose) {
+                throw CliError("decrypt: --aad-hex can't be combined with --secret-name or --purpose");
+            }
+            std::optional<std::vector<uint8_t>> bytes = ParseHexBytes(*aadHex);
+            if (!bytes) {
+                throw CliError("--aad-hex must be an even number of hex digits (0-9, a-f, A-F)");
+            }
+            out.aad = std::move(*bytes);
+        } else if (purpose && *purpose == "none") {
+            if (secretName) {
+                throw CliError("decrypt: --purpose none takes no --secret-name");
+            }
+            // No AAD: out.aad stays empty.
+        } else if (!secretName) {
+            throw CliError("decrypt: missing required --secret-name|-sid (or --purpose none, or --aad-hex)");
+        } else {
+            out.aad = PortAad(purpose && *purpose == "cache" ? kAadPrefixCache : kAadPrefixConfiguration, *secretName);
+        }
+
+        out.keyFilePath = *keyFilePath;
+        out.serviceName = *serviceName;
+        out.algorithm = (*algorithm == "aesgcm256") ? HKDFGUARD_AEAD_AES_256_GCM : HKDFGUARD_AEAD_CHACHA20_POLY1305;
+        out.valueSource = *source;
+        out.value = std::move(value);
+        out.output = output.value_or(DecryptOutput::Text);
         return ParseOutcome::Run;
     }
 
@@ -814,6 +1070,53 @@ namespace {
 
     // MARK: - Wrap / provision
 
+    // decrypt's own failure categories (docs/specs/aead-sessions-v1.md
+    // section 15.6): stable stems that tests on every platform match.
+    constexpr char kValueMalformed[] = "value is not a valid encrypted value";
+    constexpr char kPlaintextNotText[] = "plaintext is not printable text; use --raw or --base64";
+
+    // The status code's name in include/hkdfguard.h, for messages that name
+    // it (decrypt's, per section 15.6).
+    std::string StatusName(int32_t code) {
+        switch (code) {
+            case HKDFGUARD_OK: return "HKDFGUARD_OK";
+            case HKDFGUARD_ERR_INVALID_ARGUMENT: return "HKDFGUARD_ERR_INVALID_ARGUMENT";
+            case HKDFGUARD_ERR_BUFFER_TOO_SMALL: return "HKDFGUARD_ERR_BUFFER_TOO_SMALL";
+            case HKDFGUARD_ERR_PROVIDER_UNAVAILABLE: return "HKDFGUARD_ERR_PROVIDER_UNAVAILABLE";
+            case HKDFGUARD_ERR_PROVIDER_ERROR: return "HKDFGUARD_ERR_PROVIDER_ERROR";
+            case HKDFGUARD_ERR_CRYPTO_ERROR: return "HKDFGUARD_ERR_CRYPTO_ERROR";
+            case HKDFGUARD_ERR_INTERNAL_ERROR: return "HKDFGUARD_ERR_INTERNAL_ERROR";
+            case HKDFGUARD_ERR_INVALID_SERVICE_NAME: return "HKDFGUARD_ERR_INVALID_SERVICE_NAME";
+            case HKDFGUARD_ERR_POLICY_INVALID: return "HKDFGUARD_ERR_POLICY_INVALID";
+            case HKDFGUARD_ERR_PAYLOAD_MALFORMED: return "HKDFGUARD_ERR_PAYLOAD_MALFORMED";
+            case HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED: return "HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED";
+            case HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED: return "HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED";
+            case HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED: return "HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED";
+            case HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH: return "HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH";
+            case HKDFGUARD_ERR_KEK_NOT_FOUND: return "HKDFGUARD_ERR_KEK_NOT_FOUND";
+            case HKDFGUARD_ERR_KEK_ACCESS_DENIED: return "HKDFGUARD_ERR_KEK_ACCESS_DENIED";
+            case HKDFGUARD_ERR_KEK_INVALID: return "HKDFGUARD_ERR_KEK_INVALID";
+            case HKDFGUARD_ERR_PROCESS_HARDENING_FAILED: return "HKDFGUARD_ERR_PROCESS_HARDENING_FAILED";
+            case HKDFGUARD_ERR_FILE_NOT_FOUND: return "HKDFGUARD_ERR_FILE_NOT_FOUND";
+            case HKDFGUARD_ERR_FILE_ACCESS_DENIED: return "HKDFGUARD_ERR_FILE_ACCESS_DENIED";
+            case HKDFGUARD_ERR_FILE_IO: return "HKDFGUARD_ERR_FILE_IO";
+            case HKDFGUARD_ERR_FILE_TOO_SHORT: return "HKDFGUARD_ERR_FILE_TOO_SHORT";
+            case HKDFGUARD_ERR_FILE_TOO_LONG: return "HKDFGUARD_ERR_FILE_TOO_LONG";
+            case HKDFGUARD_ERR_FILE_PLAINTEXT_KEY: return "HKDFGUARD_ERR_FILE_PLAINTEXT_KEY";
+            case HKDFGUARD_ERR_FILE_MALFORMED: return "HKDFGUARD_ERR_FILE_MALFORMED";
+            case HKDFGUARD_ERR_FILE_UNTRUSTED: return "HKDFGUARD_ERR_FILE_UNTRUSTED";
+            case HKDFGUARD_ERR_WIN_GROUP_INVALID: return "HKDFGUARD_ERR_WIN_GROUP_INVALID";
+            case HKDFGUARD_ERR_SESSION_SUSPENDED: return "HKDFGUARD_ERR_SESSION_SUSPENDED";
+            case HKDFGUARD_ERR_SESSION_LIMIT_REACHED: return "HKDFGUARD_ERR_SESSION_LIMIT_REACHED";
+            case HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED: return "HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED";
+            case HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED: return "HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED";
+            case HKDFGUARD_ERR_CIPHERTEXT_MALFORMED: return "HKDFGUARD_ERR_CIPHERTEXT_MALFORMED";
+            case HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED: return "HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED";
+            case HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED: return "HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED";
+            default: return "status " + std::to_string(code);
+        }
+    }
+
     std::string DescribeStatus(int32_t code) {
         switch (code) {
             case HKDFGUARD_OK: return "success";
@@ -843,6 +1146,13 @@ namespace {
             case HKDFGUARD_ERR_FILE_PLAINTEXT_KEY: return "the file looks like an UNWRAPPED 32-byte key (raw, optionally with a line ending, or its hex or base64) - it may hold a plaintext key; treat it as exposed";
             case HKDFGUARD_ERR_FILE_MALFORMED: return "the wrapped-key file is the right size but does not hold a valid wrapped key";
             case HKDFGUARD_ERR_FILE_UNTRUSTED: return "the wrapped-key path is, or passes through, a symbolic link, junction or other reparse point, uses an 8.3 short name, or is not on a local drive (UNC, mapped or SUBST drive, device); or the file or a folder above it is owned by, or lets, an untrusted account write or replace it (trusted are SYSTEM, Administrators and TrustedInstaller, plus the deployer groups and their members under the production security model, or this account under the developer model); or a folder above it, other than the drive root, lets such an account create files or folders in it (as C:\\ProgramData and C:\\Windows\\Temp do)";
+            case HKDFGUARD_ERR_SESSION_SUSPENDED: return "the key file's session is suspended: its keys could not be revealed again from the key file and KEK (events 2009 and 2010 in the Application log say why); retry later";
+            case HKDFGUARD_ERR_SESSION_LIMIT_REACHED: return "this process already holds the policy's maximum number of key files";
+            case HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED: return "this key has reached its encryption limit in this process; rotate the DEK";
+            case HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED: return "the algorithm is not one this HkdfGuard.dll supports";
+            case HKDFGUARD_ERR_CIPHERTEXT_MALFORMED: return kValueMalformed;
+            case HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED: return "the value failed authentication: wrong key file, service, secret name, purpose or algorithm, or the value was altered";
+            case HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED: return "the session's keys could not be locked into memory as the SessionRequireLockedMemory policy requires (event 2005 in the Application log says why)";
             default: return "unknown status code " + std::to_string(code);
         }
     }
@@ -3078,6 +3388,374 @@ namespace {
             args.keyFilePath.c_str(), wrapped.size(), access.c_str(), service.c_str());
     }
 
+    // MARK: - Run: decrypt
+
+    // Most text a value may be, from stdin or a file (section 15.2).
+    constexpr size_t kMaxValueInputLen = size_t{1} << 20;
+
+    // One VirtualAlloc'd region, never grown or moved, wiped before it's
+    // freed. With `lock` it is also locked into RAM, so what it holds is
+    // never written to the page file - or, if that can't be done, it is not
+    // allocated at all: the plaintext's buffer must be locked (section 15.4
+    // step 3). VirtualLock counts against the process's minimum working set,
+    // which is small by default and which the library's session pages draw on
+    // too, so the minimum is first raised by exactly this region's size: the
+    // library keeps the headroom it had.
+    class WipedRegion {
+    public:
+        WipedRegion(size_t size, bool lock, const char *what)
+            : size_(size == 0 ? 1 : size),
+              base_(static_cast<BYTE *>(VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) {
+            if (base_ == nullptr) {
+                throw CliError(std::string("could not allocate ") + what + ": " + FormatWin32Error(GetLastError()));
+            }
+            if (!lock) {
+                return;
+            }
+            SIZE_T minimum = 0;
+            SIZE_T maximum = 0;
+            if (GetProcessWorkingSetSize(GetCurrentProcess(), &minimum, &maximum)) {
+                const SIZE_T newMinimum = minimum + size_;
+                // Best effort: if the minimum can't be raised, VirtualLock
+                // still decides below.
+                SetProcessWorkingSetSize(GetCurrentProcess(), newMinimum, (std::max)(maximum, newMinimum));
+            }
+            if (VirtualLock(base_, size_) == FALSE) {
+                const DWORD err = GetLastError();
+                VirtualFree(base_, 0, MEM_RELEASE);
+                base_ = nullptr;
+                throw CliError(
+                    std::string("could not lock ") + what + " into memory (VirtualLock: " + FormatWin32Error(err) +
+                    "); refusing to decrypt into memory that could be written to the page file");
+            }
+            locked_ = true;
+        }
+
+        ~WipedRegion() {
+            if (base_ == nullptr) {
+                return;
+            }
+            SecureZeroMemory(base_, size_);
+            if (locked_) {
+                VirtualUnlock(base_, size_);
+            }
+            VirtualFree(base_, 0, MEM_RELEASE);
+        }
+
+        WipedRegion(const WipedRegion &) = delete;
+        WipedRegion &operator=(const WipedRegion &) = delete;
+        WipedRegion(WipedRegion &&) = delete;
+        WipedRegion &operator=(WipedRegion &&) = delete;
+
+        [[nodiscard]] BYTE *bytes() const { return base_; }
+        [[nodiscard]] size_t size() const { return size_; }
+
+    private:
+        size_t size_;
+        BYTE *base_ = nullptr;
+        bool locked_ = false;
+    };
+
+    // Reads `in` to its end into `region` (kMaxValueInputLen + 1 bytes) and
+    // returns how many bytes it held, refusing more than kMaxValueInputLen
+    // as VALUE_MALFORMED. ReadFile, not the C runtime, so no FILE buffer
+    // keeps a copy.
+    size_t ReadValueBounded(HANDLE in, const std::string &what, const WipedRegion &region) {
+        size_t len = 0;
+        for (;;) {
+            const size_t room = region.size() - len;
+            if (room == 0) {
+                throw CliError(kValueMalformed); // over kMaxValueInputLen
+            }
+            DWORD got = 0;
+            if (!ReadFile(in, region.bytes() + len, static_cast<DWORD>(room), &got, nullptr)) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_BROKEN_PIPE) {
+                    break; // the writing end of a pipe closed: end of input
+                }
+                throw CliError("failed to read " + what + ": " + FormatWin32Error(err));
+            }
+            if (got == 0) {
+                break;
+            }
+            len += got;
+        }
+        if (len > kMaxValueInputLen) {
+            throw CliError(kValueMalformed);
+        }
+        return len;
+    }
+
+    // --value-file: the path rules of --dek-file (ReadDekFile) - exact
+    // names, a local drive, reached by the walk without following a link,
+    // a regular file opened as itself, no 8.3 short name - but not its owner
+    // and ACL rule: this file holds ciphertext (section 15.2).
+    size_t ReadValueFile(const std::string &path, const WipedRegion &region) {
+        const std::string what = "--value-file " + path;
+        RequireExactPathNames(path, what);
+        RequireLocalDrivePath(path, what);
+        const std::string expected = FullPath(path);
+        hkdfguard_nofollow::FolderChain chain = WalkToParent(expected, what);
+
+        hkdfguard_nofollow::Handle file;
+        DWORD err = 0;
+        if (!hkdfguard_nofollow::OpenRelative(
+                chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, 0, nullptr, file, err)) {
+            throw CliError("failed to open " + what + ": " + FormatWin32Error(err));
+        }
+        if (GetFileType(file.get()) != FILE_TYPE_DISK) {
+            throw CliError(what + " is not a regular file");
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(file.get(), &info)) {
+            throw CliError("failed to examine " + what + ": " + FormatWin32Error(GetLastError()));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            throw CliError(what + " is a symbolic link, junction or other reparse point; refusing to follow it");
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            throw CliError(what + " is not a regular file");
+        }
+        const std::string actual = TrimTrailingSeparators(FinalPathOfHandle(file.get(), path));
+        if (!EqualsIgnoreCase(actual, TrimTrailingSeparators(expected))) {
+            throw CliError(
+                what + " uses an 8.3 short name (such as PROGRA~1), resolving to \"" + actual +
+                "\"; give its full local path");
+        }
+        return ReadValueBounded(file.get(), what, region);
+    }
+
+    // The value's text from stdin or --value-file, in `region`, less one
+    // trailing LF or CRLF (section 15.2). Nothing else is stripped: no other
+    // whitespace, and no byte-order mark, is part of a valid value.
+    size_t ReadValueInto(const DecryptArgs &args, const WipedRegion &region) {
+        size_t len = 0;
+        if (args.valueSource == ValueSource::File) {
+            len = ReadValueFile(args.value, region);
+        } else {
+            HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+            if (in == nullptr || in == INVALID_HANDLE_VALUE) {
+                throw CliError(kValueMalformed); // no stdin: empty input
+            }
+            len = ReadValueBounded(in, "the value on stdin", region);
+        }
+        const BYTE *text = region.bytes();
+        if (len >= 1 && text[len - 1] == '\n') {
+            --len;
+            if (len >= 1 && text[len - 1] == '\r') {
+                --len;
+            }
+        }
+        return len;
+    }
+
+    // The plaintext capacity a value needs: its decoded length less the
+    // nonce and tag, or 0 for text too malformed to size - which the
+    // library then refuses as CIPHERTEXT_MALFORMED before anything else
+    // (section 15.4 step 3). Public: decided by the length and the padding.
+    size_t PlaintextCapacity(const char *text, size_t len) {
+        if (len == 0 || len % 4 != 0) {
+            return 0;
+        }
+        size_t padding = 0;
+        if (text[len - 1] == '=') {
+            padding = (text[len - 2] == '=') ? 2 : 1;
+        }
+        const size_t decoded = len / 4 * 3 - padding;
+        return decoded > HKDFGUARD_AEAD_OVERHEAD ? decoded - HKDFGUARD_AEAD_OVERHEAD : 0;
+    }
+
+    // Whether `bytes` is well-formed UTF-8 (RFC 3629: no overlong form, no
+    // surrogate, nothing past U+10FFFF). `hasControls` is set when it holds
+    // a character that could rewrite a terminal (section 15.5): a C0 control
+    // other than TAB or LF, DEL, or a C1 control (U+0080-U+009F).
+    bool IsUtf8Text(const BYTE *bytes, size_t len, bool &hasControls) {
+        hasControls = false;
+        size_t i = 0;
+        while (i < len) {
+            const BYTE lead = bytes[i];
+            uint32_t cp = 0;
+            size_t extra = 0;
+            uint32_t minimum = 0;
+            if (lead < 0x80) {
+                cp = lead;
+            } else if ((lead & 0xE0) == 0xC0) {
+                cp = lead & 0x1Fu;
+                extra = 1;
+                minimum = 0x80;
+            } else if ((lead & 0xF0) == 0xE0) {
+                cp = lead & 0x0Fu;
+                extra = 2;
+                minimum = 0x800;
+            } else if ((lead & 0xF8) == 0xF0) {
+                cp = lead & 0x07u;
+                extra = 3;
+                minimum = 0x10000;
+            } else {
+                return false;
+            }
+            if (len - i - 1 < extra) {
+                return false;
+            }
+            for (size_t k = 1; k <= extra; ++k) {
+                const BYTE next = bytes[i + k];
+                if ((next & 0xC0) != 0x80) {
+                    return false;
+                }
+                cp = (cp << 6) | (next & 0x3Fu);
+            }
+            if (cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                return false;
+            }
+            if ((cp < 0x20 && cp != '\t' && cp != '\n') || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F)) {
+                hasControls = true;
+            }
+            i += 1 + extra;
+        }
+        return true;
+    }
+
+    // Writes `len` bytes to stdout in one WriteFile, which has written all
+    // of them or failed: a short or failed write (a closed pipe included) is
+    // an error, never retried (section 15.5).
+    void WriteStdoutOnce(HANDLE out, const BYTE *data, size_t len) {
+        if (len == 0) {
+            return;
+        }
+        DWORD written = 0;
+        if (!WriteFile(out, data, static_cast<DWORD>(len), &written, nullptr)) {
+            throw CliError("could not write the plaintext to stdout: " + FormatWin32Error(GetLastError()));
+        }
+        if (written != len) {
+            throw CliError(
+                "could not write the plaintext to stdout: " + std::to_string(written) + " of " +
+                std::to_string(len) + " bytes written");
+        }
+    }
+
+    // Section 15.5. `render` is locked scratch for what is written - the
+    // plaintext and its newline, its UTF-16 form, or its base64 - so the
+    // plaintext is never copied anywhere unlocked. Every refusal comes
+    // before the first byte is written, so a failed run leaves stdout empty.
+    void WritePlaintext(DecryptOutput mode, const BYTE *plaintext, size_t len, BYTE *render, size_t renderCapacity) {
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (out == nullptr || out == INVALID_HANDLE_VALUE) {
+            throw CliError("no stdout to write the plaintext to");
+        }
+
+        if (mode == DecryptOutput::Raw || mode == DecryptOutput::Base64) {
+            // Bytes go out as they are. WriteFile bypasses the C runtime, so
+            // this is belt and braces: nothing may add a CR to the output.
+            fflush(stdout);
+            if (_setmode(_fileno(stdout), _O_BINARY) == -1) {
+                throw CliError("could not put stdout in binary mode");
+            }
+            if (mode == DecryptOutput::Raw) {
+                WriteStdoutOnce(out, plaintext, len);
+                return;
+            }
+            const size_t encoded = hkdfguard::Base64EncodedLen(len);
+            hkdfguard::Base64Encode(std::span<const uint8_t>(plaintext, len), reinterpret_cast<char *>(render));
+            render[encoded] = '\n';
+            WriteStdoutOnce(out, render, encoded + 1);
+            return;
+        }
+
+        bool hasControls = false;
+        if (!IsUtf8Text(plaintext, len, hasControls)) {
+            throw CliError(kPlaintextNotText);
+        }
+        DWORD consoleMode = 0;
+        if (GetConsoleMode(out, &consoleMode) == FALSE) {
+            // A file or pipe: the UTF-8 bytes and one LF, in one write.
+            std::memcpy(render, plaintext, len);
+            render[len] = '\n';
+            WriteStdoutOnce(out, render, len + 1);
+            return;
+        }
+        // A console: control characters could rewrite it, so they are
+        // refused there; and text goes as UTF-16, so it reads correctly
+        // whatever the console's code page.
+        if (hasControls) {
+            throw CliError(kPlaintextNotText);
+        }
+        auto *wide = reinterpret_cast<wchar_t *>(render);
+        const size_t wideCapacity = renderCapacity / sizeof(wchar_t);
+        size_t wideLen = 0;
+        if (len > 0) {
+            const int converted = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                                      reinterpret_cast<const char *>(plaintext), static_cast<int>(len),
+                                                      wide, static_cast<int>(wideCapacity - 1));
+            if (converted <= 0) {
+                throw CliError(kPlaintextNotText);
+            }
+            wideLen = static_cast<size_t>(converted);
+        }
+        wide[wideLen++] = L'\n';
+        size_t done = 0;
+        while (done < wideLen) {
+            DWORD written = 0;
+            if (!WriteConsoleW(out, wide + done, static_cast<DWORD>(wideLen - done), &written, nullptr) ||
+                written == 0) {
+                throw CliError("could not write the plaintext to the console: " + FormatWin32Error(GetLastError()));
+            }
+            done += written;
+        }
+    }
+
+    // docs/specs/aead-sessions-v1.md section 15.4. The process was hardened
+    // with the strict flag before anything was parsed (wmain).
+    void RunDecrypt(DecryptArgs &args) {
+        ValidateServiceCharset(args.serviceName);
+
+        // The value: --value's own text, or what stdin or --value-file held.
+        std::optional<WipedRegion> input;
+        const char *value = nullptr;
+        size_t valueLen = 0;
+        if (args.valueSource == ValueSource::Argument) {
+            value = args.value.data();
+            valueLen = args.value.size();
+        } else {
+            input.emplace(kMaxValueInputLen + 1, false, "the value's buffer");
+            valueLen = ReadValueInto(args, *input);
+            value = reinterpret_cast<const char *>(input->bytes());
+        }
+        if (valueLen == 0 || valueLen > kMaxValueInputLen) {
+            throw CliError(kValueMalformed);
+        }
+
+        // One locked region: the plaintext, then the scratch it is
+        // rendered into - UTF-16 for a console (at most one unit per UTF-8
+        // byte, and a newline) or base64 and a newline.
+        const size_t capacity = PlaintextCapacity(value, valueLen);
+        const size_t renderOffset = (capacity + 7) & ~size_t{7}; // aligned for UTF-16
+        const size_t renderCapacity =
+                (std::max)(hkdfguard::Base64EncodedLen(capacity) + 1, (capacity + 1) * sizeof(wchar_t));
+        WipedRegion locked(renderOffset + renderCapacity, true, "the plaintext's buffer");
+        BYTE *plaintext = locked.bytes();
+
+        int plaintextLen = static_cast<int>(capacity);
+        const int rc = hkdfguard_decrypt(
+            args.serviceName.c_str(), args.keyFilePath.c_str(), args.algorithm,
+            args.aad.empty() ? nullptr : args.aad.data(), static_cast<int>(args.aad.size()),
+            value, static_cast<int>(valueLen), capacity == 0 ? nullptr : plaintext, &plaintextLen);
+        if (rc == HKDFGUARD_ERR_CIPHERTEXT_MALFORMED || rc == HKDFGUARD_ERR_BUFFER_TOO_SMALL) {
+            // BUFFER_TOO_SMALL only for a value the sizing above misread.
+            throw CliError(kValueMalformed);
+        }
+        if (rc != HKDFGUARD_OK) {
+            throw CliError("hkdfguard_decrypt failed: " + StatusName(rc) + ": " + DescribeStatus(rc));
+        }
+        if (plaintextLen < 0 || static_cast<size_t>(plaintextLen) > capacity) {
+            throw CliError("hkdfguard_decrypt failed: " + StatusName(HKDFGUARD_ERR_INTERNAL_ERROR) + ": " +
+                           DescribeStatus(HKDFGUARD_ERR_INTERNAL_ERROR));
+        }
+
+        WritePlaintext(args.output, plaintext, static_cast<size_t>(plaintextLen), plaintext + renderOffset,
+                       renderCapacity);
+        // `locked`, `input` and `args` wipe themselves as they go.
+    }
+
     // Parses and runs one subcommand. Exit codes: 0 success, 1 operational
     // failure, 2 usage error (followed by the usage text).
     template <typename Args, typename Parse, typename Run>
@@ -3108,7 +3786,8 @@ namespace {
 } // namespace
 
 int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): process entry point
-    // Before anything is read: this process holds a plaintext DEK, so it
+    // Before anything is read: this process holds a plaintext DEK (wrap) or
+    // a decrypted secret (decrypt), so it
     // must not be dumpable, debuggable or injectable by other processes of
     // the same user - including through threads the key storage provider
     // starts later, which is what the strict flag adds on Windows (see
@@ -3168,6 +3847,9 @@ int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): pr
     }
     if (command == "status") {
         return Dispatch<StatusArgs>(argc, argv.data(), ParseStatusArgs, RunStatus);
+    }
+    if (command == "decrypt") {
+        return Dispatch<DecryptArgs>(argc, argv.data(), ParseDecryptArgs, RunDecrypt);
     }
 
     Printf(stderr, "error: unknown subcommand \"%s\": expected %s\n", command.c_str(), kSubcommandList);

@@ -223,4 +223,48 @@ namespace hkdfguard {
     void SetTestPayloadVersionOverride(std::optional<PayloadVersionPolicy> version) noexcept;
 #endif
 
+    // The encrypt/decrypt session settings (docs/specs/aead-sessions-v1.md
+    // section 9): REG_DWORD values under HKLM\Software\Policies\HkdfGuard,
+    // read when a session opens and by every refresh attempt.
+    struct SessionPolicy {
+        uint32_t refresh_seconds = 60;        // SessionRefreshSeconds, 1..300 (R)
+        uint32_t max_refresh_failures = 3;    // SessionMaxRefreshFailures, 0..100 (F; 0 = fail open)
+        bool allow_fail_open = false;         // SessionAllowFailOpen, 0/1
+        uint32_t idle_seconds = 900;          // SessionIdleSeconds, 1..86400 (I)
+        uint32_t max_sessions = 8;            // SessionMaxSessions, 1..64
+        bool require_locked_memory = true;    // SessionRequireLockedMemory, 0/1
+        bool use_vbs_enclave = false;         // SessionUseVbsEnclave, 0/1
+    };
+
+    // The hard ceiling on SessionMaxSessions.
+    inline constexpr uint32_t kMaxSessionsCeiling = 64;
+
+    // Whether every field is in range, and F = 0 only with allow_fail_open.
+    bool SessionPolicyValid(const SessionPolicy &policy) noexcept;
+
+    // One session value's rule, with no registry I/O, so it can be tested
+    // directly: absent (`found` false) is `default_value`; present, it must
+    // have been read whole as a REG_DWORD (`readable`, `type`) in
+    // [lo, hi], or the result is empty - which makes the whole policy
+    // invalid.
+    std::optional<uint32_t> ParseSessionDword(bool found, bool readable, unsigned long type, unsigned long value,
+                                              uint32_t lo, uint32_t hi, uint32_t default_value) noexcept;
+
+    // The session settings, or empty if any is invalid (the caller returns
+    // HKDFGUARD_ERR_POLICY_INVALID). Fail closed, as spec section 9
+    // requires on every platform: a present value of the wrong type or out
+    // of range, F = 0 without SessionAllowFailOpen = 1, or a policy key
+    // that exists but can't be opened. A missing key or value takes its
+    // default, as every other value here does. Never throws.
+    std::optional<SessionPolicy> LoadSessionPolicy() noexcept;
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test-only seam for LoadSessionPolicy, with the same scope as
+    // SetTestPolicyOverride, except that it is thread-safe (refresh
+    // attempts read it on worker threads). The override is validated like
+    // the registry, so an invalid one makes LoadSessionPolicy return
+    // empty. std::nullopt clears it.
+    void SetTestSessionPolicyOverride(std::optional<SessionPolicy> policy);
+#endif
+
 } // namespace hkdfguard

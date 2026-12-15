@@ -1,0 +1,272 @@
+#include "aead_cache.h"
+
+#include "../include/hkdfguard.h"
+#include "aead_refresh.h" // RetireSession
+#include "hkdf_errors.h"
+#include "policy.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <condition_variable>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <span>
+#include <unordered_map>
+
+namespace hkdfguard::aead {
+    namespace {
+        struct StoredKey {
+            std::vector<uint8_t> identity;
+            std::string service;
+            std::string path;
+
+            [[nodiscard]] SessionKeyView view() const noexcept { return {identity, service, path}; }
+        };
+
+        // FNV-1a over each part, each preceded by its length, so no two keys
+        // hash the same way by shifting bytes between parts.
+        struct KeyHash {
+            using is_transparent = void;
+
+            static void Mix(uint64_t &h, std::span<const uint8_t> bytes) noexcept {
+                for (const uint8_t byte : bytes) {
+                    h ^= byte;
+                    h *= 0x100000001b3ull;
+                }
+            }
+
+            static void MixLength(uint64_t &h, uint64_t length) noexcept {
+                for (int shift = 0; shift < 64; shift += 8) {
+                    h ^= (length >> shift) & 0xFF;
+                    h *= 0x100000001b3ull;
+                }
+            }
+
+            size_t operator()(const SessionKeyView &k) const noexcept {
+                uint64_t h = 0xcbf29ce484222325ull;
+                MixLength(h, k.identity.size());
+                MixLength(h, k.service.size());
+                MixLength(h, k.path.size());
+                Mix(h, k.identity);
+                Mix(h, std::span(reinterpret_cast<const uint8_t *>(k.service.data()), k.service.size()));
+                Mix(h, std::span(reinterpret_cast<const uint8_t *>(k.path.data()), k.path.size()));
+                return static_cast<size_t>(h);
+            }
+
+            size_t operator()(const StoredKey &k) const noexcept { return (*this)(k.view()); }
+        };
+
+        struct KeyEq {
+            using is_transparent = void;
+
+            static bool Same(const SessionKeyView &a, const SessionKeyView &b) noexcept {
+                return a.service == b.service && a.path == b.path && a.identity.size() == b.identity.size() &&
+                       std::equal(a.identity.begin(), a.identity.end(), b.identity.begin());
+            }
+
+            bool operator()(const StoredKey &a, const StoredKey &b) const noexcept { return Same(a.view(), b.view()); }
+            bool operator()(const SessionKeyView &a, const StoredKey &b) const noexcept { return Same(a, b.view()); }
+            bool operator()(const StoredKey &a, const SessionKeyView &b) const noexcept { return Same(a.view(), b); }
+        };
+
+        // A first call's open in progress: later calls for the key wait on
+        // it and take its result.
+        struct Opening {
+            std::mutex m;
+            std::condition_variable done_cv;
+            bool done = false;
+            int code = HKDFGUARD_OK;
+            std::shared_ptr<Session> session;
+        };
+
+        struct Entry {
+            std::shared_ptr<Session> session; // set once open
+            std::shared_ptr<Opening> opening; // set while opening
+        };
+
+        SRWLOCK g_lock = SRWLOCK_INIT;
+        using SessionMap = std::unordered_map<StoredKey, Entry, KeyHash, KeyEq>;
+
+        // Leaked with the process, never destroyed: its sessions' timers
+        // must not be waited for at DLL detach. Made on first use.
+        SessionMap &Map() {
+            static auto *map = new SessionMap();
+            return *map;
+        }
+
+        class SharedGuard {
+        public:
+            explicit SharedGuard(SRWLOCK &lock) noexcept : lock_(lock) { AcquireSRWLockShared(&lock_); }
+            ~SharedGuard() { ReleaseSRWLockShared(&lock_); }
+            SharedGuard(const SharedGuard &) = delete;
+            SharedGuard &operator=(const SharedGuard &) = delete;
+            SharedGuard(SharedGuard &&) = delete;
+            SharedGuard &operator=(SharedGuard &&) = delete;
+
+        private:
+            SRWLOCK &lock_;
+        };
+
+        class ExclusiveGuard {
+        public:
+            explicit ExclusiveGuard(SRWLOCK &lock) noexcept : lock_(lock) { AcquireSRWLockExclusive(&lock_); }
+            ~ExclusiveGuard() { ReleaseSRWLockExclusive(&lock_); }
+            ExclusiveGuard(const ExclusiveGuard &) = delete;
+            ExclusiveGuard &operator=(const ExclusiveGuard &) = delete;
+            ExclusiveGuard(ExclusiveGuard &&) = delete;
+            ExclusiveGuard &operator=(ExclusiveGuard &&) = delete;
+
+        private:
+            SRWLOCK &lock_;
+        };
+    } // namespace
+
+    std::shared_ptr<Session> SessionCache::FindOrOpen(const OpenRequest &request) {
+        for (;;) {
+            std::shared_ptr<Session> found;
+            std::shared_ptr<Opening> waiting;
+            {
+                const SharedGuard guard(g_lock);
+                if (const auto it = Map().find(request.key); it != Map().end()) {
+                    found = it->second.session;
+                    waiting = it->second.opening;
+                }
+            }
+
+            if (found) {
+                // An ACTIVE session past its idle timeout must not be used
+                // (spec 5.5): end it, and open afresh.
+                if (found->Idle(NowMs())) {
+                    if (Remove(*found)) {
+                        RetireSession(found);
+                    }
+                    continue;
+                }
+                return found;
+            }
+
+            if (waiting) {
+                std::unique_lock<std::mutex> lock(waiting->m);
+                waiting->done_cv.wait(lock, [&] { return waiting->done; });
+                if (waiting->session) {
+                    return waiting->session;
+                }
+                throw SharedOpenFailure(waiting->code);
+            }
+
+            // A miss: open (spec 5.2 step 3). Policy first.
+            const std::optional<SessionPolicy> policy = LoadSessionPolicy();
+            if (!policy.has_value()) {
+                throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "session policy invalid");
+            }
+
+            std::vector<std::shared_ptr<Session>> evicted;
+            auto mine = std::make_shared<Opening>();
+            bool raced = false;
+            bool full = false;
+            {
+                const ExclusiveGuard guard(g_lock);
+                if (Map().contains(request.key)) {
+                    raced = true; // another call got here first: use or wait for its entry
+                } else {
+                    // Idle sessions never hold a place (spec 5.2 step 3.2).
+                    const uint64_t now = NowMs();
+                    for (auto it = Map().begin(); it != Map().end();) {
+                        if (it->second.session && it->second.session->Idle(now)) {
+                            evicted.push_back(std::move(it->second.session));
+                            it = Map().erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                    // Opens in progress count: they will be sessions.
+                    if (Map().size() >= policy->max_sessions) {
+                        full = true;
+                    } else {
+                        StoredKey key{{request.key.identity.begin(), request.key.identity.end()},
+                                      std::string(request.key.service),
+                                      std::string(request.key.path)};
+                        Map().emplace(std::move(key), Entry{nullptr, mine});
+                    }
+                }
+            }
+            for (const std::shared_ptr<Session> &session : evicted) {
+                RetireSession(session);
+            }
+            if (raced) {
+                continue;
+            }
+            if (full) {
+                throw HkdfGuardError(HKDFGUARD_ERR_SESSION_LIMIT_REACHED, "the policy's session limit is reached");
+            }
+
+            std::shared_ptr<Session> session;
+            std::exception_ptr failure;
+            int code = HKDFGUARD_OK;
+            try {
+                session = OpenSession(request, *policy);
+            } catch (const HkdfGuardError &e) {
+                code = e.code();
+                failure = std::current_exception();
+            } catch (...) {
+                code = HKDFGUARD_ERR_INTERNAL_ERROR;
+                failure = std::current_exception();
+            }
+
+            // Publish the result: the session replaces the opening entry,
+            // or the entry goes, so the next call tries again.
+            {
+                const ExclusiveGuard guard(g_lock);
+                if (const auto it = Map().find(request.key); it != Map().end() && it->second.opening == mine) {
+                    if (session) {
+                        it->second.session = session;
+                        it->second.opening.reset();
+                    } else {
+                        Map().erase(it);
+                    }
+                }
+            }
+            {
+                const std::scoped_lock lock(mine->m);
+                mine->done = true;
+                mine->code = code;
+                mine->session = session;
+            }
+            mine->done_cv.notify_all();
+
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+            return session;
+        }
+    }
+
+    bool SessionCache::Remove(const Session &session) noexcept {
+        try {
+            SessionMap &map = Map();
+            const ExclusiveGuard guard(g_lock);
+            const SessionKeyView key{session.identity, session.service, session.path};
+            const auto it = map.find(key);
+            if (it == map.end() || it->second.session.get() != &session) {
+                return false;
+            }
+            map.erase(it);
+            return true;
+        } catch (...) {
+            return false; // the map can't be made: it holds nothing to remove
+        }
+    }
+
+    std::vector<std::shared_ptr<Session>> SessionCache::Snapshot() {
+        std::vector<std::shared_ptr<Session>> sessions;
+        const SharedGuard guard(g_lock);
+        for (const auto &[key, entry] : Map()) {
+            if (entry.session) {
+                sessions.push_back(entry.session);
+            }
+        }
+        return sessions;
+    }
+} // namespace hkdfguard::aead
