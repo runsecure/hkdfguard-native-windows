@@ -355,9 +355,9 @@ endif()
 # bench_hkdfguard: latency and throughput benchmarks, built only on request:
 # cmake -DHKDFGUARD_BUILD_BENCHMARKS=ON (use a Release build for real
 # numbers). It times the CPU-only internals through its own copy of src/,
-# hkdfguard_open_file, and - elevated - wrap/unwrap through HkdfGuard.dll for
-# payload versions 1 and 2 on the Software KSP and the TPM, using throwaway
-# KEKs it deletes afterwards. See the comment at the top of the .cpp for its
+# hkdfguard_open_file, and - elevated - wrap/unwrap and encrypt/decrypt
+# through HkdfGuard.dll for payload versions 1 and 2 on the Software KSP and
+# the TPM, using throwaway KEKs it deletes afterwards. See the comment at the top of the .cpp for its
 # options. Built with the DLL's hardening flags so its copy of src/ costs
 # what the DLL's does. Registered as a ctest smoke run (--quick), which only
 # fails if an operation errors; timings are never a pass/fail criterion.
@@ -365,7 +365,11 @@ option(HKDFGUARD_BUILD_BENCHMARKS "Build the bench_hkdfguard benchmark executabl
 if(HKDFGUARD_BUILD_BENCHMARKS)
     add_executable(bench_hkdfguard
         bench_hkdfguard.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_format.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_identity.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_slab.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/aes_gcm.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/base64_strict.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/ecdh_hkdf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/event_log.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/hash_to_curve.cpp
@@ -373,6 +377,7 @@ if(HKDFGUARD_BUILD_BENCHMARKS)
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/kek_v2.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/key_acl.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/policy.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/secure_pages.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/sp800_108.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/wire_format.cpp
     )

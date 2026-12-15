@@ -24,10 +24,22 @@
 //   3'. Not elevated, with --service NAME: the same measurements against an
 //      already-provisioned KEK, under the machine's own policy, changing
 //      nothing.
+//   4. hkdfguard_encrypt / hkdfguard_decrypt (docs/specs/aead-sessions-v1.md
+//      section 11.6), elevated, under the developer security model: per
+//      provider and payload version, the first call for a key file (which
+//      opens its session: reads the file, reveals the DEK, locks it); then,
+//      once, with the session open, both calls for 64 B, 1 KiB and 64 KiB
+//      under each algorithm, single-threaded and across threads, each 1 KiB
+//      row compared with section 1's direct CNG + base64 baseline (the spec
+//      asks for at most 1.5x). Section 1 also times the caller identity
+//      read every call makes, and notes the locked memory a session needs.
+//   4'. Not elevated, with --service NAME --key-file PATH: the same against
+//      an existing key file, under the machine's own policy.
 //
 // Elevated, this changes machine-wide policy values under
 // HKLM\Software\Policies\HkdfGuard while it runs (ClassicalMode,
-// KeyStoragePolicy, SetupMinDelayMs, SecurityModel) and puts each back when
+// KeyStoragePolicy, SetupMinDelayMs, SecurityModel, and for section 4
+// SessionMaxSessions, SessionRefreshSeconds, SessionIdleSeconds) and puts each back when
 // done, as the tests do. Don't run it on a machine where an application is
 // using HkdfGuard at the same time, and don't kill it mid-run (the values
 // would be left set).
@@ -40,6 +52,8 @@
 //   --filter TEXT       only rows whose name contains TEXT
 //   --csv PATH          also append every row to PATH as CSV
 //   --service NAME      not elevated: measure this existing KEK
+//   --key-file PATH     with --service, not elevated: also measure encrypt
+//                       and decrypt with this existing key file (section 4')
 //   --quick             a few iterations of everything (the ctest smoke run)
 #include "hkdfguard.h"
 #include "aes_gcm.h"
@@ -50,6 +64,10 @@
 #include "sp800_108.h"     // WrapBlock
 #include "wire_format.h"
 #include "test_support.h" // IsElevated, ScopedMachinePolicyDword
+#include "aead_format.h"   // AlgorithmAvailable, KeyObjectLength - section 4's baseline and notes
+#include "aead_identity.h" // ReadCallerIdentity - its per-call cost
+#include "aead_slab.h"     // SessionSlab::RegionBytes - the locked memory a session needs
+#include "base64_strict.h" // the baseline's base64, the library's own codec
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -63,6 +81,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -81,6 +100,7 @@ struct Options {
     std::string filter;
     std::string csv;
     std::string service;
+    std::string key_file;
     bool quick = false;
 };
 
@@ -97,6 +117,13 @@ std::string g_machine; // CPU name, for the CSV
 
 // Keeps the CPU-only bodies from being optimized away.
 volatile uint8_t g_sink = 0;
+
+// Section 1's direct CNG + base64 medians, by row name, for section 4's
+// comparisons.
+std::map<std::string, double>& Baseline() {
+    static std::map<std::string, double> medians;
+    return medians;
+}
 
 // ---------------------------------------------------------------------------
 // Statistics and reporting
@@ -127,7 +154,7 @@ Stats Summarize(std::vector<double> latencies_us, double wall_seconds) {
 }
 
 void PrintHeaderRow() {
-    std::printf("  %-48s %4s %7s %10s %10s %10s %10s %10s %10s\n", "operation", "thr", "iters", "min us", "median us",
+    std::printf("  %-60s %4s %7s %10s %10s %10s %10s %10s %10s\n", "operation", "thr", "iters", "min us", "median us",
                 "p95 us", "p99 us", "mean us", "ops/s");
 }
 
@@ -142,9 +169,9 @@ void SkipRow(const std::string& text) { std::printf("  [skip] %s\n", text.c_str(
 void Report(const std::string& name, int threads, int iterations, const Stats& s, bool ok) {
     if (!ok) {
         ++g_failures;
-        std::printf("  %-48s %4d %7d  FAILED (an operation returned an error)\n", name.c_str(), threads, iterations);
+        std::printf("  %-60s %4d %7d  FAILED (an operation returned an error)\n", name.c_str(), threads, iterations);
     } else {
-        std::printf("  %-48s %4d %7d %10.2f %10.2f %10.2f %10.2f %10.2f %10.0f\n", name.c_str(), threads, iterations,
+        std::printf("  %-60s %4d %7d %10.2f %10.2f %10.2f %10.2f %10.2f %10.0f\n", name.c_str(), threads, iterations,
                     s.min_us, s.median_us, s.p95_us, s.p99_us, s.mean_us, s.ops_per_sec);
     }
     if (g_csv != nullptr) {
@@ -163,8 +190,8 @@ int Warmup(int iterations) { return std::max(1, std::min(50, iterations / 10)); 
 
 // Times `op` `iterations` times on this thread, after a short warm-up. `op`
 // returns false on failure; the row is then reported FAILED.
-void Bench(const std::string& name, int iterations, const std::function<bool()>& op) {
-    if (!Selected(name)) return;
+std::optional<Stats> Bench(const std::string& name, int iterations, const std::function<bool()>& op) {
+    if (!Selected(name)) return std::nullopt;
     bool ok = true;
     for (int i = 0, n = Warmup(iterations); i < n; ++i) ok = op() && ok;
     std::vector<double> latencies;
@@ -176,7 +203,10 @@ void Bench(const std::string& name, int iterations, const std::function<bool()>&
         latencies.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
     }
     const double wall = std::chrono::duration<double>(Clock::now() - start).count();
-    Report(name, 1, iterations, Summarize(std::move(latencies), wall), ok);
+    const Stats stats = Summarize(std::move(latencies), wall);
+    Report(name, 1, iterations, stats, ok);
+    if (!ok) return std::nullopt;
+    return stats;
 }
 
 // `total` operations split across `threads` threads, all released together.
@@ -336,6 +366,8 @@ bool NoThrow(const std::function<void()>& f) {
 // ---------------------------------------------------------------------------
 // 1. CPU only
 
+void AeadBaselineRows(int n); // below: the encrypt and decrypt baseline
+
 void CpuSection() {
     Section("1. CPU only (this binary's copy of src/, no KEK)");
     const int n = Opt().quick ? 5 : (Opt().iterations > 0 ? Opt().iterations : 2000);
@@ -406,6 +438,169 @@ void CpuSection() {
             g_sink = static_cast<uint8_t>(g_sink ^ parsed.version);
         });
     });
+
+    AeadBaselineRows(n);
+}
+
+// ---------------------------------------------------------------------------
+// 1, continued: the encrypt and decrypt baseline
+
+constexpr int kAeadSizes[] = {64, 1024, 65536};
+
+const char* AlgorithmName(int algorithm) {
+    return algorithm == HKDFGUARD_AEAD_AES_256_GCM ? "AES-256-GCM" : "ChaCha20-Poly1305";
+}
+
+std::string SizeName(int bytes) { return bytes >= 1024 ? std::to_string(bytes / 1024) + " KiB" : std::to_string(bytes) + " B"; }
+
+// The AAD every encrypt and decrypt row binds: what the ports bind for a
+// configuration value.
+std::vector<uint8_t> BenchAad() {
+    const std::string aad = "HkdfGuard.EncryptedConfiguration:CONNECTIONSTRINGS:DB";
+    return {aad.begin(), aad.end()};
+}
+
+// CNG's AEAD with one key handle, called directly: what an application
+// doing encrypt and decrypt itself would write, and section 4's comparison
+// point.
+class DirectAead {
+public:
+    explicit DirectAead(int algorithm) {
+        const wchar_t* name =
+            algorithm == HKDFGUARD_AEAD_AES_256_GCM ? BCRYPT_AES_ALGORITHM : BCRYPT_CHACHA20_POLY1305_ALGORITHM;
+        if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg_, name, nullptr, 0))) {
+            alg_ = nullptr;
+            return;
+        }
+        if (algorithm == HKDFGUARD_AEAD_AES_256_GCM &&
+            !BCRYPT_SUCCESS(BCryptSetProperty(alg_, BCRYPT_CHAINING_MODE, reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+                                              sizeof(BCRYPT_CHAIN_MODE_GCM), 0))) {
+            return;
+        }
+        uint8_t key[32];
+        Random(key, sizeof(key));
+        if (!BCRYPT_SUCCESS(BCryptGenerateSymmetricKey(alg_, &key_, nullptr, 0, key, sizeof(key), 0))) key_ = nullptr;
+        SecureZeroMemory(key, sizeof(key));
+    }
+    ~DirectAead() {
+        if (key_ != nullptr) BCryptDestroyKey(key_);
+        if (alg_ != nullptr) BCryptCloseAlgorithmProvider(alg_, 0);
+    }
+    DirectAead(const DirectAead&) = delete;
+    DirectAead& operator=(const DirectAead&) = delete;
+    DirectAead(DirectAead&&) = delete;
+    DirectAead& operator=(DirectAead&&) = delete;
+
+    [[nodiscard]] bool ready() const { return key_ != nullptr; }
+
+    // nonce(12) | ciphertext | tag(16) of `plaintext` into `raw`, under a
+    // fresh random nonce, then its base64 into `value`.
+    bool Encrypt(const std::vector<uint8_t>& aad, const std::vector<uint8_t>& plaintext, std::vector<uint8_t>& raw,
+                 std::vector<char>& value) {
+        const size_t n = plaintext.size();
+        if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, raw.data(), 12, BCRYPT_USE_SYSTEM_PREFERRED_RNG))) return false;
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+        BCRYPT_INIT_AUTH_MODE_INFO(info);
+        info.pbNonce = raw.data();
+        info.cbNonce = 12;
+        info.pbAuthData = const_cast<PUCHAR>(aad.data());
+        info.cbAuthData = static_cast<ULONG>(aad.size());
+        info.pbTag = raw.data() + 12 + n;
+        info.cbTag = 16;
+        ULONG done = 0;
+        if (!BCRYPT_SUCCESS(BCryptEncrypt(key_, const_cast<PUCHAR>(plaintext.data()), static_cast<ULONG>(n), &info, nullptr, 0,
+                                          raw.data() + 12, static_cast<ULONG>(n), &done, 0))) {
+            return false;
+        }
+        hkdfguard::Base64Encode(std::span<const uint8_t>(raw.data(), n + 28), value.data());
+        return true;
+    }
+
+    // Decodes `value` (strictly) into `raw`, then opens it into `out`.
+    bool Decrypt(const std::vector<uint8_t>& aad, std::span<const char> value, std::vector<uint8_t>& raw,
+                 std::vector<uint8_t>& out) {
+        size_t raw_len = 0;
+        if (!hkdfguard::Base64DecodeStrict(value, raw, raw_len) || raw_len < 28) return false;
+        const size_t n = raw_len - 28;
+        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+        BCRYPT_INIT_AUTH_MODE_INFO(info);
+        info.pbNonce = raw.data();
+        info.cbNonce = 12;
+        info.pbAuthData = const_cast<PUCHAR>(aad.data());
+        info.cbAuthData = static_cast<ULONG>(aad.size());
+        info.pbTag = raw.data() + 12 + n;
+        info.cbTag = 16;
+        ULONG done = 0;
+        return BCRYPT_SUCCESS(BCryptDecrypt(key_, raw.data() + 12, static_cast<ULONG>(n), &info, nullptr, 0, out.data(),
+                                            static_cast<ULONG>(n), &done, 0));
+    }
+
+private:
+    BCRYPT_ALG_HANDLE alg_ = nullptr;
+    BCRYPT_KEY_HANDLE key_ = nullptr;
+};
+
+void AeadBaselineRows(int n) {
+    Bench("caller identity read (ReadCallerIdentity)", n, [] {
+        return NoThrow([] {
+            hkdfguard::aead::OwnedHandle token;
+            const hkdfguard::aead::CallerIdentity identity = hkdfguard::aead::ReadCallerIdentity(token);
+            g_sink = static_cast<uint8_t>(g_sink ^ identity.bytes[0]);
+        });
+    });
+
+    const std::vector<uint8_t> aad = BenchAad();
+    for (const int algorithm : {HKDFGUARD_AEAD_AES_256_GCM, HKDFGUARD_AEAD_CHACHA20_POLY1305}) {
+        const std::string alg = AlgorithmName(algorithm);
+        if (!hkdfguard::aead::AlgorithmAvailable(algorithm)) {
+            SkipRow("direct " + alg + ": CNG has no provider for it on this build");
+            continue;
+        }
+        DirectAead direct(algorithm);
+        if (!direct.ready()) {
+            ++g_failures;
+            std::printf("  [fail] direct %s: could not create a CNG key\n", alg.c_str());
+            continue;
+        }
+        for (const int size : kAeadSizes) {
+            std::vector<uint8_t> plaintext(static_cast<size_t>(size));
+            Random(plaintext.data(), plaintext.size());
+            std::vector<uint8_t> raw(plaintext.size() + 28);
+            std::vector<char> value(hkdfguard::Base64EncodedLen(raw.size()));
+            std::vector<uint8_t> out(plaintext.size());
+            const std::string enc = "direct CNG + base64 encrypt, " + alg + ", " + SizeName(size);
+            const std::string dec = "direct CNG + base64 decrypt, " + alg + ", " + SizeName(size);
+            if (const auto s = Bench(enc, n, [&] { return direct.Encrypt(aad, plaintext, raw, value); })) {
+                Baseline()[enc] = s->median_us;
+            }
+            const bool sealed = direct.Encrypt(aad, plaintext, raw, value);
+            std::vector<uint8_t> scratch(hkdfguard::Base64DecodeBufferLen(value.size()));
+            if (const auto s = Bench(dec, n, [&] {
+                    return sealed && direct.Decrypt(aad, std::span<const char>(value.data(), value.size()), scratch, out);
+                })) {
+                Baseline()[dec] = s->median_us;
+            }
+        }
+    }
+
+    // The locked memory one session needs (spec 6.2 and 7.2): two key
+    // regions (active and staging), each the DEK, K_chacha and a pool of
+    // hkdfguard::aead::kPoolSize key objects per algorithm, rounded to whole
+    // pages; two guard pages are reserved round them but never committed.
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const size_t page = info.dwPageSize;
+    const size_t region = hkdfguard::aead::SessionSlab::RegionBytes();
+    const size_t locked = (2 * region + page - 1) / page * page;
+    std::string objects;
+    for (const int algorithm : {HKDFGUARD_AEAD_AES_256_GCM, HKDFGUARD_AEAD_CHACHA20_POLY1305}) {
+        if (!hkdfguard::aead::AlgorithmAvailable(algorithm)) continue;
+        objects += std::string(objects.empty() ? "" : ", ") + AlgorithmName(algorithm) + " " +
+                   std::to_string(hkdfguard::aead::KeyObjectLength(algorithm));
+    }
+    Note("one session locks " + std::to_string(locked) + " bytes (" + std::to_string(locked / 1024) +
+         " KiB): two key regions of " + std::to_string(region) + " bytes; BCRYPT_OBJECT_LENGTH: " + objects + " bytes, " +
+         std::to_string(hkdfguard::aead::kPoolSize) + " pooled per algorithm");
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +832,296 @@ void ExistingKekSection() {
 }
 
 // ---------------------------------------------------------------------------
+// 4. hkdfguard_encrypt / hkdfguard_decrypt through HkdfGuard.dll
+
+// Raises this process's minimum and maximum working set by what `sessions`
+// sessions lock. VirtualLock draws on the minimum working set, and the
+// library never raises it (spec 7.2): a host that holds many sessions does,
+// as this one does here.
+bool RaiseWorkingSetFor(size_t sessions) {
+    SIZE_T min_ws = 0, max_ws = 0;
+    DWORD flags = 0;
+    const SIZE_T more = sessions * (2 * hkdfguard::aead::SessionSlab::RegionBytes() + 16 * 1024);
+    return GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min_ws, &max_ws, &flags) &&
+           SetProcessWorkingSetSizeEx(GetCurrentProcess(), min_ws + more, max_ws + more,
+                                      QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+}
+
+bool WriteFileBytes(const std::wstring& path, const std::vector<uint8_t>& bytes) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD written = 0;
+    const bool ok = file != INVALID_HANDLE_VALUE &&
+                    WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+                    written == bytes.size();
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    return ok;
+}
+
+// A private folder under this account's temp folder (trusted in the
+// developer security model), spelled without 8.3 short names.
+std::wstring BenchFolder(const wchar_t* tag) {
+    wchar_t temp[MAX_PATH + 1] = {}, temp_long[MAX_PATH + 1] = {};
+    GetTempPathW(MAX_PATH + 1, temp);
+    const DWORD long_len = GetLongPathNameW(temp, temp_long, MAX_PATH + 1);
+    const std::wstring dir = std::wstring((long_len > 0 && long_len <= MAX_PATH) ? temp_long : temp) + L"hkdfguard-bench-" +
+                             tag + L"-" + std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+void RemoveFolder(const std::wstring& dir) {
+    WIN32_FIND_DATAW found{};
+    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &found);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            DeleteFileW((dir + L"\\" + found.cFileName).c_str());
+        } while (FindNextFileW(find, &found));
+        FindClose(find);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+// The first call for each of `paths` (64 bytes, AES-256-GCM): each opens a
+// session - reads the key file with its checks, reveals the DEK through the
+// provider, locks it.
+void FirstCallRow(const std::string& label, const std::string& service, const std::vector<std::string>& paths) {
+    const std::string name = label + " first call (opens the session)";
+    if (!Selected(name) || paths.empty()) return;
+    const std::vector<uint8_t> aad = BenchAad();
+    std::vector<uint8_t> plaintext(64);
+    Random(plaintext.data(), plaintext.size());
+    std::vector<char> out(HKDFGUARD_AEAD_VALUE_LEN(64) + 1);
+    bool ok = true;
+    int failed_rc = HKDFGUARD_OK;
+    std::vector<double> latencies;
+    latencies.reserve(paths.size());
+    const auto start = Clock::now();
+    for (const std::string& path : paths) {
+        int len = static_cast<int>(out.size());
+        const auto t0 = Clock::now();
+        const int rc = hkdfguard_encrypt(service.c_str(), path.c_str(), HKDFGUARD_AEAD_AES_256_GCM, aad.data(),
+                                         static_cast<int>(aad.size()), plaintext.data(), static_cast<int>(plaintext.size()),
+                                         out.data(), &len);
+        latencies.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
+        if (rc != HKDFGUARD_OK && ok) failed_rc = rc;
+        ok = ok && rc == HKDFGUARD_OK;
+    }
+    const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+    if (!ok) std::printf("  [fail] %s: hkdfguard_encrypt returned %d\n", name.c_str(), failed_rc);
+    Report(name, 1, static_cast<int>(paths.size()), Summarize(std::move(latencies), wall), ok);
+}
+
+// "1.31x the direct baseline (spec: at most 1.5x)", or nothing without one.
+void CompareWithBaseline(const std::string& row, const std::optional<Stats>& stats, const std::string& baseline_row) {
+    const auto base = Baseline().find(baseline_row);
+    if (!stats || base == Baseline().end() || base->second <= 0) return;
+    char text[256];
+    std::snprintf(text, sizeof(text), "%s: median %.2f us, %.2fx direct CNG + base64 (%.2f us); spec 11.6 asks for at most 1.5x",
+                  row.c_str(), stats->median_us, stats->median_us / base->second, base->second);
+    Note(text);
+}
+
+// Encrypt and decrypt with `path`'s session already open: what every call
+// after the first costs.
+void HotRows(const std::string& label, const std::string& service, const std::string& path, int iterations) {
+    const std::vector<uint8_t> aad = BenchAad();
+    for (const int algorithm : {HKDFGUARD_AEAD_AES_256_GCM, HKDFGUARD_AEAD_CHACHA20_POLY1305}) {
+        const std::string alg = AlgorithmName(algorithm);
+        if (!hkdfguard::aead::AlgorithmAvailable(algorithm)) {
+            SkipRow(label + " " + alg + ": CNG has no provider for it on this build");
+            continue;
+        }
+        for (const int size : kAeadSizes) {
+            std::vector<uint8_t> plaintext(static_cast<size_t>(size));
+            Random(plaintext.data(), plaintext.size());
+            const int cap = HKDFGUARD_AEAD_VALUE_LEN(size) + 1;
+            std::vector<char> value(static_cast<size_t>(cap));
+            std::vector<uint8_t> out(plaintext.size());
+            const auto encrypt = [&] {
+                int len = cap;
+                return hkdfguard_encrypt(service.c_str(), path.c_str(), algorithm, aad.data(), static_cast<int>(aad.size()),
+                                         plaintext.data(), size, value.data(), &len) == HKDFGUARD_OK;
+            };
+            // Opens the session if it isn't, and checks the round trip once,
+            // outside the timing.
+            int value_len = cap;
+            int rc = hkdfguard_encrypt(service.c_str(), path.c_str(), algorithm, aad.data(), static_cast<int>(aad.size()),
+                                       plaintext.data(), size, value.data(), &value_len);
+            int out_len = size;
+            if (rc == HKDFGUARD_OK) {
+                rc = hkdfguard_decrypt(service.c_str(), path.c_str(), algorithm, aad.data(), static_cast<int>(aad.size()),
+                                       value.data(), value_len, out.data(), &out_len);
+            }
+            if (rc != HKDFGUARD_OK || out != plaintext) {
+                ++g_failures;
+                std::printf("  [fail] %s %s %s: the round trip returned %d; nothing measured\n", label.c_str(), alg.c_str(),
+                            SizeName(size).c_str(), rc);
+                continue;
+            }
+            const std::string sized = alg + ", " + SizeName(size);
+            const std::string enc = label + " encrypt, " + sized;
+            const std::string dec = label + " decrypt, " + sized;
+            const auto enc_stats = Bench(enc, iterations, encrypt);
+            const std::vector<char> sealed(value.begin(), value.begin() + value_len);
+            const auto dec_stats = Bench(dec, iterations, [&] {
+                int len = size;
+                return hkdfguard_decrypt(service.c_str(), path.c_str(), algorithm, aad.data(), static_cast<int>(aad.size()),
+                                         sealed.data(), static_cast<int>(sealed.size()), out.data(), &len) == HKDFGUARD_OK;
+            });
+            if (size == 1024) {
+                CompareWithBaseline(enc, enc_stats, "direct CNG + base64 encrypt, " + sized);
+                CompareWithBaseline(dec, dec_stats, "direct CNG + base64 decrypt, " + sized);
+            }
+        }
+
+        // Thread scaling at 1 KiB: one session, the same total work spread
+        // over more threads. Rising ops/s means the calls run in parallel.
+        std::vector<uint8_t> plaintext(1024);
+        Random(plaintext.data(), plaintext.size());
+        const int cap = HKDFGUARD_AEAD_VALUE_LEN(1024) + 1;
+        std::vector<char> value(static_cast<size_t>(cap));
+        int value_len = cap;
+        if (hkdfguard_encrypt(service.c_str(), path.c_str(), algorithm, aad.data(), static_cast<int>(aad.size()),
+                              plaintext.data(), 1024, value.data(), &value_len) != HKDFGUARD_OK) {
+            continue; // reported above
+        }
+        const std::vector<char> sealed(value.begin(), value.begin() + value_len);
+        for (const int threads : Opt().threads) {
+            BenchThreads(label + " encrypt (threads), " + alg + ", 1 KiB", threads, iterations, [&] {
+                return std::function<bool()>([&service, &path, &aad, &plaintext, algorithm, cap] {
+                    std::vector<char> v(static_cast<size_t>(cap));
+                    int len = cap;
+                    return hkdfguard_encrypt(service.c_str(), path.c_str(), algorithm, aad.data(), static_cast<int>(aad.size()),
+                                             plaintext.data(), 1024, v.data(), &len) == HKDFGUARD_OK;
+                });
+            });
+        }
+        for (const int threads : Opt().threads) {
+            BenchThreads(label + " decrypt (threads), " + alg + ", 1 KiB", threads, iterations, [&] {
+                return std::function<bool()>([&service, &path, &aad, &sealed, algorithm] {
+                    std::vector<uint8_t> o(1024);
+                    int len = 1024;
+                    return hkdfguard_decrypt(service.c_str(), path.c_str(), algorithm, aad.data(), static_cast<int>(aad.size()),
+                                             sealed.data(), static_cast<int>(sealed.size()), o.data(), &len) == HKDFGUARD_OK;
+                });
+            });
+        }
+    }
+}
+
+void ElevatedAeadSection() {
+    Section("4. hkdfguard_encrypt / hkdfguard_decrypt through HkdfGuard.dll (developer security model)");
+    // The developer model trusts key files in this account's temp folder.
+    // Sessions: up to 64 at once, a 2-second idle timeout so each provider's
+    // first-call sessions are gone (evicted by the next open) before the
+    // next provider's, and refreshes every 5 minutes, so none runs during a
+    // row.
+    ScopedMachinePolicyDword no_floor(L"SetupMinDelayMs", 0);
+    ScopedMachinePolicyDword developer(L"SecurityModel", 1);
+    ScopedMachinePolicyDword max_sessions(L"SessionMaxSessions", 64);
+    ScopedMachinePolicyDword idle(L"SessionIdleSeconds", 2);
+    ScopedMachinePolicyDword refresh(L"SessionRefreshSeconds", 300);
+    if (!developer.active() || !max_sessions.active() || !idle.active() || !refresh.active()) {
+        ++g_failures;
+        SkipRow("encrypt / decrypt: could not set the session policy values");
+        return;
+    }
+    if (!RaiseWorkingSetFor(64)) {
+        ++g_failures;
+        SkipRow("encrypt / decrypt: could not raise the working set for 64 sessions");
+        return;
+    }
+    Note("first calls are 64 bytes, AES-256-GCM, each to a key file with no session yet; the hot rows don't depend on "
+         "the provider, so they run once, on the first Software KSP KEK");
+
+    const bool has_tpm = !TpmPlatform().empty();
+    const KekConfig configs[] = {
+        {2, hkdfguard::kProviderTypeSoftware, "v2 software", "hkdfguardwin.bench.aead.v2.software"},
+        {1, hkdfguard::kProviderTypeSoftware, "v1 software", "hkdfguardwin.bench.aead.v1.software"},
+        {2, hkdfguard::kProviderTypeTpm, "v2 tpm", "hkdfguardwin.bench.aead.v2.tpm"},
+        {1, hkdfguard::kProviderTypeTpm, "v1 tpm", "hkdfguardwin.bench.aead.v1.tpm"},
+    };
+    const std::wstring dir = BenchFolder(L"aead");
+    bool hot_done = false;
+    for (const KekConfig& c : configs) {
+        const bool tpm = c.provider == hkdfguard::kProviderTypeTpm;
+        const std::string label = std::string("aead ") + c.label;
+        if (tpm && !has_tpm) {
+            SkipRow(label + ": no TPM (Platform Crypto Provider) on this machine");
+            continue;
+        }
+        const std::wstring service_w = Widen(c.service);
+        ScopedMachinePolicyDword classical(L"ClassicalMode", c.version == 1 ? 1 : 0);
+        ScopedMachinePolicyDword storage(L"KeyStoragePolicy", tpm ? 1 : 2);
+        if (!classical.active() || !storage.active()) {
+            ++g_failures;
+            SkipRow(label + ": could not set ClassicalMode / KeyStoragePolicy");
+            continue;
+        }
+        DeleteBenchKek(service_w, c.version, c.provider);
+        const int created = hkdfguard_create_kek(c.service);
+        if (created != HKDFGUARD_OK) {
+            if (tpm || c.version == 2) {
+                SkipRow(label + ": hkdfguard_create_kek returned " + std::to_string(created));
+            } else {
+                ++g_failures;
+                std::printf("  [fail] %s: hkdfguard_create_kek returned %d\n", label.c_str(), created);
+            }
+            continue;
+        }
+        std::vector<uint8_t> payload(HKDFGUARD_WRAPPED_MAX_LEN);
+        int payload_len = HKDFGUARD_WRAPPED_MAX_LEN;
+        const int wrapped = hkdfguard_generate_and_wrap_dek(c.service, payload.data(), &payload_len);
+        if (wrapped != HKDFGUARD_OK) {
+            ++g_failures;
+            std::printf("  [fail] %s: hkdfguard_generate_and_wrap_dek returned %d\n", label.c_str(), wrapped);
+            DeleteBenchKek(service_w, c.version, c.provider);
+            continue;
+        }
+
+        // One key file per first call: at most 60, under SessionMaxSessions.
+        const int samples = Opt().quick ? 3 : std::min(60, tpm ? Opt().tpm_iterations : 60);
+        std::vector<std::string> paths;
+        bool wrote = true;
+        for (int i = 0; i < samples && wrote; ++i) {
+            const std::wstring path = dir + L"\\" + service_w + L"." + std::to_wstring(i) + L".key";
+            wrote = WriteFileBytes(path, payload);
+            paths.push_back(Narrow(path));
+        }
+        if (!wrote) {
+            ++g_failures;
+            std::printf("  [fail] %s: could not write the key files under %%TEMP%%\n", label.c_str());
+        } else {
+            FirstCallRow(label, c.service, paths);
+        }
+
+        if (!hot_done && !tpm && wrote) {
+            const std::wstring hot = dir + L"\\" + service_w + L".hot.key";
+            if (WriteFileBytes(hot, payload)) {
+                const int n = Opt().quick ? 5 : (Opt().iterations > 0 ? Opt().iterations : 2000);
+                HotRows("aead", c.service, Narrow(hot), n);
+                hot_done = true;
+            }
+        }
+        DeleteBenchKek(service_w, c.version, c.provider);
+        // This provider's sessions go idle; the next provider's first open
+        // evicts them, so SessionMaxSessions is never reached.
+        Sleep(2100);
+    }
+    RemoveFolder(dir);
+}
+
+void ExistingAeadSection() {
+    Section(("4. hkdfguard_encrypt / hkdfguard_decrypt, existing key file, service \"" + Opt().service +
+             "\", under this machine's policy")
+                .c_str());
+    Note("the first call opens the session unless this process already has it; the session policy is the machine's");
+    FirstCallRow("aead existing", Opt().service, {Opt().key_file});
+    const int n = Opt().quick ? 5 : (Opt().iterations > 0 ? Opt().iterations : 2000);
+    HotRows("aead existing", Opt().service, Opt().key_file, n);
+}
+
+// ---------------------------------------------------------------------------
 
 bool ParseInt(const char* s, int& out) {
     char* end = nullptr;
@@ -655,7 +1140,7 @@ bool ParseArgs(int argc, char** argv) {
         }
         // Every other option takes a value: the next argument.
         const bool takes_value = arg == "--iterations" || arg == "--tpm-iterations" || arg == "--threads" ||
-                                 arg == "--filter" || arg == "--csv" || arg == "--service";
+                                 arg == "--filter" || arg == "--csv" || arg == "--service" || arg == "--key-file";
         const char* value = (takes_value && i + 1 < argc) ? argv[++i] : nullptr;
         if (value == nullptr) {
             return false; // an unknown option, or one missing its value
@@ -679,19 +1164,22 @@ bool ParseArgs(int argc, char** argv) {
             Opt().filter = value;
         } else if (arg == "--csv") {
             Opt().csv = value;
+        } else if (arg == "--key-file") {
+            Opt().key_file = value;
         } else {
             Opt().service = value;
         }
     }
     if (Opt().quick) Opt().threads = {1, 2};
-    return true;
+    // A key file belongs to a service: --key-file needs --service.
+    return Opt().key_file.empty() || !Opt().service.empty();
 }
 
 int RunBench(int argc, char** argv) {
     if (!ParseArgs(argc, argv)) {
         std::fprintf(stderr,
                      "usage: bench_hkdfguard [--quick] [--iterations N] [--tpm-iterations N] [--threads 1,2,4,8]\n"
-                     "                       [--filter TEXT] [--csv PATH] [--service NAME]\n");
+                     "                       [--filter TEXT] [--csv PATH] [--service NAME [--key-file PATH]]\n");
         return 2;
     }
     const bool elevated = IsElevated();
@@ -717,6 +1205,14 @@ int RunBench(int argc, char** argv) {
     } else {
         Section("3. HkdfGuard.dll");
         SkipRow("not elevated: run elevated to measure throwaway KEKs, or pass --service NAME for an existing one");
+    }
+    if (!Opt().key_file.empty()) {
+        ExistingAeadSection();
+    } else if (elevated && Opt().service.empty()) {
+        ElevatedAeadSection();
+    } else {
+        Section("4. hkdfguard_encrypt / hkdfguard_decrypt");
+        SkipRow("not elevated: run elevated to measure throwaway KEKs, or pass --service NAME --key-file PATH");
     }
 
     if (g_csv != nullptr) std::fclose(g_csv);
