@@ -161,8 +161,11 @@ namespace hkdfguard::aead {
             // first: a caller that allowed only identification fails with
             // KEK_ACCESS_DENIED before anything is read - under such a token
             // the policy key's and the key file's own opens would fail
-            // first, with other codes - and nothing is cached.
-            OwnedHandle refresh_token = DuplicateForRefresh(request.token);
+            // first, with other codes - and nothing is cached. The token is
+            // opened here, on the calling thread, not on every call: a hit
+            // never needs it.
+            const OwnedHandle caller_token = OpenCallerToken();
+            OwnedHandle refresh_token = DuplicateForRefresh(caller_token.get());
 
             // Then the policy.
             const std::optional<SessionPolicy> policy = LoadSessionPolicy();

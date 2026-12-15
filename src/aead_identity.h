@@ -59,12 +59,18 @@ namespace hkdfguard::aead {
         [[nodiscard]] std::span<const uint8_t> view() const noexcept { return {bytes, len}; }
     };
 
-    // Reads the calling thread's identity, and its effective token into
-    // `token` (opened TOKEN_QUERY | TOKEN_DUPLICATE) for a session's open
-    // to duplicate. Throws HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR) if
-    // the token can't be opened (anything but ERROR_NO_TOKEN from
-    // OpenThreadToken) or read: such a call opens nothing.
-    CallerIdentity ReadCallerIdentity(OwnedHandle &token);
+    // Reads the calling thread's identity from its effective token, through
+    // the GetCurrentThreadEffectiveToken pseudo-handle: no handle is opened,
+    // so a call that finds its session costs only the queries. Throws
+    // HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR) if the token can't be
+    // read: such a call opens nothing.
+    CallerIdentity ReadCallerIdentity();
+
+    // The same effective token, opened (TOKEN_QUERY | TOKEN_DUPLICATE) for
+    // a session's open to duplicate; called on the calling thread, only on
+    // a cache miss. Throws HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR) if
+    // it can't be opened (anything but ERROR_NO_TOKEN from OpenThreadToken).
+    OwnedHandle OpenCallerToken();
 
     // A duplicate of `token` the refresher can impersonate
     // (SecurityImpersonation, TokenImpersonation). Throws

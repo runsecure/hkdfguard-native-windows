@@ -141,10 +141,8 @@ namespace hkdfguard::aead {
         // Throws HkdfGuardError.
         std::shared_ptr<Session> UsableSession(AuditOp op, std::string_view service, const char *path,
                                                size_t path_len, std::optional<SharedUse> &use) {
-            OwnedHandle token;
-            const CallerIdentity identity = ReadCallerIdentity(token);
-            const OpenRequest request{op, {identity.view(), service, std::string_view(path, path_len)}, path,
-                                      token.get()};
+            const CallerIdentity identity = ReadCallerIdentity();
+            const OpenRequest request{op, {identity.view(), service, std::string_view(path, path_len)}, path};
             std::shared_ptr<Session> session = SessionCache::FindOrOpen(request);
             use.emplace(session->lock);
             // Ended between the lookup and the lock (idle, or its key file

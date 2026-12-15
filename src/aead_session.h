@@ -126,7 +126,6 @@ namespace hkdfguard::aead {
         AuditOp op = AuditOp::Encrypt;
         SessionKeyView key;
         const char *path = nullptr; // the caller's NUL-terminated path (== key.path)
-        HANDLE token = nullptr;     // the caller's effective token, to duplicate
     };
 
     // Opens a session (spec 5.2 step 3, after the policy read and the

@@ -543,8 +543,7 @@ private:
 void AeadBaselineRows(int n) {
     Bench("caller identity read (ReadCallerIdentity)", n, [] {
         return NoThrow([] {
-            hkdfguard::aead::OwnedHandle token;
-            const hkdfguard::aead::CallerIdentity identity = hkdfguard::aead::ReadCallerIdentity(token);
+            const hkdfguard::aead::CallerIdentity identity = hkdfguard::aead::ReadCallerIdentity();
             g_sink = static_cast<uint8_t>(g_sink ^ identity.bytes[0]);
         });
     });

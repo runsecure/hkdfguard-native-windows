@@ -13,21 +13,32 @@ namespace hkdfguard::aead {
         [[noreturn]] void IdentityUnreadable(const char *what) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, what);
         }
+
+        // IsTokenRestricted's own test - whether the token has restricting
+        // SIDs - made through GetTokenInformation, which takes the
+        // pseudo-handle: a buffer with room for a count and no SIDs holds
+        // the answer when there are none, and is too small when there is
+        // one.
+        bool HasRestrictingSids(HANDLE token) {
+            alignas(8) uint8_t buffer[sizeof(TOKEN_GROUPS)];
+            DWORD got = 0;
+            if (GetTokenInformation(token, TokenRestrictedSids, buffer, sizeof(buffer), &got)) {
+                return reinterpret_cast<TOKEN_GROUPS *>(buffer)->GroupCount != 0;
+            }
+            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+                return true;
+            }
+            IdentityUnreadable("GetTokenInformation(TokenRestrictedSids) failed");
+        }
     } // namespace
 
-    CallerIdentity ReadCallerIdentity(OwnedHandle &token) {
-        HANDLE raw = nullptr;
-        // OpenAsSelf: open with the process's own credentials, so an
-        // impersonation token the client limited still opens for query.
-        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &raw)) {
-            if (GetLastError() != ERROR_NO_TOKEN) {
-                IdentityUnreadable("OpenThreadToken failed");
-            }
-            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &raw)) {
-                IdentityUnreadable("OpenProcessToken failed");
-            }
-        }
-        token.reset(raw);
+    CallerIdentity ReadCallerIdentity() {
+        // The thread's effective token - its impersonation token if it has
+        // one, else the process token - through the pseudo-handle, which is
+        // queried without being opened or closed: on a hit, the call's whole
+        // cost of knowing who is calling. OpenCallerToken opens it for real
+        // only when a session is opened.
+        HANDLE raw = GetCurrentThreadEffectiveToken(); // a pseudo-handle: never closed
 
         CallerIdentity id;
         DWORD got = 0;
@@ -61,7 +72,7 @@ namespace hkdfguard::aead {
         if (!GetTokenInformation(raw, TokenIsAppContainer, &app_container, sizeof(app_container), &got)) {
             IdentityUnreadable("GetTokenInformation(TokenIsAppContainer) failed");
         }
-        const bool restricted = IsTokenRestricted(raw) != FALSE;
+        const bool restricted = HasRestrictingSids(raw);
 
         size_t o = 0;
         std::memcpy(id.bytes + o, &statistics.AuthenticationId, sizeof(LUID));
@@ -75,6 +86,21 @@ namespace hkdfguard::aead {
         o += sid_len;
         id.len = o;
         return id;
+    }
+
+    OwnedHandle OpenCallerToken() {
+        HANDLE raw = nullptr;
+        // OpenAsSelf: open with the process's own credentials, so an
+        // impersonation token the client limited still opens for query.
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY | TOKEN_DUPLICATE, TRUE, &raw)) {
+            if (GetLastError() != ERROR_NO_TOKEN) {
+                IdentityUnreadable("OpenThreadToken failed");
+            }
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &raw)) {
+                IdentityUnreadable("OpenProcessToken failed");
+            }
+        }
+        return OwnedHandle(raw);
     }
 
     OwnedHandle DuplicateForRefresh(HANDLE token) {
