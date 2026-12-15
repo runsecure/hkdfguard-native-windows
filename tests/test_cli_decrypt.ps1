@@ -173,7 +173,7 @@ function Invoke-ElevatedChecks {
         if ($purpose -eq "none") { $a += @("--purpose", "none") }
         elseif ($purpose -eq "cache") { $a += @("--purpose", "cache", "-sid", $name) }
         else { $a += @("-sid", $name) } # configuration: the default
-        return , ($a + $source + $mode)
+        return , @(($a + $source + $mode) | Where-Object { $null -ne $_ })
     }
     # Runs one decrypt from each value source and returns the three results.
     function Invoke-EachSource($alg, $purpose, $name, $value, [string[]]$mode) {
@@ -228,7 +228,10 @@ function Invoke-ElevatedChecks {
         $name = First-Set $inv.secret_name $of.secret_name "Name"
         $value = First-Set $inv.value $of.value
         if ($inv.value_prefix) { $value = $inv.value_prefix + $value }
-        $mode = if ($inv.output -eq "raw") { @("--raw") } elseif ($inv.output -eq "base64") { @("--base64") } else { @() }
+        # Not `$mode = if ... else { @() }`: an if statement that outputs an
+        # empty array assigns $null, which would become an empty argument.
+        [string[]]$mode = @()
+        if ($inv.output -eq "raw") { $mode = @("--raw") } elseif ($inv.output -eq "base64") { $mode = @("--base64") }
         $want = switch ($inv.expect) {
             "VALUE_MALFORMED" { [regex]::Escape($valueMalformed) }
             "PLAINTEXT_NOT_TEXT" { [regex]::Escape($plaintextNotText) }
@@ -512,7 +515,8 @@ try {
         @{ What = "stdin with a UTF-8 byte-order mark"; Args = @("--value-stdin"); In = (Join-Bytes ([byte[]]@(0xEF, 0xBB, 0xBF)) (Utf8 $good)) },
         @{ What = "stdin over 1 MiB"; Args = @("--value-stdin"); In = (Utf8 ("A" * ($oneMiB + 4))) })
     foreach ($case in $malformed) {
-        $in = if ($case.ContainsKey("In")) { $case.In } else { [byte[]]@() }
+        [byte[]]$in = @()
+        if ($case.ContainsKey("In")) { $in = $case.In }
         $r = Invoke-Cli ($base + @("-sid", "N") + $case.Args) -StdInBytes $in
         $ok = ($r.ExitCode -eq 1) -and ($r.StdErr -match [regex]::Escape($valueMalformed)) -and ($r.StdOutBytes.Length -eq 0)
         Check $ok "VALUE_MALFORMED, before the key file is read: $($case.What)"

@@ -14,6 +14,7 @@
 #include <mutex>
 #include <span>
 #include <unordered_map>
+#include <utility>
 
 namespace hkdfguard::aead {
     namespace {
@@ -156,7 +157,14 @@ namespace hkdfguard::aead {
                 throw SharedOpenFailure(waiting->code);
             }
 
-            // A miss: open (spec 5.2 step 3). Policy first.
+            // A miss: open (spec 5.2 step 3). Step 3.8's token check comes
+            // first: a caller that allowed only identification fails with
+            // KEK_ACCESS_DENIED before anything is read - under such a token
+            // the policy key's and the key file's own opens would fail
+            // first, with other codes - and nothing is cached.
+            OwnedHandle refresh_token = DuplicateForRefresh(request.token);
+
+            // Then the policy.
             const std::optional<SessionPolicy> policy = LoadSessionPolicy();
             if (!policy.has_value()) {
                 throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "session policy invalid");
@@ -206,7 +214,7 @@ namespace hkdfguard::aead {
             std::exception_ptr failure;
             int code = HKDFGUARD_OK;
             try {
-                session = OpenSession(request, *policy);
+                session = OpenSession(request, *policy, std::move(refresh_token));
             } catch (const HkdfGuardError &e) {
                 code = e.code();
                 failure = std::current_exception();

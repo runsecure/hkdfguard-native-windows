@@ -11,8 +11,10 @@
     What a fresh server deployment would actually go through:
       1. msiexec /i the MSI; check the files, the InstallPath value, the event
          log source registration and the HkdfGuardUsers group it creates.
-      2. Run test_roundtrip.exe with only the installed folder on the DLL
-         search path, so it exercises the installed HkdfGuard.dll.
+      2. Run test_roundtrip.exe, test_aead.exe and test_aead_sessions.exe
+         (encrypt/decrypt and their sessions, with aead_unload_probe.exe)
+         with only the installed folder on the DLL search path, so they
+         exercise the installed HkdfGuard.dll.
       3. Run tests\test_cli.ps1 against the installed CLI.
       4. Check the audit events render through the registered event source.
       5. msiexec /x; check the files and InstallPath are gone and the
@@ -22,7 +24,8 @@
     Provider - the same as a VM or server without a vTPM.
 
 .PARAMETER Payload
-    Read-only folder holding the MSI, test_roundtrip.exe and test_cli.ps1.
+    Read-only folder holding the MSI, test_roundtrip.exe, test_aead.exe,
+    test_aead_sessions.exe, aead_unload_probe.exe and test_cli.ps1.
 
 .PARAMETER Out
     Writable folder for logs (install/uninstall logs, test output).
@@ -110,24 +113,33 @@ Check ($LASTEXITCODE -eq 0) "local group HkdfGuardUsers exists"
 
 $testStart = Get-Date
 
-# ---- 2. test_roundtrip against the installed DLL -------------------------------
-# Copied to its own folder with no DLL beside it, and only the install folder
-# added to PATH, so the loader can only find the installed HkdfGuard.dll.
-Write-Section "test_roundtrip.exe (installed DLL)"
+# ---- 2. The test executables against the installed DLL --------------------------
+# Copied to their own folder with no DLL beside them, and only the install
+# folder added to PATH, so the loader can only find the installed
+# HkdfGuard.dll. test_aead and test_aead_sessions compile their own copy of
+# the library with its test seams, and call the installed DLL too;
+# aead_unload_probe loads the installed DLL by its full path.
 $work = $Work
 New-Item -ItemType Directory -Force -Path $work | Out-Null
-Copy-Item (Join-Path $Payload "test_roundtrip.exe") $work -Force
-$savedPath = $env:PATH
-$env:PATH = "$InstallDir;$env:PATH"
-try {
-    & (Join-Path $work "test_roundtrip.exe") 2>&1 | Tee-Object -FilePath "$Out\test_roundtrip.log" | Out-Host
-    $roundtripExit = $LASTEXITCODE
-} finally {
-    $env:PATH = $savedPath
+function Invoke-TestExe([string]$Name, [string[]]$Arguments = @()) {
+    Write-Section "$Name.exe (installed DLL)"
+    Copy-Item (Join-Path $Payload "$Name.exe") $work -Force
+    $savedPath = $env:PATH
+    $env:PATH = "$InstallDir;$env:PATH"
+    try {
+        & (Join-Path $work "$Name.exe") @Arguments 2>&1 | Tee-Object -FilePath "$Out\$Name.log" | Out-Host
+        $exit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    $fails = @(Select-String -Path "$Out\$Name.log" -Pattern '^\[FAIL\] (.*)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+    foreach ($f in $fails) { Write-Host "  failed check: $f" -ForegroundColor Red }
+    Check ($exit -eq 0) "$Name.exe exits 0 (got $exit, $($fails.Count) failed check(s))"
 }
-$roundtripFails = @(Select-String -Path "$Out\test_roundtrip.log" -Pattern '^\[FAIL\] (.*)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
-foreach ($f in $roundtripFails) { Write-Host "  failed check: $f" -ForegroundColor Red }
-Check ($roundtripExit -eq 0) "test_roundtrip.exe exits 0 (got $roundtripExit, $($roundtripFails.Count) failed check(s))"
+Invoke-TestExe "test_roundtrip"
+Invoke-TestExe "test_aead"
+Copy-Item (Join-Path $Payload "aead_unload_probe.exe") $work -Force
+Invoke-TestExe "test_aead_sessions" @("--probe", (Join-Path $work "aead_unload_probe.exe"))
 
 # ---- 3. test_cli.ps1 against the installed CLI ----------------------------------
 Write-Section "test_cli.ps1 (installed CLI)"

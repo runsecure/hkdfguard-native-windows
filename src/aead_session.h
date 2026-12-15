@@ -131,10 +131,12 @@ namespace hkdfguard::aead {
 
     // Opens a session (spec 5.2 step 3, after the policy read and the
     // session-count check): reads the key file, allocates the slab,
-    // reveals, derives, duplicates the token, pins the DLL, starts the
+    // reveals, derives, keeps `refresh_token` (the caller's token, already
+    // duplicated by DuplicateForRefresh), pins the DLL, starts the
     // refresher and writes event 1008. Audits its own failures. Throws
     // HkdfGuardError. Defined in aead.cpp.
-    std::shared_ptr<Session> OpenSession(const OpenRequest &request, const SessionPolicy &policy);
+    std::shared_ptr<Session> OpenSession(const OpenRequest &request, const SessionPolicy &policy,
+                                         OwnedHandle refresh_token);
 
     // A HkdfGuardError a call receives because another call's open of the
     // same session failed: the same code, already audited by the opener.

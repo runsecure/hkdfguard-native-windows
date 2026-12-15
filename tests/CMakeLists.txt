@@ -91,8 +91,9 @@ set_tests_properties(v2_kek PROPERTIES
 # slab. It compiles its own copies of the reveal sources with the seams
 # enabled; the DLL never has them. Elevated, it creates throwaway KEKs of
 # both payload versions.
-add_executable(test_aead
-    test_aead.cpp
+# The library sources both encrypt/decrypt test binaries compile, with the
+# seams, beside their own test file.
+set(HKDFGUARD_AEAD_TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/reveal_core.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/secure_pages.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/service_name.cpp
@@ -116,6 +117,7 @@ add_executable(test_aead
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_refresh.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead.cpp
 )
+add_executable(test_aead test_aead.cpp ${HKDFGUARD_AEAD_TEST_SOURCES})
 target_include_directories(test_aead PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
@@ -126,6 +128,47 @@ hkdfguard_apply_warnings(test_aead)
 add_test(NAME aead COMMAND test_aead)
 set_tests_properties(aead PROPERTIES
     ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+)
+
+# test_aead_sessions: the behaviour tests of docs/specs/aead-sessions-v1.md
+# section 11.2 - buffers, algorithms, malformed values, caching, caller
+# identity, unloading, key file identity, limits, idle eviction, budgets,
+# refresh and suspension, revocation, memory protection, concurrency and
+# the audit records - on the same seam-enabled copy of the sources as
+# test_aead. The argument, key-file-error and failing-open checks run at any
+# privilege level; the rest needs a KEK, so elevation. Its concurrency
+# check is the one to run under an AddressSanitizer build
+# (-DHKDFGUARD_ENABLE_ASAN=ON instruments every target): MSVC has no
+# ThreadSanitizer. aead_unload_probe loads HkdfGuard.dll itself (it doesn't
+# import it), for the unloading checks.
+add_executable(test_aead_sessions test_aead_sessions.cpp ${HKDFGUARD_AEAD_TEST_SOURCES})
+target_include_directories(test_aead_sessions PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+)
+target_compile_definitions(test_aead_sessions PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
+target_link_libraries(test_aead_sessions PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib wer.lib crypt32.lib)
+hkdfguard_apply_warnings(test_aead_sessions)
+
+add_executable(aead_unload_probe aead_unload_probe.cpp)
+target_include_directories(aead_unload_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+hkdfguard_apply_warnings(aead_unload_probe)
+add_dependencies(test_aead_sessions aead_unload_probe)
+
+add_test(NAME aead_sessions COMMAND test_aead_sessions --probe $<TARGET_FILE:aead_unload_probe>)
+set_tests_properties(aead_sessions PROPERTIES
+    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+    TIMEOUT 900
+)
+
+# test_no_seams.ps1: none of the test seams (spec 11.3) is in HkdfGuard.dll,
+# checked against a binary built with them so the search can't pass vacuously.
+add_test(
+    NAME no_seams
+    COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/test_no_seams.ps1"
+            -DllPath "$<TARGET_FILE:hkdfguard>"
+            -SeamExePath "$<TARGET_FILE:test_aead_sessions>"
 )
 
 # v2_provider_probe checks the providers' own behavior that version 2
@@ -431,4 +474,4 @@ set_tests_properties(roles PROPERTIES
 # could save the other's temporary value and "restore" it, leaving the
 # machine in the developer model. A shared lock makes ctest run them one at
 # a time, whatever -j says; harden_process touches none of it.
-set_tests_properties(roundtrip cli cli_v2 cli_decrypt roles v2_kek aead PROPERTIES RESOURCE_LOCK HkdfGuardMachineState)
+set_tests_properties(roundtrip cli cli_v2 cli_decrypt roles v2_kek aead aead_sessions PROPERTIES RESOURCE_LOCK HkdfGuardMachineState)

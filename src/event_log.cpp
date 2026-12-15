@@ -7,6 +7,7 @@
 #include <bcrypt.h> // BCryptHash - payload fingerprint for the wrap/unwrap events
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -260,15 +261,35 @@ namespace hkdfguard {
             return path + L" (PID " + std::to_wstring(GetCurrentProcessId()) + L")";
         }
 
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        std::mutex g_capture_lock;
+        bool g_capturing = false;
+
+        std::vector<CapturedEvent> &Captured() {
+            static auto *events = new std::vector<CapturedEvent>(); // leaked: written at any time
+            return *events;
+        }
+
+        void CaptureForTest(WORD type, DWORD eventId, const std::wstring &text, const std::vector<BYTE> &sid) {
+            const std::scoped_lock lock(g_capture_lock);
+            if (g_capturing) {
+                Captured().push_back(CapturedEvent{eventId, type, text, sid});
+            }
+        }
+#endif
+
         void Write(WORD type, DWORD eventId, const std::wstring &text) noexcept {
             try {
+                std::wstring full = text + L" Process: " + ProcessDescription() + L".";
+                std::vector<BYTE> sid = CallerSid();
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+                CaptureForTest(type, eventId, full, sid);
+#endif
                 HANDLE source = RegisterEventSourceW(nullptr, kEventSource);
                 if (source == nullptr) {
                     return;
                 }
-                std::wstring full = text + L" Process: " + ProcessDescription() + L".";
                 LPCWSTR strings[1] = {full.c_str()};
-                std::vector<BYTE> sid = CallerSid();
                 ReportEventW(
                     source, type, 0, eventId, sid.empty() ? nullptr : sid.data(),
                     1, 0, strings, nullptr);
@@ -668,4 +689,16 @@ namespace hkdfguard {
             // best-effort: logging must never affect the operation being logged.
         }
     }
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    void SetTestEventCapture(bool capture) noexcept {
+        const std::scoped_lock lock(g_capture_lock);
+        g_capturing = capture;
+        Captured().clear();
+    }
+
+    std::vector<CapturedEvent> TestCapturedEvents() {
+        const std::scoped_lock lock(g_capture_lock);
+        return Captured();
+    }
+#endif
 } // namespace hkdfguard

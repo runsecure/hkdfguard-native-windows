@@ -146,8 +146,15 @@ namespace hkdfguard::aead {
             const OpenRequest request{op, {identity.view(), service, std::string_view(path, path_len)}, path,
                                       token.get()};
             std::shared_ptr<Session> session = SessionCache::FindOrOpen(request);
-
             use.emplace(session->lock);
+            // Ended between the lookup and the lock (idle, or its key file
+            // changed): it is already out of the cache, so look again, which
+            // finds or opens its successor (spec 5.3).
+            while (session->state == SessionState::Ended) {
+                use.reset();
+                session = SessionCache::FindOrOpen(request);
+                use.emplace(session->lock);
+            }
             if (session->state != SessionState::Active) {
                 throw HkdfGuardError(HKDFGUARD_ERR_SESSION_SUSPENDED, "session suspended");
             }
@@ -263,7 +270,8 @@ namespace hkdfguard::aead {
         return suspended;
     }
 
-    std::shared_ptr<Session> OpenSession(const OpenRequest &request, const SessionPolicy &policy) {
+    std::shared_ptr<Session> OpenSession(const OpenRequest &request, const SessionPolicy &policy,
+                                         OwnedHandle refresh_token) {
         const AuditOp op = request.op;
         const uint64_t start = NowMs();
         auto s = std::make_shared<Session>();
@@ -279,6 +287,10 @@ namespace hkdfguard::aead {
                                       L"no session can open until the value is removed or set to 0");
             throw HkdfGuardError(HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED, "no VBS enclave support in this build");
         }
+
+        // Step 8: the identity's token, for the refresher (duplicated, and
+        // its impersonation level checked, before the open began).
+        s->token = std::move(refresh_token);
 
         // Step 3: the key file, with every hkdfguard_open_file check, and its
         // identity from the same handle.
@@ -329,9 +341,6 @@ namespace hkdfguard::aead {
         } // `work` wipes the scratch: no key object lives there yet
         s->active = 0;
         s->state = SessionState::Active;
-
-        // Step 8: the identity's token, for the refresher.
-        s->token = DuplicateForRefresh(request.token);
 
         // Step 9: from now on the DLL never unloads.
         PinModuleForSessions();

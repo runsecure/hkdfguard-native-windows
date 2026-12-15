@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace hkdfguard {
 
@@ -160,5 +161,22 @@ namespace hkdfguard {
     // (2005, HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED), for `reason`.
     void LogMemoryProtectionFailed(
         AuditOp op, const std::string &service, const std::wstring &keyFile, const std::wstring &reason) noexcept;
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test seam: every record written while capture is on, as written -
+    // the insertion string with its " Process: ..." suffix, and the SID
+    // it was written under (empty if none). Lets tests check each event
+    // field by field and that no record carries secret bytes.
+    struct CapturedEvent {
+        unsigned long id;
+        unsigned short type;
+        std::wstring text;
+        std::vector<unsigned char> sid;
+    };
+
+    // Turns capture on or off; either way, drops what was captured.
+    void SetTestEventCapture(bool capture) noexcept;
+    std::vector<CapturedEvent> TestCapturedEvents();
+#endif
 
 } // namespace hkdfguard
