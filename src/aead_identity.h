@@ -5,7 +5,7 @@
 // token - its impersonation token if it has one, else the process token -
 // reduced to (logon session, user SID, integrity level, restricted,
 // AppContainer). A session is never shared across identities, because every
-// check a reveal makes depends on who is calling. Read on every call; not
+// check a reveal makes depends on who is calling. Checked on every call; not
 // secret.
 
 #include <windows.h>
@@ -60,8 +60,11 @@ namespace hkdfguard::aead {
     };
 
     // Reads the calling thread's identity from its effective token, through
-    // the GetCurrentThreadEffectiveToken pseudo-handle: no handle is opened,
-    // so a call that finds its session costs only the queries. Throws
+    // the GetCurrentThreadEffectiveToken pseudo-handle: no handle is opened.
+    // Every call queries the token's statistics; the rest of the identity is
+    // read again only when the thread's effective token, or its
+    // ModifiedId, differs from the last call's on this thread - a token's
+    // (TokenId, ModifiedId) pins every field the identity holds. Throws
     // HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR) if the token can't be
     // read: such a call opens nothing.
     CallerIdentity ReadCallerIdentity();

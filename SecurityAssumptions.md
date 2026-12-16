@@ -1210,6 +1210,18 @@ algorithm provider handles are opened once per process and shared, as Microsoft
 recommends for them (the remarks of `BCryptOpenAlgorithmProvider`); a key handle is never
 used by two calls at once.
 
+Searched again on 2026-12-16, with the same result for CNG. The `BCryptEncrypt`,
+`BCryptGenerateSymmetricKey` and `BCryptDuplicateKey` pages and the CNG programming
+overview say nothing about concurrent use of one key handle. The nearest statement is one
+layer down, in the header of SymCrypt, the library under CNG's primitives
+(`inc/symcrypt.h`, section "MULTI_THREADING"). It says two threads may use the same data
+element as long as both only read it, and that "multiple threads can perform multiple
+encryptions/decryptions in parallel using the same expanded key". That covers SymCrypt's
+expanded keys, not what a `BCRYPT_KEY_HANDLE` holds above them, so the pool stays.
+Verified under AddressSanitizer on build 26300: `test_aead_sessions --stress-seconds 60`
+ran 8,339,033 encrypt/decrypt pairs on 20 threads, through refreshes, idle evictions and
+reopens, with no failure and no ASan report.
+
 **18.4 Caller identity across token variants (spec §5.1) - verified, except another
 user.** The identity is the thread's effective token, reduced to (logon session
 `AuthenticationId`, user SID, integrity level RID, restricted, AppContainer)
@@ -1235,19 +1247,56 @@ identification-level token fails the open with `HKDFGUARD_ERR_KEK_ACCESS_DENIED`
 reading anything.
 
 **How the identity is read (design decision).** The brief asked for `OpenThreadToken` on
-every call. The identity is still read on every call and never cached, but through the
+every call. Instead, every call queries the calling thread's effective token through the
 `GetCurrentThreadEffectiveToken()` pseudo-handle, which names the same token (the
 impersonation token if the thread has one, otherwise the process token) without opening
 a handle. The restricted element is a `TokenRestrictedSids` query, the test
 `IsTokenRestricted` makes, since that function needs a real handle. A real handle is
 opened (`TOKEN_QUERY | TOKEN_DUPLICATE`) only when a call has to open a session, to
-duplicate it for the refresher. This cut the identity read from 2.6 µs to 1.5 µs
-(median per call, `bench_hkdfguard`, Release). One consequence: a thread whose effective token
-can't be opened for `TOKEN_DUPLICATE` used to fail every call with
-`HKDFGUARD_ERR_INTERNAL_ERROR`; now it fails only when it would open a session. It can
-use only a session opened earlier by an identical identity (same logon session, user,
-integrity level and flags), which already passed every check, so it gains no access it
-lacked.
+duplicate it for the refresher. One consequence: a thread whose effective token can't be
+opened for `TOKEN_DUPLICATE` used to fail every call with `HKDFGUARD_ERR_INTERNAL_ERROR`;
+now it fails only when it would open a session. It can use only a session opened earlier
+by an identical identity (same logon session, user, integrity level and flags), which
+already passed every check, so it gains no access it lacked.
+
+**The identity is cached per thread, keyed by the token (design decision, approved
+2026-12-16).** Every call queries `TokenStatistics`, which carries the token's
+`AuthenticationId`, `TokenId` and `ModifiedId`. The other four queries (user, integrity
+level, AppContainer, restricting SIDs) are made only when the thread's
+(`TokenId`, `ModifiedId`) differs from the one its last call saw
+(`src/aead_identity.cpp`, `ReadCallerIdentity`). This is sound because:
+
+- **`TokenId` names one token object.** It is a locally unique identifier, never reused
+  before the next boot, so a different token on the thread (impersonating another
+  client, reverting to the process token) always reads afresh.
+- **`ModifiedId` changes whenever the token is changed.** Microsoft's `TOKEN_STATISTICS`
+  documentation says it "changes each time the token is modified".
+  Verified on build 26300: lowering an impersonation token's integrity with
+  `SetTokenInformation(TokenIntegrityLevel)` changed its `ModifiedId` and left its
+  `TokenId` alone.
+- **The rest can't change without one of the two changing.** The user SID, the
+  restricting SIDs and the AppContainer flag are fixed when a token is created, and
+  the integrity level changes only through `SetTokenInformation`, which updates
+  `ModifiedId`.
+
+The cache is `thread_local` (no lock) and holds nothing secret. `test_aead`'s "identity
+cache" checks run unelevated. On one thread they:
+
+- impersonate a copy of the process token;
+- lower that token's integrity in place;
+- revert to the process token;
+- impersonate a restricted token;
+- check that the identity changes, or doesn't, after each step.
+
+A mutant that ignores `ModifiedId` fails the in-place check.
+
+Measured (`bench_hkdfguard`, Release, build 26300, AMD Ryzen 5 7600), median per call:
+
+| Read | Time |
+|---|---|
+| Opening the token (`OpenThreadToken`) | 2.6 µs |
+| Pseudo-handle, five queries | 1.3–1.5 µs |
+| Cached, one query | 0.3 µs |
 
 **18.5 Absent policy values (spec §9) - verified.** `LoadSessionPolicy`
 (`src/policy.cpp`) reads the seven `Session*` values as the existing values are read:

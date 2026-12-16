@@ -720,8 +720,8 @@ HKDFGUARD_API int hkdfguard_harden_process_with_flags(unsigned int flags);
  *     a refresh succeeds. Independently of the refresher, a call finds a
  *     session whose last successful reveal is older than
  *     SessionRefreshSeconds * (SessionMaxRefreshFailures + 1) on the
- *     interrupt-time clock (QueryInterruptTime, which counts sleep and
- *     hibernation) suspended, so a starved threadpool or a sleeping machine
+ *     boot clock (GetTickCount64, which counts sleep and hibernation)
+ *     suspended, so a starved threadpool or a sleeping machine
  *     never extends a key's life;
  *   - a key file whose contents or file ID change ends the session; the
  *     next call reveals the new DEK;

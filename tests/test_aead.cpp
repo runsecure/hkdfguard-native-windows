@@ -20,6 +20,7 @@
 #include "hkdfguard.h"
 #include "aead.h"           // EncryptImpl, DecryptImpl: this binary's own copy, with the seams
 #include "aead_format.h"    // K_chacha, Seal, Open, the nonce seam
+#include "aead_identity.h"  // ReadCallerIdentity and its per-thread cache
 #include "aead_refresh.h"   // the manual refresher and injections
 #include "aead_session.h"   // the test clock and counters
 #include "aead_vectors.h"   // generated from docs/specs/aead-sessions-v1-vectors.json
@@ -615,6 +616,111 @@ void SessionPolicyChecks() {
     SetTestSessionPolicyOverride(std::nullopt);
 }
 
+// ---- The caller identity's per-thread cache (any privilege level) ----
+
+// One thread changes its effective token, and changes the token it has, and
+// reads the identity after each change: the cache must never return the
+// last token's identity for a new or modified one. The identity's bytes
+// 8-11 are its integrity RID, byte 12 its restricted flag (aead_identity.h).
+uint32_t IntegrityOf(const hkdfguard::aead::CallerIdentity& id) {
+    uint32_t rid = 0;
+    std::memcpy(&rid, id.bytes + 8, sizeof(rid));
+    return rid;
+}
+
+std::string Hex32(uint32_t v) {
+    char text[16];
+    std::snprintf(text, sizeof(text), "%x", v);
+    return text;
+}
+
+bool SameIdentity(const hkdfguard::aead::CallerIdentity& a, const hkdfguard::aead::CallerIdentity& b) {
+    return a.len == b.len && std::memcmp(a.bytes, b.bytes, a.len) == 0;
+}
+
+bool LowerIntegrity(HANDLE token, DWORD rid) {
+    SID_IDENTIFIER_AUTHORITY mandatory = SECURITY_MANDATORY_LABEL_AUTHORITY;
+    PSID label = nullptr;
+    if (!AllocateAndInitializeSid(&mandatory, 1, rid, 0, 0, 0, 0, 0, 0, 0, &label)) {
+        return false;
+    }
+    TOKEN_MANDATORY_LABEL tml{};
+    tml.Label.Attributes = SE_GROUP_INTEGRITY;
+    tml.Label.Sid = label;
+    const BOOL ok = SetTokenInformation(token, TokenIntegrityLevel, &tml, sizeof(tml) + GetLengthSid(label));
+    FreeSid(label);
+    return ok != FALSE;
+}
+
+void IdentityCacheChecks() {
+    using hkdfguard::aead::CallerIdentity;
+    using hkdfguard::aead::ReadCallerIdentity;
+
+    HANDLE process = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &process)) {
+        Check(false, "identity cache: test setup: OpenProcessToken");
+        return;
+    }
+    const CallerIdentity self = ReadCallerIdentity();
+    Check(SameIdentity(ReadCallerIdentity(), self), "identity cache: the same token reads the same identity twice");
+
+    HANDLE copy = nullptr;
+    const bool duplicated = DuplicateTokenEx(process, TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_ADJUST_DEFAULT, nullptr,
+                                             SecurityImpersonation, TokenImpersonation, &copy) != FALSE;
+    Check(duplicated, "identity cache: test setup: DuplicateTokenEx");
+    if (duplicated && SetThreadToken(nullptr, copy)) {
+        Check(SameIdentity(ReadCallerIdentity(), self),
+              "identity cache: an impersonated copy of the process token is the same identity");
+
+        // Modify the very token the thread has: only its ModifiedId says so.
+        const uint32_t before = IntegrityOf(ReadCallerIdentity());
+        const bool lowered = LowerIntegrity(copy, SECURITY_MANDATORY_LOW_RID);
+        Check(lowered, "identity cache: test setup: lower the impersonated token's integrity");
+        const CallerIdentity low = ReadCallerIdentity();
+        Check(lowered && IntegrityOf(low) == SECURITY_MANDATORY_LOW_RID && before != SECURITY_MANDATORY_LOW_RID &&
+                  !SameIdentity(low, self),
+              "identity cache: lowering the thread token's integrity in place changes the identity at once (integrity 0x" +
+                  Hex32(before) + " -> 0x" + Hex32(IntegrityOf(low)) + ")");
+
+        // Back to the process token on the same thread.
+        RevertToSelf();
+        Check(SameIdentity(ReadCallerIdentity(), self), "identity cache: after RevertToSelf the identity is the process token's");
+    } else if (duplicated) {
+        Check(false, "identity cache: test setup: SetThreadToken");
+    }
+    if (copy != nullptr) {
+        CloseHandle(copy);
+    }
+
+    // A different token, impersonated on the same thread: restricted.
+    HANDLE restricted = nullptr;
+    alignas(8) uint8_t user_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
+    DWORD got = 0;
+    if (GetTokenInformation(process, TokenUser, user_buffer, sizeof(user_buffer), &got)) {
+        SID_AND_ATTRIBUTES restricting{reinterpret_cast<TOKEN_USER*>(user_buffer)->User.Sid, 0};
+        HANDLE primary = nullptr;
+        if (CreateRestrictedToken(process, 0, 0, nullptr, 0, nullptr, 1, &restricting, &primary)) {
+            DuplicateTokenEx(primary, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityImpersonation,
+                             TokenImpersonation, &restricted);
+            CloseHandle(primary);
+        }
+    }
+    Check(restricted != nullptr, "identity cache: test setup: a restricted token");
+    if (restricted != nullptr) {
+        if (SetThreadToken(nullptr, restricted)) {
+            const CallerIdentity r = ReadCallerIdentity();
+            RevertToSelf();
+            Check(r.len > 12 && r.bytes[12] == 1 && !SameIdentity(r, self),
+                  "identity cache: a restricted token impersonated on the same thread is its own identity");
+            Check(SameIdentity(ReadCallerIdentity(), self), "identity cache: and reverting gives the process token's again");
+        } else {
+            Check(false, "identity cache: test setup: SetThreadToken(restricted)");
+        }
+        CloseHandle(restricted);
+    }
+    CloseHandle(process);
+}
+
 void ElevatedRevealChecks() {
     using namespace hkdfguard;
     // KeyStoragePolicy: 2 SoftwareOnly, 1 RequireTpm.
@@ -807,6 +913,7 @@ int main() try {
     Guarded("format", FormatChecks);
     Guarded("base64", Base64Checks);
     Guarded("session policy", SessionPolicyChecks);
+    Guarded("identity cache", IdentityCacheChecks);
     if (IsElevated()) {
         Guarded("reveal with a KEK", ElevatedRevealChecks);
         Guarded("sessions", ElevatedSessionChecks);

@@ -26,30 +26,37 @@ namespace hkdfguard::aead {
             [[nodiscard]] SessionKeyView view() const noexcept { return {identity, service, path}; }
         };
 
-        // FNV-1a over each part, each preceded by its length, so no two keys
-        // hash the same way by shifting bytes between parts.
+        // Each part preceded by its length, so no two keys hash the same way
+        // by shifting bytes between parts; mixed eight bytes at a time. Not a
+        // keyed hash: the map holds at most SessionMaxSessions entries, all
+        // the process's own.
         struct KeyHash {
             using is_transparent = void;
 
-            static void Mix(uint64_t &h, std::span<const uint8_t> bytes) noexcept {
-                for (const uint8_t byte : bytes) {
-                    h ^= byte;
-                    h *= 0x100000001b3ull;
-                }
+            static constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+
+            static void MixWord(uint64_t &h, uint64_t word) noexcept {
+                h = (h ^ word) * kMul;
+                h ^= h >> 29;
             }
 
-            static void MixLength(uint64_t &h, uint64_t length) noexcept {
-                for (int shift = 0; shift < 64; shift += 8) {
-                    h ^= (length >> shift) & 0xFF;
-                    h *= 0x100000001b3ull;
+            static void Mix(uint64_t &h, std::span<const uint8_t> bytes) noexcept {
+                MixWord(h, bytes.size());
+                size_t i = 0;
+                for (; i + 8 <= bytes.size(); i += 8) {
+                    uint64_t word = 0;
+                    std::memcpy(&word, bytes.data() + i, 8);
+                    MixWord(h, word);
+                }
+                if (i < bytes.size()) {
+                    uint64_t word = 0;
+                    std::memcpy(&word, bytes.data() + i, bytes.size() - i);
+                    MixWord(h, word);
                 }
             }
 
             size_t operator()(const SessionKeyView &k) const noexcept {
                 uint64_t h = 0xcbf29ce484222325ull;
-                MixLength(h, k.identity.size());
-                MixLength(h, k.service.size());
-                MixLength(h, k.path.size());
                 Mix(h, k.identity);
                 Mix(h, std::span(reinterpret_cast<const uint8_t *>(k.service.data()), k.service.size()));
                 Mix(h, std::span(reinterpret_cast<const uint8_t *>(k.path.data()), k.path.size()));

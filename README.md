@@ -372,10 +372,12 @@ first call at once wait for one reveal.
 
 **A session belongs to the identity that opened it**
 ([ADR-0003](docs/adr/0003-native-aead-sessions.md) decision 9). Whether a key file is
-trusted and a KEK may be used depends on who is calling, so on every call the library reads
+trusted and a KEK may be used depends on who is calling, so on every call the library checks
 the calling thread's effective token (its impersonation token if it has one, otherwise the
 process token): the logon session, the user SID, the integrity level, and whether it is
-restricted or an AppContainer. An administrator's elevated and filtered tokens are
+restricted or an AppContainer. Each thread keeps the identity it last read, keyed by the
+token's `TokenId` and `ModifiedId`. Every call reads those two IDs, and a different or
+changed token is read in full. An administrator's elevated and filtered tokens are
 therefore two identities, and so are a token and a restricted copy of it. A call under
 another identity never uses a session it didn't open; it opens its own, with every check
 made for it, and counts against `SessionMaxSessions`.
@@ -400,8 +402,8 @@ What keeps a cached key honest, all set by [session policy](#session-policy):
   and calls return `HKDFGUARD_ERR_SESSION_SUSPENDED` (event 2009) until a refresh succeeds
   (event 1009). Independently of the refresher, a call that finds the last successful
   reveal older than `SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)` treats the
-  session as suspended. That age is measured with `QueryInterruptTime`, which counts sleep
-  and hibernation, so a starved threadpool or a machine that slept never extends a key's
+  session as suspended. That age is measured with `GetTickCount64`, which counts sleep and
+  hibernation, so a starved threadpool or a machine that slept never extends a key's
   life. `SessionMaxRefreshFailures` `0` keeps the keys however many refreshes fail; it needs
   `SessionAllowFailOpen` `1` as well, and is audited (event 1010).
 - **A new key file.** A refresh that finds different contents, or a different file (volume
