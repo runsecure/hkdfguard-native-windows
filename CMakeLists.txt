@@ -319,6 +319,9 @@ endif()
 # tools/: hkdfguard-cli (hkdfguard.exe), the command-line tool.
 add_subdirectory(tools)
 
+# examples/: example programs, built so they keep compiling; not installed.
+add_subdirectory(examples)
+
 # tests/: the test_roundtrip executable and the CTest registrations.
 enable_testing()
 add_subdirectory(tests)

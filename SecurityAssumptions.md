@@ -1135,3 +1135,192 @@ named).
   the payloads are unrecoverable.
 - **The software KEK** is protected at rest by the Software KSP's machine DPAPI, as a
   version 1 software KEK is (section 9); it doesn't benefit from a TPM.
+
+## 18. Encrypt and decrypt sessions (design decision + verified where noted)
+
+**Claim.** `hkdfguard_encrypt` and `hkdfguard_decrypt` keep each key file's DEK in the
+library, in locked, dump-excluded, guard-paged memory, and never hand it to the caller.
+Every copy of the DEK or of the wrapping key that this library makes while revealing it
+lies in that memory. A session is used only by the caller identity that opened it, is
+re-checked against the KEK, the key file and the policy every `SessionRefreshSeconds`,
+and stops being usable within `SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)`
+of its last successful check. The design is in
+`docs/adr/0003-native-aead-sessions.md`, and the normative rules in
+`docs/specs/aead-sessions-v1.md`; the README's "Encrypt and decrypt" describes the
+behaviour. This section records what the spec asks the Windows implementation to
+establish. Unless another build is named, everything below was established on Windows 11
+build 26300 (x64, AMD firmware TPM), 2026-12-15.
+
+**18.1 ChaCha20-Poly1305 availability (spec §4.6).**
+
+| Build | CNG ChaCha20-Poly1305 | How established |
+|---|---|---|
+| Windows 11, build 26300 | Available | `BCryptOpenAlgorithmProvider(BCRYPT_CHACHA20_POLY1305_ALGORITHM)` succeeds; `test_aead` checks it (a failure, not a skip) and runs every `chachapoly` known-answer vector of `docs/specs/aead-sessions-v1-vectors.json` through it; the fuzz harnesses report it available. |
+| Windows Server 2022 (20348), Server 2025 (26100) | **Not yet verified** | `scripts/Test-Containers.ps1` runs `test_aead` in both; it has not yet been run with these tests. |
+| Windows 10 22H2 (19045), LTSC 2021 (19044) | **Not established** | No Windows 10 host was available. The spec's expectation (absent) stands, and Windows 10 is outside the README's support matrix. |
+
+The build requires a Windows SDK that defines `BCRYPT_CHACHA20_POLY1305_ALGORITHM`
+(10.0.22000 or later): `src/aead_format.cpp` stops the build with an `#error` otherwise,
+rather than naming the provider by a hard-coded string. A host whose CNG can't open the
+provider returns `HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED` for that algorithm only.
+
+**18.2 Key object sizes and locked memory (spec §6.2, §7.2) - verified.**
+
+`BCRYPT_OBJECT_LENGTH` on build 26300 (a standalone probe, and the values
+`src/aead_format.cpp` reads at run time):
+
+| Object | Bytes |
+|---|---|
+| AES-256-GCM key (`BCRYPT_AES_ALGORITHM`, GCM) | 3,262 |
+| ChaCha20-Poly1305 key | 166 |
+| HMAC-SHA-512 hash (version 1's HKDF, during a reveal) | 582 |
+| HMAC-SHA-256 hash (`K_chacha`, during a reveal) | 422 |
+
+A session's key region is the DEK and `K_chacha` (64 bytes) and 4 key objects per
+algorithm, each at a 64-byte boundary: 64 + 4 × 3,264 + 4 × 192 = 13,888 bytes. A session
+holds two regions (active and staging, spec §7.4), so it commits and locks 27,776 bytes
+rounded to 7 pages: **28,672 bytes (28 KiB)**, between two reserved `PAGE_NOACCESS`
+guard pages. The per-process keys (`process_key` and the budget key) lock one more page,
+once. The sizes are read from CNG at run time, so another build's object lengths change
+the region size rather than overflowing it.
+
+The default minimum working set of a process on build 26300 is 200 KiB (maximum
+1,380 KiB). A probe that locked the per-process page and then sessions' allocations,
+through `src/secure_pages.cpp`, locked **6** before `VirtualLock` failed. The default
+`SessionMaxSessions` (8) therefore needs the host to raise its minimum working set;
+`docs/admin-guide.md` ("Locked memory and the working set") says by how much, and the
+tests, the fuzz harnesses and the benchmark raise their own the same way, unelevated,
+which also shows that an ordinary account holds `SeIncreaseWorkingSetPrivilege` by
+default. The library never calls `SetProcessWorkingSetSize`.
+
+One allocation per session, rather than one slab for 64 sessions (spec §7.4), follows
+from these sizes: 64 sessions would lock about 1.8 MiB up front, which no default working
+set allows. Spec §7.2 permits growing the key-object area in locked chunks; here each
+chunk is a session.
+
+**18.3 Concurrent use of one key handle (spec §6.2) - documented (absence).** No
+Microsoft documentation was found stating that concurrent `BCryptEncrypt` or
+`BCryptDecrypt` calls on one authenticated-mode (GCM or ChaCha20-Poly1305) key handle are
+safe. So, as the spec requires without such a citation, key handles are pooled
+(`src/aead_slab.h`): at most 4 per algorithm per region, created lazily, each key object
+in the session's locked pages; a call that finds none free waits, and never creates a key
+object in ordinary memory. A refresh builds the new pool in staging before the swap and
+destroys the old one (`BCryptDestroyKey`, then wipes its key objects) after. The
+algorithm provider handles are opened once per process and shared, as Microsoft
+recommends for them (the remarks of `BCryptOpenAlgorithmProvider`); a key handle is never
+used by two calls at once.
+
+**18.4 Caller identity across token variants (spec §5.1) - verified, except another
+user.** The identity is the thread's effective token, reduced to (logon session
+`AuthenticationId`, user SID, integrity level RID, restricted, AppContainer)
+(`src/aead_identity.cpp`). A standalone probe read it through the library's own
+`ReadCallerIdentity` while impersonating each variant, unelevated, as a member of
+Administrators under UAC:
+
+| Token (impersonated) | Elements that differ from the process token |
+|---|---|
+| The UAC linked (elevated) token of the filtered process token | logon session, integrity level (Medium to High) |
+| A restricted copy (`CreateRestrictedToken`, the user's SID restricting) | restricted |
+| An AppContainer process's token | integrity level (Medium to Low), AppContainer |
+| Another user | user SID, logon session: `test_aead_sessions`'s second-account check, which runs only when `HKDFGUARD_TEST_USER` and `HKDFGUARD_TEST_PASSWORD` name one. **Not yet run.** |
+
+So each variant the spec names is a distinct identity, and gets its own session. The same
+probe checked that the restricted element equals `IsTokenRestricted` for the process
+token, a token with restricting SIDs, a write-restricted token, a token with only
+deny-only SIDs, and an impersonated unrestricted copy. `test_aead_sessions` checks, end to
+end and elevated, that a thread impersonating a restricted token opens its own session,
+that revoking its access to the key file suspends only that session, that the refresher's
+threads revert to the process token after every attempt, and that an
+identification-level token fails the open with `HKDFGUARD_ERR_KEK_ACCESS_DENIED` before
+reading anything.
+
+**How the identity is read (design decision).** The brief asked for `OpenThreadToken` on
+every call. The identity is still read on every call and never cached, but through the
+`GetCurrentThreadEffectiveToken()` pseudo-handle, which names the same token (the
+impersonation token if the thread has one, otherwise the process token) without opening
+a handle. The restricted element is a `TokenRestrictedSids` query, the test
+`IsTokenRestricted` makes, since that function needs a real handle. A real handle is
+opened (`TOKEN_QUERY | TOKEN_DUPLICATE`) only when a call has to open a session, to
+duplicate it for the refresher. This cut the identity read from 2.6 µs to 1.5 µs
+(median per call, `bench_hkdfguard`, Release). One consequence: a thread whose effective token
+can't be opened for `TOKEN_DUPLICATE` used to fail every call with
+`HKDFGUARD_ERR_INTERNAL_ERROR`; now it fails only when it would open a session. It can
+use only a session opened earlier by an identical identity (same logon session, user,
+integrity level and flags), which already passed every check, so it gains no access it
+lacked.
+
+**18.5 Absent policy values (spec §9) - verified.** `LoadSessionPolicy`
+(`src/policy.cpp`) reads the seven `Session*` values as the existing values are read:
+with no `HKLM\Software\Policies\HkdfGuard` key, every value takes its default; with the
+key, an absent value takes its default; a key that exists but can't be opened fails
+closed (`HKDFGUARD_ERR_POLICY_INVALID`), as `LoadEffectivePolicy` does for
+`KeyStoragePolicy`, `ClassicalMode` and `SecurityModel`. Where they differ from
+`SetupMinDelayMs` and `AuditUnwrapSuccess`, which fall back to their defaults on a bad
+value, is deliberate (spec §9): a present but invalid session value, or
+`SessionMaxRefreshFailures` 0 without `SessionAllowFailOpen` 1, makes the whole session
+policy invalid. `test_aead` checks the parsing (absent, in range, out of range, wrong
+type, unreadable) and the cross-value rule.
+
+**18.6 Copies of `K_wrap` and the DEK outside the session's pages (spec §7.4) -
+verified for this library's own copies; the rest is opaque.** Every buffer this library
+writes `K_wrap`, version 1's shared secret `Z` (and its byte-reversed form), the HKDF PRK
+and `T(1)`, the DEK, or a CNG hash or key object into during a reveal is registered with a
+test-build probe (`HKDFGUARD_REVEAL_PROBE`, compiled out of the shipped DLL). `test_aead`
+runs both payload versions on every provider the machine has, elevated, through the
+shared reveal core with its staging in protected pages, as sessions call it, and through
+`hkdfguard_unwrap_dek`. It checks that the two return identical codes and DEKs for a
+corpus of good and bad payloads, that the probe saw every one of those secrets, and that
+every probed range lies inside the protected pages. Copies this library can't place or
+wipe:
+
+- **TPM (Platform Crypto Provider).** Version 2's `NCryptSignHash` result, or version 1's
+  shared secret, passes through the provider's and TBS's own command and response buffers
+  in this process before reaching the caller's buffer. For version 1 the provider's secret
+  handle holds the shared secret until it is freed, straight after extraction. Their
+  lifetime and wiping are unknown.
+- **Software KSP.** The same values are computed in the key isolation service
+  (`lsass.exe`) and returned over local RPC, so copies exist in `lsass` and in the RPC
+  runtime's marshalling buffers in this process. Opaque.
+- **CNG.** Temporary cipher and HMAC state on `bcrypt.dll`'s own stack during each call.
+  Whether it is wiped is unknown.
+- **The caller's own buffers**, by design: the plaintext it passes to encrypt or receives
+  from decrypt. CNG has no verify-before-decrypt mode, so `BCryptDecrypt` may write
+  plaintext into the caller's `out` before reporting a bad tag; decrypt zeroes all of
+  `out`'s declared capacity on every failure.
+
+The README's "Encrypt and decrypt: reveal path" table lists the same. `hkdfguard_unwrap_dek`
+uses the same reveal code with its working memory on the stack, wiped on return; its DEK
+goes to the caller, as before.
+
+**18.7 No test seams in the shipped DLL (spec §11.3) - verified.** Every seam (clock,
+nonce, budget and policy overrides, refresh injection, the manual refresher, counters, the
+audit capture, the reveal probe) compiles only under
+`HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE`, which no shipped target defines. The `no_seams`
+test (`tests/test_no_seams.ps1`) searches the built `HkdfGuard.dll` for marker strings
+that exist only in seam code, and requires them to be present in a binary built with the
+seams, so a broken search can't pass.
+
+**Assumed / not verified.**
+
+- **ChaCha20-Poly1305 on Server 2022 and 2025, and its absence on Windows 10** (18.1).
+- **Another user's identity** (18.4), until the second-account check runs.
+- **The opaque copies** of 18.6: that the TPM provider, TBS, the RPC runtime and CNG don't
+  keep `K_wrap` or the shared secret longer than the call. Nothing here can check it.
+- **`WerRegisterExcludedMemoryBlock` covers Windows Error Reporting only.** A dump taken
+  by `MiniDumpWriteDump` or a debugger includes the pages. `hkdfguard_harden_process`
+  keeps same-user processes from taking one (section 14); an administrator with
+  `SeDebugPrivilege` can.
+
+**Residual risk.**
+
+- **A cached DEK is in memory for the life of its session**, by design (ADR-0003). Locked
+  pages keep it out of the page file, but not out of hibernation files, and not from the
+  kernel, SYSTEM or an administrator. The VBS enclave mode that would (spec §7.5) is not
+  in this build: `SessionUseVbsEnclave` 1 fails closed.
+- **Revocation is not immediate**: up to `SessionRefreshSeconds × (SessionMaxRefreshFailures
+  + 1)` (4 minutes by default), or never under fail-open (`SessionMaxRefreshFailures` 0
+  with `SessionAllowFailOpen` 1, audited as event 1010).
+- **`SessionRequireLockedMemory` 0** lets a session's keys be paged out (event 1012).
+- **The encryption budget is per process.** Random 96-bit nonces bound a key to 2^31
+  encryptions per process, but many processes or hosts sharing one DEK are not counted
+  together; the DEK must be rotated before their total nears that.

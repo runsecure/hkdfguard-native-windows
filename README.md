@@ -96,7 +96,9 @@ the settings are in [docs/admin-guide.md](docs/admin-guide.md). The CLI's `wrap`
 to persist under production for any account but a deployer or an elevated
 administrator, and `status` shows the model.
 
-The library exposes a small, stable C ABI (`include/hkdfguard.h`) with eleven functions.
+The library exposes a small, stable C ABI (`include/hkdfguard.h`) with thirteen functions:
+the eleven below, and `hkdfguard_encrypt` and `hkdfguard_decrypt` (see "Encrypt and
+decrypt").
 No Windows handle, CNG/NCrypt type, or COM interface crosses that boundary, and no C++
 exception ever escapes it - every call returns an integer status code.
 
@@ -166,7 +168,8 @@ any provider is reached or file opened. A negative capacity or `wrapped_len` is
 buffer. `*out_len` is left unchanged on every failure except `BUFFER_TOO_SMALL`. Lengths
 and status codes are plain 32-bit `int`. See `include/hkdfguard.h` for the full set of
 `HKDFGUARD_ERR_*` status codes: general codes (-1..-7), service name and policy (-8, -9),
-wrapped payload (-10..-12), KEK and process (-16..-20), key file (-32..-39), and
+wrapped payload (-10..-12), KEK and process (-16..-20), key file (-32..-39), encrypt and
+decrypt (-112..-118, tabled under "Encrypt and decrypt"), and
 `HKDFGUARD_ERR_WIN_GROUP_INVALID` (-64), a more precise form of
 `HKDFGUARD_ERR_POLICY_INVALID` that can be treated as it. The header also reserves a few
 codes that this library never returns; each is marked as such there. A NULL, empty, over-long or badly formed `service` fails
@@ -280,6 +283,254 @@ stop them; the creator's own handle still can), and named pipes, events and othe
 objects. A same-user client can't connect to a pipe created with a NULL security
 descriptor. Pass it in a service or console process that doesn't share objects by name
 with other processes. Window hooks into a GUI process stay outside it.
+
+## Encrypt and decrypt
+
+`hkdfguard_encrypt` and `hkdfguard_decrypt` encrypt and decrypt an application's own data
+(configuration values, cached secrets) with the DEK in a key file, without the DEK ever
+reaching the application. A value is bare base64 of `nonce(12) | ciphertext | tag(16)`:
+exactly what the .NET, Go, Java, Node and Python ports write inside `enc::v<n>::<base64>`,
+so either side can read the other's values. The `enc::v<n>::` prefix is the caller's to add
+and strip; the library never writes or accepts it. The design is in
+[ADR-0003](docs/adr/0003-native-aead-sessions.md), and the normative rules, the same on
+every platform, in [the spec](docs/specs/aead-sessions-v1.md).
+
+```c
+int hkdfguard_encrypt(
+    const char* service, const char* key_file_path, int algorithm,
+    const uint8_t* aad, int aad_len,
+    const uint8_t* plaintext, int plaintext_len,
+    char* out, int* out_len);
+
+int hkdfguard_decrypt(
+    const char* service, const char* key_file_path, int algorithm,
+    const uint8_t* aad, int aad_len,
+    const char* value, int value_len,
+    uint8_t* out, int* out_len);
+```
+
+```c
+const char* aad = "HkdfGuard.EncryptedConfiguration:CONNECTIONSTRINGS:DB";
+const char* secret = "Server=db;Password=...";
+char value[HKDFGUARD_AEAD_VALUE_LEN(22) + 1];
+int value_len = sizeof value;
+int rc = hkdfguard_encrypt("myapp", "C:\\HkdfGuardKeys\\myapp\\myapp.v1.key",
+                           HKDFGUARD_AEAD_AES_256_GCM,
+                           (const uint8_t*)aad, (int)strlen(aad),
+                           (const uint8_t*)secret, 22, value, &value_len);
+/* value: NUL-terminated base64, value_len characters */
+
+uint8_t plain[256];
+int plain_len = sizeof plain;
+rc = hkdfguard_decrypt("myapp", "C:\\HkdfGuardKeys\\myapp\\myapp.v1.key",
+                       HKDFGUARD_AEAD_AES_256_GCM,
+                       (const uint8_t*)aad, (int)strlen(aad),
+                       value, value_len, plain, &plain_len);
+```
+
+[examples/encrypt_decrypt.cpp](examples/encrypt_decrypt.cpp) is a complete program: it
+loads the installed DLL by full path, raises its working set for its session (see "Memory
+protection" below), and round-trips a value under both algorithms. Nothing in a value
+records which algorithm made it, so both calls name it:
+
+| `algorithm` | Name | Key | Use |
+|---|---|---|---|
+| `HKDFGUARD_AEAD_AES_256_GCM` (1) | `aesgcm256` | the DEK itself | the ports' format, both ways |
+| `HKDFGUARD_AEAD_CHACHA20_POLY1305` (2) | `chachapoly` | a subkey: HMAC-SHA-256 of the DEK | values only native callers read |
+
+Buffers follow unwrap's conventions: `*out_len` is the capacity in and the length out, a
+size probe (`out` NULL, capacity 0) returns `HKDFGUARD_ERR_BUFFER_TOO_SMALL` with the size
+without reading the key file, and on any other failure every byte of `out`'s declared
+capacity is zeroed. Encrypt writes `HKDFGUARD_AEAD_VALUE_LEN(plaintext_len)` characters and
+a NUL; decrypt writes the decoded length less 28 bytes. `include/hkdfguard.h` documents each
+argument and the order of the checks.
+
+| Code | Name | Meaning |
+|---|---|---|
+| -112 | `HKDFGUARD_ERR_SESSION_SUSPENDED` | The key file's cached keys are wiped because refreshes kept failing, or the last successful one is too old. Calls succeed again once a refresh does. |
+| -113 | `HKDFGUARD_ERR_SESSION_LIMIT_REACHED` | The process already holds `SessionMaxSessions` sessions; a first call for another key file is refused. |
+| -114 | `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` | This key has made 2^31 encryptions in this process (per algorithm). Rotate the DEK. Decryption still works. |
+| -115 | `HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED` | `algorithm` isn't one of the two, or this Windows has no CNG provider for it. |
+| -116 | `HKDFGUARD_ERR_CIPHERTEXT_MALFORMED` | The value isn't strict, padded, standard base64 (whitespace, a line ending, the URL-safe alphabet and a leftover `enc::v<n>::` prefix all are refused), or decodes to fewer than 28 bytes. Refused before the key file is read. |
+| -117 | `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` | The tag check failed: the value was altered or truncated, or the AAD, algorithm or DEK is not the one it was encrypted with. |
+| -118 | `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked into RAM and `SessionRequireLockedMemory` requires it, or `SessionUseVbsEnclave` is `1` (this build has no enclave support). |
+
+The call that opens a session can also return any code `hkdfguard_open_file` returns for
+the key file and any code `hkdfguard_unwrap_dek` returns for its payload, with the same
+meaning.
+
+### The key file is the session
+
+There is no handle and nothing to open or close. The first call for a (service, key file
+path) pair reads the key file with every check `hkdfguard_open_file` makes, unwraps its DEK
+as `hkdfguard_unwrap_dek` would (the same KEK, fingerprint check and policy rules), and
+keeps it in protected memory: that is the pair's *session*. Later calls reuse it, reading no
+file and reaching no key storage provider. A session is identified by the caller's
+identity, the service (case-insensitively, as everywhere) and the path exactly as passed,
+so two spellings of one file are two sessions: use one spelling. Threads that make the
+first call at once wait for one reveal.
+
+**A session belongs to the identity that opened it**
+([ADR-0003](docs/adr/0003-native-aead-sessions.md) decision 9). Whether a key file is
+trusted and a KEK may be used depends on who is calling, so on every call the library reads
+the calling thread's effective token (its impersonation token if it has one, otherwise the
+process token): the logon session, the user SID, the integrity level, and whether it is
+restricted or an AppContainer. An administrator's elevated and filtered tokens are
+therefore two identities, and so are a token and a restricted copy of it. A call under
+another identity never uses a session it didn't open; it opens its own, with every check
+made for it, and counts against `SessionMaxSessions`.
+
+- **Impersonating services** (IIS, WCF, RPC and named-pipe servers acting for their
+  clients) get one session per client identity, each needing that client's own access to
+  the key file and the KEK. Size `SessionMaxSessions` for the clients served at once, or
+  revert to the service's own identity before calling.
+- **The refresher impersonates the opener.** Each session keeps a duplicate of the token
+  that opened it, and every refresh runs impersonating it, so a revoked KEK grant or key
+  file permission suspends only that identity's session. A client that allowed only
+  identification-level impersonation can't open a session at all
+  (`HKDFGUARD_ERR_KEK_ACCESS_DENIED`), since no refresh could re-check it.
+
+What keeps a cached key honest, all set by [session policy](#session-policy):
+
+- **Refresh.** Every `SessionRefreshSeconds` (60) a threadpool callback re-reads the key
+  file and reveals the DEK again, re-checking the KEK, its fingerprint and the policy. A
+  revoked KEK, a changed policy or an untrusted key file is noticed within one interval. An
+  attempt still running when the next is due counts as a failure (`TIMEOUT`).
+- **Suspension.** After `SessionMaxRefreshFailures` (3) failures in a row the keys are wiped
+  and calls return `HKDFGUARD_ERR_SESSION_SUSPENDED` (event 2009) until a refresh succeeds
+  (event 1009). Independently of the refresher, a call that finds the last successful
+  reveal older than `SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)` treats the
+  session as suspended. That age is measured with `QueryInterruptTime`, which counts sleep
+  and hibernation, so a starved threadpool or a machine that slept never extends a key's
+  life. `SessionMaxRefreshFailures` `0` keeps the keys however many refreshes fail; it needs
+  `SessionAllowFailOpen` `1` as well, and is audited (event 1010).
+- **A new key file.** A refresh that finds different contents, or a different file (volume
+  serial number and file ID), at the path ends the session; the next call reveals the new
+  DEK. A removed or unreadable key file is a refresh failure, and so is an unchanged file
+  whose DEK no longer matches the one the session holds (a substituted KEK or provider:
+  event 2003, `INTEGRITY_FAILURE`); the keys never change underneath a session. The key
+  file is opened as `hkdfguard_open_file` opens it, refusing a file that another handle may
+  change, so a call that opens a session at the moment a deployment replaces the file can
+  get `HKDFGUARD_ERR_FILE_IO`. The next call succeeds; sessions already open are unaffected.
+- **Idle eviction.** A session unused for `SessionIdleSeconds` (900) is wiped; the next call
+  reveals it again.
+- **A limit.** A process holds at most `SessionMaxSessions` (8, at most 64) at once; a first
+  call past it returns `HKDFGUARD_ERR_SESSION_LIMIT_REACHED`.
+
+Successful refreshes, idle evictions and session ends are not audited. Refresh failures
+are, once per attempt, as the failures of the calls they repeat (2000, 2003, 2004, 2005),
+with `op=session_refresh`. They are logged while the attempt impersonates the opener, so
+the event's User field is the session's identity.
+
+**The DLL is never unloaded once a session opens.** Its threadpool callbacks run its code,
+so the first session pins `HkdfGuard.dll` in the process
+([ADR-0003](docs/adr/0003-native-aead-sessions.md) decision 10): `FreeLibrary`, or .NET's
+`NativeLibrary.Free`, leaves it loaded from then on. A process that only wraps and unwraps
+can still unload it.
+
+**Encryption budget.** Both algorithms use random 96-bit nonces, so a key may encrypt at
+most 2^31 values per process (event 1011 at 2^28, then
+`HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and event 2010). The count is per key and
+algorithm, shared by every session with that DEK and kept across idle evictions;
+decryption never uses it. It is not counted across processes or hosts: rotate the DEK well
+before the total gets near the limit.
+
+Windows has no `fork()`, so nothing here depends on one; a child process starts with no
+sessions.
+
+### Session policy
+
+Seven `REG_DWORD` values under `HKLM\Software\Policies\HkdfGuard`, read when a session
+opens and by every refresh attempt, so a change reaches an open session at its next
+refresh. An absent value takes its default, and so does every value when the policy key
+itself is absent, as for the other policy values. Unlike `SetupMinDelayMs`, a value that is
+present but of the wrong type or out of range, or `SessionMaxRefreshFailures` `0` without
+`SessionAllowFailOpen` `1`, makes the whole session policy invalid: opens and refreshes
+fail with `HKDFGUARD_ERR_POLICY_INVALID` (event 2004), so an open session is suspended
+after its next `SessionMaxRefreshFailures` refreshes.
+
+| Value | Default | Range | Meaning |
+|---|---|---|---|
+| `SessionRefreshSeconds` | 60 | 1-300 | Seconds between refreshes. |
+| `SessionMaxRefreshFailures` | 3 | 0-100 | Consecutive refresh failures before suspension; `0` never suspends (fail open). |
+| `SessionAllowFailOpen` | 0 | 0-1 | Must be `1` for `SessionMaxRefreshFailures` `0`. |
+| `SessionIdleSeconds` | 900 | 1-86400 | Seconds unused before a session is wiped. |
+| `SessionMaxSessions` | 8 | 1-64 | Most sessions (key files and identities) per process. Lowering it evicts nothing; new opens are refused until enough end. |
+| `SessionRequireLockedMemory` | 1 | 0-1 | `1` refuses to open a session whose keys can't be locked into RAM; `0` opens it unlocked and writes event 1012 once per process. |
+| `SessionUseVbsEnclave` | 0 | 0-1 | Keep the keys in a VBS enclave. Not in this build: `1` fails every open with `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED` and event 2005 says why. It never falls back. |
+
+[docs/admin-guide.md](docs/admin-guide.md#encrypt-and-decrypt-sessions) has examples and the
+working-set sizing.
+
+### Memory protection
+
+Each session's keys live in one allocation of dedicated pages, made once when the session
+opens and never moved:
+
+| Property | How | When it can't be had |
+|---|---|---|
+| Locked in RAM | `VirtualLock` | The process's minimum working set is too small: `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`, unless `SessionRequireLockedMemory` is `0`, which opens unlocked and writes event 1012 once per process. The library never raises the working set itself (no `SetProcessWorkingSetSize`): the host does, as below. |
+| Out of crash dumps | `WerRegisterExcludedMemoryBlock` | Best effort: Windows Error Reporting's own reports leave the pages out; a dump taken by other tools (`MiniDumpWriteDump`, procdump) does not consult it. `hkdfguard_harden_process` keeps same-user dumpers out. |
+| Guard pages | a `PAGE_NOACCESS` page each side | always |
+| Out of the kernel's ordinary reach | VBS enclave, only with `SessionUseVbsEnclave` | Not in this build: `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`. |
+| Wiped | `SecureZeroMemory` when a session ends, a region is swapped out, or a reveal fails, then `VirtualUnlock` and `VirtualFree` | always |
+
+**Sizing.** One session locks 28 KiB: two key regions (active and staging) of 13,888
+bytes each, rounded up to 7 pages. Most of it is CNG key objects: each session pools up to
+4 key handles per algorithm, CNG doesn't document one key handle as safe for concurrent
+`BCryptEncrypt`/`BCryptDecrypt`, and each handle's key object (3,262 bytes for AES-256-GCM,
+166 for ChaCha20-Poly1305) is key material, so it is locked too. The process's own keys add
+one 4 KiB page, once. Windows' default minimum working set (200 KiB) fits about 6 sessions,
+fewer than the default `SessionMaxSessions` of 8, and less in a process that locks other
+memory. A host that uses more than a few key files raises its minimum working set by
+`4 KiB + 28 KiB × SessionMaxSessions` before its first call
+([docs/admin-guide.md](docs/admin-guide.md#locked-memory-and-the-working-set) shows how).
+
+What a session actually got is recorded in its event 1008 as `memory_protection`: locked
+0x01, no-dump 0x02, guard pages 0x10 (0x04 no-fork and 0x08 isolated are never set by this
+build). The 4 KiB page, protected the same way, holds two per-process keys: one for a
+commitment to each session's DEK, and one that names encryption budgets without
+fingerprinting the keys.
+
+### Encrypt and decrypt: reveal path
+
+A cached key is protected for its whole life, so the moment it is made is too. Every
+reveal, the first and each refresh, works in the *staging* region of the session's locked
+pages: the KEK's provider writes the wrapping key straight into it (`NCryptSignHash` or
+`NCryptKeyDerivation` for version 2; for version 1 the ECDH shared secret, then the HKDF,
+whose CNG hash objects are placed there too), the DEK is decrypted in place there with an
+AES-GCM key object also placed there, the wrapping key is wiped as soon as the decryption
+returns, the DEK is checked against the session's commitment and the ChaCha subkey derived,
+and only then is staging swapped with the active region under the session's exclusive lock
+and the old region wiped. A failed or abandoned reveal wipes staging. Nothing on the way
+goes through an ordinary heap buffer of this library's. `hkdfguard_unwrap_dek` runs the
+same code, with its working memory on the stack instead, and behaves exactly as before.
+
+Some components keep copies in memory they allocate themselves, which HKDFGuard can't place
+or wipe. These are all the ones known:
+
+| Provider | Component | What it holds | For how long | Wiped? |
+|---|---|---|---|---|
+| TPM | Microsoft Platform Crypto Provider and TBS (in this process) | the `NCryptSignHash` HMAC result (version 2's wrapping key), or the ECDH shared secret (version 1), in their command and response buffers | the call, then until the memory is reused | Unknown: both are opaque |
+| TPM, version 1 | Platform Crypto Provider | the shared secret, behind the `NCryptSecretAgreement` secret handle | until the handle is freed, straight after the secret is extracted | Unknown |
+| Software KSP | the key isolation service (`lsass.exe`) | the same values, computed there | `lsass`'s choice | Unknown: outside this process |
+| Software KSP | the local RPC runtime (in this process) | the same values, marshalled back from `lsass` | until the memory is reused | Unknown |
+| All | CNG (`bcrypt.dll`) | temporary cipher and HMAC state on its own stack during each call | the call | Unknown |
+
+CNG has no verify-before-decrypt mode for AES-GCM or ChaCha20-Poly1305: `BCryptDecrypt` may
+write plaintext before it reports a bad tag. Decrypt therefore zeroes all of `out`'s
+declared capacity on every failure, as unwrap does, and a failed tag check never leaves
+plaintext there.
+
+### Support
+
+| Windows | Encrypt and decrypt |
+|---|---|
+| Windows 11 | Supported. Both algorithms. |
+| Windows Server 2022 (20348) and later | Supported. Both algorithms. |
+| Windows 10 22H2 (19045), Windows 10 LTSC 2021 (19044) | Not supported. CNG there is expected to lack ChaCha20-Poly1305 (`HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED`); AES-256-GCM calls are not refused, but are neither tested nor supported. |
+
+`SecurityAssumptions.md` section 18 records which builds this was established on.
 
 ## Command-line tool
 
@@ -618,8 +869,10 @@ creates a machine-wide KEK (`NCRYPT_MACHINE_KEY_FLAG`) the first time a given se
 name is used, and that creation step fails outright without elevation - see "Deployment
 model" above.
 
-This produces `build/HkdfGuard.dll` (+ its `.lib` import library) and
-`build/tools/hkdfguard.exe`, and registers four tests with `ctest`:
+This produces `build/HkdfGuard.dll` (+ its `.lib` import library),
+`build/tools/hkdfguard.exe` and the example program
+`build/examples/example_encrypt_decrypt.exe`, and registers these tests with `ctest`,
+among others:
 
 - **`roundtrip`** (`tests/test_roundtrip.cpp`, built to `build/tests/test_roundtrip.exe`)
   exercises the public ABI end to end, by linking directly against the built DLL: KEK
@@ -664,6 +917,18 @@ This produces `build/HkdfGuard.dll` (+ its `.lib` import library) and
   wraps ephemeral keys, and the application is refused when it tries to persist or
   overwrite a key file. Elevated only; skipped otherwise.
 
+- **`aead`**, **`aead_sessions`**, **`no_seams`** and **`cli_decrypt`** cover encrypt and
+  decrypt. `aead` (`tests/test_aead.cpp`) checks the format and the ABI's argument rules
+  against the spec's known-answer vectors, and that the reveal path behind
+  `hkdfguard_unwrap_dek` gives the same codes and DEKs as before. `aead_sessions`
+  (`tests/test_aead_sessions.cpp`) checks sessions end to end, elevated: refresh,
+  suspension, idle eviction, key file replacement, the session limit, memory protection,
+  caller identity under restricted and identification-level tokens, unloading, audit
+  events and concurrency. A second local account is used too when `HKDFGUARD_TEST_USER` and
+  `HKDFGUARD_TEST_PASSWORD` name one. `no_seams` checks that the shipped DLL contains none of
+  the test-only seams these tests use. `cli_decrypt` (`tests/test_cli_decrypt.ps1`) runs
+  `hkdfguard.exe decrypt` through every case of the spec's section 15.8.
+
 Every test deletes what it creates - KEKs, accounts, groups, folders - and restores any
 policy value it set for its run, so repeated runs leave the machine as they found it.
 `roundtrip` and `cli` set `SecurityModel` to developer while they run the checks written
@@ -705,7 +970,14 @@ and 2 on the Software KSP and the TPM, and times `wrap_dek`, `unwrap_dek`,
 It then deletes those KEKs and restores the policy values it set (`ClassicalMode`,
 `KeyStoragePolicy`, `SetupMinDelayMs`, `SecurityModel`).
 
-`--service NAME` measures an existing KEK unelevated, under the machine's own policy.
+Elevated, it also times `hkdfguard_encrypt` and `hkdfguard_decrypt`: the first call for a
+key file (which opens its session) per provider and payload version, then 64 B, 1 KiB and
+64 KiB under each algorithm with the session open, single-threaded and across threads.
+Each is compared with CNG and the base64 codec called directly, which the CPU section
+times, together with the caller-identity read every encrypt and decrypt makes.
+
+`--service NAME` measures an existing KEK unelevated, under the machine's own policy; with
+`--key-file PATH` as well, encrypt and decrypt against that existing key file.
 `--filter TEXT` limits the run to matching rows. `--tpm-iterations`, `--iterations` and
 `--threads` control how long the run takes.
 
@@ -775,6 +1047,14 @@ including the impersonated client when a service acts on someone's behalf.
 | 2006 | Error | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so possibly a plaintext key on disk. Names the file; none of its contents are logged or returned. Investigate it. |
 | 2007 | Warning | A process made more than 10 `hkdfguard_create_kek` / `hkdfguard_kek_exists` calls. They are meant to run once at startup, so a caller is probably looping on them. Logged once per process. |
 | 2008 | Error | `PROVIDER_UNAVAILABLE`: payload version 2 is unavailable on this host. Names the reason: the Platform Crypto Provider can't be opened, no TPM device, or the TPM can't create an HMAC-SHA-256 key - and the fixes. Logged on every failing call. |
+| 1008 | Information | An encrypt/decrypt session opened: `service`, `key_file`, `provider`, `payload_version`, `kek_fingerprint`, `payload_sha256`, `refresh_seconds`, `max_refresh_failures`, `idle_seconds` and `memory_protection`. |
+| 1009 | Information | A suspended session's refresh succeeded: `failures` before it. |
+| 1010 | Warning | A session opened fail-open (`SessionMaxRefreshFailures` 0): it keeps its keys however many refreshes fail. The same fields as 1008. |
+| 1011 | Warning | A key reached its encryption warning threshold (2^28) in this process: `algorithm`, `count`, `limit`. Plan to rotate the DEK. |
+| 1012 | Warning | Session key memory couldn't be locked and `SessionRequireLockedMemory` 0 allowed it: `reason`. Once per process. |
+| 2009 | Error | A session was suspended and its keys wiped: `reason=refresh_failures` or `expired`, `failures`, `last_result` (a code name, or `TIMEOUT`). |
+| 2010 | Error | A key reached its encryption limit in this process: `algorithm`, `limit`. Once per key. |
+| 2011 | Warning | Decrypt authentication failures on a session: `algorithm`, `failures` since the last 2011. The first failure, then at most one per 60 s per session. |
 
 The wrap and unwrap events also record the KEK's fingerprint and a SHA-256 of the
 wrapped payload. Both are public values that reveal nothing about the DEK. Because the
@@ -784,8 +1064,18 @@ older payload visible, which matters because the format deliberately allows roll
 (see the note on what a payload is bound to). To compute a wrapped file's hash for
 comparison: `(Get-FileHash <file> -Algorithm SHA256).Hash.ToLower()`.
 
+The session events name the operation as `op=hkdfguard_encrypt`, `hkdfguard_decrypt` or,
+for the refresher, `session_refresh`, and every one names the service and the key file. A
+refresh failure is logged as the failure of the call it repeats (2000, 2003, 2004, 2005),
+with `op=session_refresh` and the session's opener as the User. When a session opens or
+refreshes, its key file's and payload's failures are logged as `hkdfguard_open_file`'s and
+`hkdfguard_unwrap_dek`'s are.
+
 Deliberately not logged: caller mistakes (`INVALID_ARGUMENT`, `BUFFER_TOO_SMALL`,
-`INVALID_SERVICE_NAME`) and `KEK_NOT_FOUND`. `hkdfguard_open_file` writes only event 2006;
+`INVALID_SERVICE_NAME`, `ALGORITHM_UNSUPPORTED`, `CIPHERTEXT_MALFORMED`), `KEK_NOT_FOUND`,
+`SESSION_SUSPENDED` and `SESSION_LIMIT_REACHED` (their causes are logged as 2009 and by
+policy), and a session's successful refreshes, idle evictions and ends.
+`hkdfguard_open_file` writes only event 2006;
 its other failures (a missing, unreadable, wrong-sized or malformed file, or a rejected
 path) involve no KEK and are reported to the caller alone. No key material is ever logged. Every
 successful wrap and unwrap writes one event, which suits deployment-time wrapping and
@@ -914,6 +1204,13 @@ It is read on every setup call.
   error, so a later wrap can't silently end up using a key that was never fully verified.
   An *existing* KEK is never deleted or replaced by any library call. Only the CLI's
   `retire` deletes one, after the operator confirms its fingerprint.
+- **Nothing secret is kept between calls, except by encrypt and decrypt.** Wrap, unwrap,
+  `hkdfguard_open_file` and the setup calls open the KEK afresh on every call and keep no
+  DEK, wrapping key or key handle once they return. `hkdfguard_encrypt` and
+  `hkdfguard_decrypt` are the one exception, by design: each key file's DEK is kept, in
+  locked memory, as a session (see "Encrypt and decrypt";
+  [ADR-0003](docs/adr/0003-native-aead-sessions.md) explains why, and what keeps a cached
+  key honest).
 - **Memory security**: `src/secure_buffer.h` (RAII `SecureZeroMemory` wrapper) and
   `src/handle_traits.h` (RAII closers for every NCrypt/BCrypt handle type) ensure key
   material and handles are wiped/closed on every exit path, including exceptions. Every
@@ -1082,12 +1379,13 @@ loading it.
 - **Node**: `ffi-napi`/`koffi` given an absolute path, or a native addon (N-API) linking
   `HkdfGuard.lib`
 
-All five bindings map directly onto the eleven exported functions
+All five bindings map directly onto the thirteen exported functions
 (`hkdfguard_kek_exists`, `hkdfguard_kek_fingerprint`, `hkdfguard_create_kek`,
 `hkdfguard_wrap_dek`, `hkdfguard_unwrap_dek`, `hkdfguard_generate_and_wrap_dek`,
 `hkdfguard_open_file`, `hkdfguard_harden_process`,
 `hkdfguard_harden_process_with_flags`, `hkdfguard_security_model`,
-`hkdfguard_key_file_principal_trusted`) and the status codes in
+`hkdfguard_key_file_principal_trusted`, `hkdfguard_encrypt`, `hkdfguard_decrypt`) and the
+status codes in
 `include/hkdfguard.h`; none of them need to know anything about TPMs, CNG, or NCrypt.
 
 ## License

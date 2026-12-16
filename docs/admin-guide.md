@@ -16,6 +16,7 @@ see the [README](../README.md).
 - [Set up a service](#set-up-a-service)
 - [Check or retire a KEK](#check-or-retire-a-kek)
 - [Machine policy settings](#machine-policy-settings)
+- [Encrypt and decrypt sessions](#encrypt-and-decrypt-sessions)
 - [Monitoring and auditing](#monitoring-and-auditing)
 - [Upgrade](#upgrade)
 - [Uninstall](#uninstall)
@@ -34,21 +35,25 @@ You install two files:
 
 | File | Used by | Purpose |
 |---|---|---|
-| `HkdfGuard.dll` | Applications | Wraps and unwraps DEKs. Applications load it at runtime. |
-| `hkdfguard.exe` | Administrators | Creates a service's KEK (`provision`) and wraps a DEK to a file (`wrap`). |
+| `HkdfGuard.dll` | Applications | Wraps and unwraps DEKs, and encrypts and decrypts data with the DEK in a key file without handing the DEK to the application. Applications load it at runtime. |
+| `hkdfguard.exe` | Administrators | Creates a service's KEK (`provision`), wraps a DEK to a file (`wrap`), and decrypts one encrypted value (`decrypt`). |
 
 The usual flow is:
 
 1. **Once per machine:** install the MSI.
 2. **Once per service:** an administrator provisions that service's KEK.
 3. **Every release:** a deployment step wraps a fresh DEK into a key file.
-4. **At runtime:** the service's account unwraps the key file through the DLL.
+4. **At runtime:** the service's account unwraps the key file through the DLL, or
+   encrypts and decrypts its data with the key file's DEK.
 
 ## Requirements
 
 - 64-bit Windows, x64 or ARM64. Pick the MSI that matches the processor architecture of
   the applications that will load the DLL. An x64 process can't load the ARM64 DLL, and
   an ARM64 process can't load the x64 DLL. 32-bit processes aren't supported.
+- For encrypt and decrypt: Windows 11, or Windows Server 2022 or later. Windows 10 isn't
+  supported for them: its CNG is expected to lack ChaCha20-Poly1305. Wrap and unwrap
+  aren't affected.
 - Administrator rights to install, and to provision each service's KEK.
 - A TPM is optional. Without one, keys are held by the Microsoft Software Key Storage
   Provider, unless policy requires a TPM (see [`KeyStoragePolicy`](#keystoragepolicy)).
@@ -380,9 +385,12 @@ can replace the file can roll it back to an earlier DEK.
 
 ### 4. Unwrap at runtime
 
-Applications unwrap the key file by calling `hkdfguard_unwrap_dek` in `HkdfGuard.dll`.
-The command-line tool has no unwrap command. Applications must load the DLL by the full
-path built from the `InstallPath` registry value, never by bare file name. See
+Applications unwrap the key file by calling `hkdfguard_unwrap_dek` in `HkdfGuard.dll`, or
+pass its path to `hkdfguard_encrypt` and `hkdfguard_decrypt`, which keep its DEK inside the
+library (see [Encrypt and decrypt sessions](#encrypt-and-decrypt-sessions)). The
+command-line tool has no unwrap command; its `decrypt` reveals one encrypted value, never
+the DEK. Applications must load the DLL by the full path built from the `InstallPath`
+registry value, never by bare file name. See
 [Consuming from other languages](../README.md#consuming-from-other-languages) in the README.
 
 ## Check or retire a KEK
@@ -436,9 +444,10 @@ creates a new KEK with a new fingerprint.
 
 ## Machine policy settings
 
-All seven settings are values under `HKLM\Software\Policies\HkdfGuard`. Set them with Group
-Policy, Intune or SCCM, or with `reg add` for testing. They're read on every call, so a
-change takes effect without a restart.
+All settings are values under `HKLM\Software\Policies\HkdfGuard`. Set them with Group
+Policy, Intune or SCCM, or with `reg add` for testing. The seven below are read on every
+call, so a change takes effect without a restart. The seven `Session*` values for encrypt
+and decrypt are described in [Encrypt and decrypt sessions](#encrypt-and-decrypt-sessions).
 
 ### ClassicalMode
 
@@ -592,6 +601,158 @@ Provisioning with the CLI makes two setup calls, so it takes about two seconds.
 reg add HKLM\Software\Policies\HkdfGuard /v SetupMinDelayMs /t REG_DWORD /d 1000 /f
 ```
 
+## Encrypt and decrypt sessions
+
+`hkdfguard_encrypt` and `hkdfguard_decrypt` let an application encrypt and decrypt its own
+data, such as configuration values, with the DEK in a key file, without the DEK ever
+reaching the application. The first call for a key file reads it with every check an
+unwrap makes and keeps its DEK in locked memory inside the library: that is the key file's
+*session*. Later calls reuse it without reading the file or reaching the key store. The
+[README](../README.md#encrypt-and-decrypt) describes the calls; this section covers what an
+administrator configures.
+
+A session is kept honest in the background:
+
+- **Refresh.** Every `SessionRefreshSeconds` the library re-reads the key file and unwraps
+  the DEK again, re-checking the KEK, its access list and the policy. Revoking an account's
+  KEK access, or making its key file untrusted, takes effect within one interval.
+- **Suspension.** After `SessionMaxRefreshFailures` failed refreshes in a row, the keys are
+  wiped and calls fail with `HKDFGUARD_ERR_SESSION_SUSPENDED` (event 2009) until a refresh
+  succeeds (event 1009). However the refresher is delayed, and even across sleep or
+  hibernation, keys are never used more than
+  `SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)` after their last successful
+  refresh. With the defaults, that is 4 minutes.
+- **A new key file** at the path - a new release's DEK - ends the session at the next
+  refresh; the next call uses the new DEK.
+- **Idle eviction.** A session unused for `SessionIdleSeconds` is wiped.
+
+### Session settings
+
+Seven `REG_DWORD` values under `HKLM\Software\Policies\HkdfGuard`. They're read when a
+session opens and by every refresh, so a change reaches open sessions within one refresh
+interval, without a restart. An absent value takes its default; with no policy key at all,
+every value takes its default, as for the other settings.
+
+Unlike `SetupMinDelayMs`, a session value that is present but of the wrong type or out of
+range makes the whole session policy invalid: no session opens, refreshes fail, and open
+sessions are suspended after their next `SessionMaxRefreshFailures` refreshes. Event 2004
+is logged. The same applies to `SessionMaxRefreshFailures` `0` without
+`SessionAllowFailOpen` `1`.
+
+| Value | Default | Range | Meaning |
+|---|---|---|---|
+| `SessionRefreshSeconds` | 60 | 1-300 | Seconds between refreshes. Lower notices revocation sooner, at the cost of a key store operation (a TPM command for a TPM KEK) per session per interval. |
+| `SessionMaxRefreshFailures` | 3 | 0-100 | Failed refreshes in a row before a session is suspended. Higher rides out a longer key store or TPM outage; lower stops using revoked keys sooner. `0` never suspends (see `SessionAllowFailOpen`). |
+| `SessionAllowFailOpen` | 0 | 0-1 | Must be `1` before `SessionMaxRefreshFailures` may be `0`. A fail-open session keeps its keys however many refreshes fail, so a revoked or deleted KEK doesn't stop it; each one is logged as event 1010. Use only where availability matters more than revocation. |
+| `SessionIdleSeconds` | 900 | 1-86400 | Seconds a session may go unused before its keys are wiped. |
+| `SessionMaxSessions` | 8 | 1-64 | Most sessions one process may hold. A session is one key file used by one identity (see [Impersonating services](#impersonating-services)). A first call past the limit fails with `HKDFGUARD_ERR_SESSION_LIMIT_REACHED`. Lowering it ends no open session. Raising it needs more locked memory: see below. |
+| `SessionRequireLockedMemory` | 1 | 0-1 | `1` refuses to open a session whose keys can't be locked into RAM (`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`). `0` opens it anyway, with keys that may be paged out, and logs event 1012 once per process. Prefer raising the working set to setting `0`. |
+| `SessionUseVbsEnclave` | 0 | 0-1 | Keep the keys in a VBS enclave. This release has no enclave support: `1` makes every session open fail with `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`, and event 2005 says why. It never silently falls back to ordinary memory. |
+
+```powershell
+# Notice revocation within 30 seconds, and suspend after 2 minutes of failures.
+reg add HKLM\Software\Policies\HkdfGuard /v SessionRefreshSeconds /t REG_DWORD /d 30 /f
+reg add HKLM\Software\Policies\HkdfGuard /v SessionMaxRefreshFailures /t REG_DWORD /d 3 /f
+
+# Wipe keys unused for 5 minutes.
+reg add HKLM\Software\Policies\HkdfGuard /v SessionIdleSeconds /t REG_DWORD /d 300 /f
+
+# A host that uses up to 16 key files (raise its working set to match - see below).
+reg add HKLM\Software\Policies\HkdfGuard /v SessionMaxSessions /t REG_DWORD /d 16 /f
+
+# Fail open: keep keys through any key store outage. Both values are needed.
+reg add HKLM\Software\Policies\HkdfGuard /v SessionAllowFailOpen /t REG_DWORD /d 1 /f
+reg add HKLM\Software\Policies\HkdfGuard /v SessionMaxRefreshFailures /t REG_DWORD /d 0 /f
+```
+
+### Locked memory and the working set
+
+Each session's keys are locked into RAM with `VirtualLock`, so they're never written to
+the page file. Windows limits how much a process can lock by its **minimum working set**,
+and the library never raises that itself: the application (the host) does.
+
+- One session locks **28 KiB**. Most of it is the CNG key objects of the session's pooled
+  key handles, which are key material too.
+- The process locks **4 KiB** more, once, for the library's own per-process keys.
+- Windows' default minimum working set is 200 KiB, which fits about **6 sessions** in a
+  process that locks nothing else - fewer than the default `SessionMaxSessions` of 8.
+
+So an application that uses more than two or three key files (counting each identity that
+uses one separately) should raise its minimum and maximum working set, once, before its
+first encrypt or decrypt call, by:
+
+```
+4 KiB + 28 KiB × SessionMaxSessions
+```
+
+That is 228 KiB for the default of 8, and 1,796 KiB for the ceiling of 64. Add room for
+anything else the process locks. If it doesn't, the first call past what fits fails with
+`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`, and event 2005 says to raise the working set.
+
+In C or C++:
+
+```c
+SIZE_T min_ws, max_ws;
+DWORD flags;
+const SIZE_T more = 4096 + 8 * 28 * 1024;   /* SessionMaxSessions = 8 */
+GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min_ws, &max_ws, &flags);
+SetProcessWorkingSetSizeEx(GetCurrentProcess(), min_ws + more, max_ws + more,
+                           QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+```
+
+In .NET (raise the maximum first: the minimum can't exceed it):
+
+```csharp
+var self = System.Diagnostics.Process.GetCurrentProcess();
+nint more = 4096 + 8 * 28 * 1024;            // SessionMaxSessions = 8
+self.MaxWorkingSet = self.MaxWorkingSet + more;
+self.MinWorkingSet = self.MinWorkingSet + more;
+```
+
+Raising the working set needs the "Increase a process working set" right
+(`SeIncreaseWorkingSetPrivilege`), which Windows grants to Users by default; a service
+account normally has it. `QUOTA_LIMITS_HARDWS_*_DISABLE` keeps both limits soft, as they
+are by default: the process isn't held to them, and only the locked pages are guaranteed to
+stay in RAM. [examples/encrypt_decrypt.cpp](../examples/encrypt_decrypt.cpp) shows it in a
+complete program.
+
+Event 1008, logged when each session opens, records what the session got as
+`memory_protection`: `0x13` is locked (0x01), kept out of Windows Error Reporting's crash
+reports (0x02) and between guard pages (0x10), which is what every session should show. A
+session without 0x01 was opened unlocked under `SessionRequireLockedMemory` `0`.
+
+### Impersonating services
+
+A session belongs to the identity that opened it: the calling thread's token, which for a
+service acting for its clients (IIS, WCF, RPC or named-pipe servers that impersonate) is
+the client's. Each client identity gets its own session, needs its own read access to the
+key file and use of the KEK, and counts against `SessionMaxSessions`. The identity is the
+token's logon session, user, integrity level, and whether it is restricted or an
+AppContainer, so even one account's elevated and non-elevated tokens are two identities.
+
+- Size `SessionMaxSessions`, and the working set, for the clients served at once, or have
+  the service revert to its own identity (`RevertToSelf`) before encrypting or decrypting
+  its own data, so all its calls share one session.
+- The background refresh of a client's session runs impersonating that client, so removing
+  the client's access suspends only its session. Its failures are logged with the client as
+  the event's User.
+- A client that allows only identification-level impersonation can't open a session: the
+  call fails with `HKDFGUARD_ERR_KEK_ACCESS_DENIED`, since its session could never be
+  refreshed as it.
+
+### Replacing a key file
+
+Deploy a new key file as usual (`hkdfguard.exe wrap --force`, or write it elsewhere in the
+folder and rename it over the old one). Open sessions keep using the old DEK until their
+next refresh notices the new file, then end; the next call uses the new DEK. A refresh
+that finds the old file gone, or unreadable, counts as a failure, so replace the file
+rather than deleting it first.
+
+While the file is being replaced, it is open for writing, and the library never reads a key
+file that another handle can change. A call that opens a session at that instant fails with
+`HKDFGUARD_ERR_FILE_IO`; the next call succeeds. Applications that retry on a failed call
+need no change. A refresh that lands in that instant counts as one failed refresh.
+
 ## Monitoring and auditing
 
 Events go to the Windows **Application** log, source `hkdfguard-native-windows`. Each
@@ -609,11 +770,19 @@ User field is the calling account.
 | 2000 | Warning | Access denied: an unauthorized account used a KEK, or provisioning ran without elevation. |
 | 2002 | Error | An existing KEK has an access list this library would never create. **Investigate.** |
 | 2003 | Warning | Unwrap rejected a tampered, corrupted or misdirected payload, or one of the payload version this machine doesn't use. |
-| 2004 | Error | Policy is misconfigured (`KeyStoragePolicy`, `ClassicalMode`, `SecurityModel` or `KeyUseGroups`), so calls fail. |
-| 2005 | Error | The key store or cryptography layer failed. |
+| 2004 | Error | Policy is misconfigured (`KeyStoragePolicy`, `ClassicalMode`, `SecurityModel`, `KeyUseGroups` or a `Session*` value), so calls fail. |
+| 2005 | Error | The key store or cryptography layer failed. Also: a session's keys couldn't be locked into RAM (raise the working set - see [Locked memory and the working set](#locked-memory-and-the-working-set)), or `SessionUseVbsEnclave` is `1`. |
 | 2006 | Error | An application asked the library to read a key file that looks like an *unwrapped* key (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so it may be a plaintext key on disk. The event names the file; none of its contents are logged. **Investigate**, remove the file and re-mint that DEK. |
 | 2007 | Warning | An application made more than 10 setup calls (`create_kek` / `kek_exists`) in one process. These should run once at startup; it is probably calling them per request. Logged once per process. |
 | 2008 | Error | Payload version 2 is unavailable: the TPM can't be used for it, and the `KeyStoragePolicy` (or a TPM KEK or key file) rules out the software key store. Names the reason - the Platform Crypto Provider can't be opened, no TPM, or the TPM can't create the HMAC-SHA-256 key - and the fixes. See [ClassicalMode](#classicalmode). |
+| 1008 | Information | An [encrypt and decrypt session](#encrypt-and-decrypt-sessions) opened. Names the key file, KEK fingerprint, a SHA-256 of the key file, the session settings, and `memory_protection` (`0x13` expected). |
+| 1009 | Information | A suspended session's refresh succeeded; calls work again. |
+| 1010 | Warning | A session opened fail-open (`SessionMaxRefreshFailures` 0): it keeps its keys even if its KEK is revoked. |
+| 1011 | Warning | A key has made 2^28 encryptions in one process. Plan to rotate the DEK: at 2^31 encryption with it stops in that process. |
+| 1012 | Warning | A session's keys couldn't be locked into RAM and `SessionRequireLockedMemory` 0 allowed it, so they may be paged out. Once per process. Raise the process's working set. |
+| 2009 | Error | A session was suspended and its keys wiped: its refreshes kept failing (`reason=refresh_failures`, with the last failure's code) or were overdue (`reason=expired`). The refresh failures themselves are logged as 2000, 2003, 2004 or 2005 with `op=session_refresh`. |
+| 2010 | Error | A key reached its encryption limit (2^31) in one process; encryption with it now fails there. Rotate the DEK. |
+| 2011 | Warning | Values failed authentication on decrypt: tampered with, or decrypted with the wrong key file, name, purpose or algorithm. The first failure, then at most one event per minute per session, with a count. |
 
 Wrap and unwrap events include a SHA-256 of the wrapped payload, so each unwrap can be
 traced to the wrap that produced it. To compare against a key file:
@@ -626,7 +795,8 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='hkdfgua
 
 Any local user can write to the Application log, so treat these events as an operational
 aid, not tamper-proof evidence. Forward them to your SIEM for retention and alerting. Events
-2002, 2006, 2003, 2008, 1005, 1004 and 1001 are good candidates for alerts.
+2002, 2006, 2003, 2008, 2009, 2010, 2011, 1010, 1005, 1004 and 1001 are good candidates for
+alerts.
 
 ## Upgrade
 
@@ -672,13 +842,17 @@ was attempted) and `1` for an operational failure. On failure it prints an `erro
 | `kek: access list invalid` from `status` | The ACL on a version 2 KEK grants someone it shouldn't, such as use for an over-broad group like Users or Everyone. | Restore the access list; do not retire the key. |
 | `a KeyUseGroups or DeployerGroups policy entry is ...` | An entry in either value is invalid, or a deployer group's members couldn't be read. | Fix the entry. See [KeyUseGroups](#keyusegroups) and [DeployerGroups](#deployergroups). |
 | `service name is missing or malformed` | The name uses characters other than ASCII letters, digits and `.`, starts with `.`, contains `..`, or is longer than 128. | Use a valid name. |
+| `value is not a valid encrypted value` | `decrypt`'s value isn't strict, padded, standard base64, or is too short. Most often the `enc::v<n>::` prefix is still on it, or it picked up whitespace or a line break. | Strip the prefix (`-replace '^enc::v\d+::', ''`) and pass the value exactly. |
+| `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` from `decrypt` | The key file, service, `--secret-name`, `--purpose` or `--algorithm` isn't the one the value was encrypted with, or the value was altered. | Check each against the application's configuration. The secret name is the configuration key exactly, such as `ConnectionStrings:Db`. |
+| `plaintext is not printable text; use --raw or --base64` | The decrypted value is binary, or holds a control character, and stdout is a console. | Use `--raw` (piped to the program that needs it) or `--base64`. |
 
 An application that can't load the DLL usually has an architecture mismatch (see
 [Requirements](#requirements)) or is loading by bare file name instead of the
 `InstallPath` location.
 
-Applications that read the key file through the library may report these codes, which the
-command-line tool itself never produces:
+Applications that read the key file through the library may report these codes. The
+command-line tool's `decrypt` names them in its `error:` line too; its other commands never
+produce them:
 
 | Code | Meaning | What to do |
 |---|---|---|
@@ -686,7 +860,13 @@ command-line tool itself never produces:
 | -38 `FILE_MALFORMED` | The file is 132 bytes but does not hold a valid wrapped key (corrupted, edited, or not a key file at all). | Re-run `wrap` to rewrite the file. |
 | -37 `FILE_PLAINTEXT_KEY` | The file is 32 raw bytes, optionally followed by one line ending (LF or CRLF), or 32 bytes as hex or base64: probably an unwrapped key on disk. Event 2006 names it. | Treat the key as exposed. Find out how the file was written, remove it, and re-mint the DEK. |
 | -35 / -36 `FILE_TOO_SHORT` / `FILE_TOO_LONG` | The file isn't 132 bytes, so it isn't a wrapped key. | Check the application is pointed at the right file; re-run `wrap`. |
-| -32 / -33 / -34 `FILE_NOT_FOUND` / `FILE_ACCESS_DENIED` / `FILE_IO` | The file is missing, the service account can't read it, or another process has it open for writing. | Check the path and the file's `--group` ACL, and that nothing is rewriting the file while the service starts. |
+| -32 / -33 / -34 `FILE_NOT_FOUND` / `FILE_ACCESS_DENIED` / `FILE_IO` | The file is missing, the service account can't read it, or another process has it open for writing. | Check the path and the file's `--group` ACL, and that nothing is rewriting the file while the service starts. A single `FILE_IO` from encrypt or decrypt while a key file is being replaced is expected; see [Replacing a key file](#replacing-a-key-file). |
+| -112 `SESSION_SUSPENDED` | The key file's session stopped refreshing: event 2009 names the last failure, and the 2000-2005 events with `op=session_refresh` before it say why (KEK access revoked, key file removed or untrusted, key store or TPM failing, invalid policy). | Fix the cause; the next successful refresh resumes it (event 1009). |
+| -113 `SESSION_LIMIT_REACHED` | The process already holds `SessionMaxSessions` sessions: key files, counted once per identity that uses them. | Raise [`SessionMaxSessions`](#session-settings) and the process's working set, or use fewer key files or identities. |
+| -114 `ENCRYPTION_LIMIT_REACHED` | The DEK has made 2^31 encryptions in this process (event 2010). | Rotate the DEK: wrap a new one into the key file. Decryption of existing values still works meanwhile. |
+| -115 `ALGORITHM_UNSUPPORTED` | The application named ChaCha20-Poly1305 on a Windows build whose CNG lacks it (expected on Windows 10), or an unknown algorithm. | Run on Windows 11 or Server 2022 or later. |
+| -116 / -117 `CIPHERTEXT_MALFORMED` / `CIPHERTEXT_AUTH_FAILED` | A value isn't valid base64 of an encrypted value, or it fails authentication (event 2011): altered, or decrypted with the wrong key file, AAD or algorithm. | Check the value's source and the application's configuration, as for the CLI's messages above. |
+| -118 `MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked into RAM (event 2005), or `SessionUseVbsEnclave` is `1`. | Raise the process's working set ([Locked memory and the working set](#locked-memory-and-the-working-set)); remove `SessionUseVbsEnclave`. |
 
 For security assumptions and known TPM vendor behavior, see
 [SecurityAssumptions.md](../SecurityAssumptions.md).
