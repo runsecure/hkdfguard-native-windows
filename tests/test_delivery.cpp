@@ -67,6 +67,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -134,7 +135,7 @@ namespace {
     template <typename F>
     int CodeOf(F &&body) {
         try {
-            body();
+            std::forward<F>(body)();
             return HKDFGUARD_OK;
         } catch (const hkdfguard::HkdfGuardError &e) {
             return e.code();
@@ -216,7 +217,7 @@ namespace {
         return dir;
     }
 
-    void RemoveTree(const std::wstring &dir) {
+    void RemoveTree(const std::wstring &dir) { // NOLINT(misc-no-recursion): the test's own scratch tree, a few levels deep
         WIN32_FIND_DATAW found{};
         HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &found);
         if (h != INVALID_HANDLE_VALUE) {
@@ -263,7 +264,7 @@ namespace {
     }
 
     std::wstring Wide(const std::string &s) {
-        return std::wstring(s.begin(), s.end()); // service names are ASCII
+        return {s.begin(), s.end()}; // service names are ASCII
     }
 
     // ---- Events ---------------------------------------------------------
@@ -610,6 +611,7 @@ namespace {
             UseFakeKek();
             Policy();
         }
+        // NOLINTNEXTLINE(bugprone-exception-escape): only a failed allocation could throw here, and that ends the test
         ~HostFixture() {
             hkdfguard::SetTestV2KekOpener(nullptr);
             d::SetTestNow(std::nullopt);
@@ -642,13 +644,13 @@ namespace {
             d::SetTestDeliveryPolicyValues(values);
         }
 
-        std::wstring KeyFile(const std::string &service, bool previous = false) const {
+        [[nodiscard]] std::wstring KeyFile(const std::string &service, bool previous = false) const {
             return dir + L"\\" + Wide(service) + (previous ? L".dk-prev" : L".dk");
         }
 
         // The vectors' delivery key, installed for `service`: its seed
         // sealed under the (fake) KEK, as create would.
-        bool InstallVectorKey(const std::string &service) const {
+        [[nodiscard]] bool InstallVectorKey(const std::string &service) const {
             d::DeliveryKeyFile file;
             file.created_at = v::kHostNow - 86400;
             file.ek = HexArray<d::kEkLen>(v::kDeliveryEkHex);
@@ -695,7 +697,7 @@ namespace {
             Check(got == expected, n + "refused as " + vec.reason + Code(got));
             const bool after_step8 = expected == HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED;
             Check(after_step8 || g_kek_calls.load() == before, n + "the KEK was never used");
-            Check(std::all_of(payload.begin(), payload.end(), [](uint8_t b) { return b == 0; }),
+            Check(std::ranges::all_of(payload, [](uint8_t b) { return b == 0; }),
                   n + "the payload buffer is wiped");
             const std::vector<hkdfguard::CapturedEvent> events = TakeEvents();
             const hkdfguard::CapturedEvent *refusal = FindId(events, 2012);
@@ -773,7 +775,7 @@ namespace {
         // tampering, not taken as a replay.
         {
             d::ReplayState ahead;
-            ahead.floor = v::kHostNow + 7 * 86400;
+            ahead.floor = v::kHostNow + 7ULL * 86400;
             WriteBytes(fx.dir + L"\\state\\a.state", d::SerializeState(ahead));
             const std::vector<uint8_t> envelope = Hex(v::kValid[0].envelope_hex);
             const int got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });

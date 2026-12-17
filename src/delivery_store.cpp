@@ -386,11 +386,11 @@ namespace hkdfguard::delivery {
         Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "delivery key file " + Utf8(path_ + L"\\" + name) + ": " + why);
     }
 
-    bool DeliveryDir::RemoveKeyFile(const std::string &service, bool previous) const {
+    void DeliveryDir::RemoveKeyFile(const std::string &service, bool previous) const {
         const std::wstring name = KeyFileName(service, previous);
         std::string why;
         try {
-            return RemoveChild(chain_.parent(), name, why);
+            static_cast<void>(RemoveChild(chain_.parent(), name, why)); // none there is fine
         } catch (const HkdfGuardError &) {
             Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "could not remove " + Utf8(path_ + L"\\" + name) + ": " + why);
         }

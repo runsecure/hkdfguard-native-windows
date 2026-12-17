@@ -4180,7 +4180,9 @@ namespace {
             } else if ((arg == "--fingerprint" || arg == "-fp") && retire) {
                 TakeOnce(fingerprint, argc, argv, i, arg, "--fingerprint");
             } else {
-                throw CliError("unrecognized argument for `" + command + "`: " + arg);
+                std::string message = "unrecognized argument for `";
+                message.append(command).append("`: ").append(arg);
+                throw CliError(message);
             }
         }
         if (!serviceName) throw CliError(command + ": missing required --service-name|-sn");
@@ -4289,7 +4291,7 @@ namespace {
             }
         }
         if (digits.empty() || digits.size() > 9 ||
-            !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            !std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; })) {
             throw CliError(malformed);
         }
         const uint64_t seconds = std::stoull(digits) * unit;
@@ -4533,6 +4535,9 @@ namespace {
         if (args.publicKeyOut) {
             RequireFreeOutput("--public-key-out", *args.publicKeyOut);
         }
+        // ParseDeliveryKeyArgs requires it for create and rotate, the two
+        // actions that use it.
+        const std::string publicKeyOut = args.publicKeyOut.value_or(std::string());
         switch (args.action) {
             case DeliveryKeyAction::Create: {
                 delivery::DeliveryKey key;
@@ -4552,8 +4557,8 @@ namespace {
                        "%s for service \"%s\"; its public key is in %s. Pin the fingerprint printed below in the "
                        "pipeline, sent by another channel than the file\n",
                        key.created ? "delivery key created" : "delivery key already exists", service.c_str(),
-                       args.publicKeyOut->c_str());
-                PublishDeliveryKey(key, *args.publicKeyOut, service, "the delivery key exists");
+                       publicKeyOut.c_str());
+                PublishDeliveryKey(key, publicKeyOut, service, "the delivery key exists");
                 return;
             }
             case DeliveryKeyAction::Rotate: {
@@ -4569,9 +4574,9 @@ namespace {
                        "delivery key rotated for service \"%s\"; the new public key is in %s.\n"
                        "previous key: %s -- envelopes sealed to it are still accepted. Once the pipeline seals to "
                        "the new key, remove it with:\n  %s delivery-key retire --service-name %s --fingerprint %s\n",
-                       service.c_str(), args.publicKeyOut->c_str(), previous.c_str(), kProgramNameNarrow,
+                       service.c_str(), publicKeyOut.c_str(), previous.c_str(), kProgramNameNarrow,
                        service.c_str(), previous.c_str());
-                PublishDeliveryKey(rotated.key, *args.publicKeyOut, service, "the delivery key was rotated");
+                PublishDeliveryKey(rotated.key, publicKeyOut, service, "the delivery key was rotated");
                 return;
             }
             case DeliveryKeyAction::Retire: {
@@ -4721,7 +4726,7 @@ namespace {
         const std::span<const uint8_t, delivery::kSignerSeedLen> seedSpan(seed.bytes(), delivery::kSignerSeedLen);
         delivery::SealRequest request;
         request.service = service;
-        std::copy(ek.begin(), ek.end(), request.encapsulation_key.begin());
+        std::ranges::copy(ek, request.encapsulation_key.begin());
         try {
             if (args.signKey) {
                 ReadSigningKey(*args.signKey, seed);

@@ -74,8 +74,8 @@ namespace hkdfguard::delivery {
         // inherits the directory's ACL.
         void WriteKeyFile(const std::string &service, bool previous, const DeliveryKeyFile &file, bool replace) const;
 
-        // Removes <service>.dk-prev (or .dk); false if there was none.
-        bool RemoveKeyFile(const std::string &service, bool previous) const;
+        // Removes <service>.dk-prev (or .dk), if there is one.
+        void RemoveKeyFile(const std::string &service, bool previous) const;
 
         // The key-management lock, <key_dir>\.lock: created on first use
         // with a protected DACL granting only SYSTEM and Administrators (and,

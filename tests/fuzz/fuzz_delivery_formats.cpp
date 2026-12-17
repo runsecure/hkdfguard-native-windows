@@ -138,8 +138,7 @@ namespace {
             FUZZ_REQUIRE(next.entries.size() <= kMaxStateEntries, "the state never holds more than 255 entries");
             FUZZ_REQUIRE(!state || next.floor >= state->floor, "the floor never falls");
             FUZZ_REQUIRE(next.floor <= std::max(now, state ? state->floor : 0), "the floor never passes the clock");
-            FUZZ_REQUIRE(std::any_of(next.entries.begin(), next.entries.end(),
-                                     [&](const StateEntry &e) { return e.envelope_id == id; }),
+            FUZZ_REQUIRE(std::ranges::any_of(next.entries, [&](const StateEntry &e) { return e.envelope_id == id; }),
                          "the accepted envelope is recorded");
             const std::vector<uint8_t> written = SerializeState(next);
             const std::optional<ReplayState> back = ParseState(written, why);
