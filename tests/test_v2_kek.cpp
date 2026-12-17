@@ -453,7 +453,7 @@ void UnelevatedChecks() {
 
 } // namespace
 
-int main() {
+int main() try {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     Guarded("offline checks", OfflineChecks);
     if (IsElevated()) {
@@ -467,5 +467,8 @@ int main() {
         return 0;
     }
     std::printf("\n%d check(s) failed.\n", g_failures);
+    return 1;
+} catch (...) {
+    std::printf("\nUnexpected exception outside a section.\n");
     return 1;
 }

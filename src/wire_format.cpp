@@ -1,6 +1,7 @@
 #include "wire_format.h"
 #include "hkdf_errors.h"
 #include <cstring> // memcpy
+#include <utility> // std::cmp_*
 
 namespace hkdfguard {
     // Writes the authenticated header - Version through Salt - at the
@@ -68,7 +69,7 @@ namespace hkdfguard {
     ParsedWrappedDek ParseWrappedDek(const uint8_t *wrapped, int32_t wrapped_len) {
         // The negative check comes first so the cast to size_t cannot wrap.
         if (wrapped == nullptr || wrapped_len < 0 ||
-            static_cast<size_t>(wrapped_len) != kTotalLen) {
+            std::cmp_not_equal(wrapped_len, kTotalLen)) {
             throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "wrapped payload has wrong length");
         }
 

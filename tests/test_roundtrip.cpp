@@ -1122,7 +1122,7 @@ int RunTests() {
 
         fp_len = static_cast<int32_t>(sizeof(fp));
         rc = hkdfguard_kek_fingerprint(kServiceNoKek, fp, &fp_len);
-        Check(rc == HKDFGUARD_ERR_KEK_NOT_FOUND && fp_len == static_cast<int32_t>(sizeof(fp)),
+        Check(rc == HKDFGUARD_ERR_KEK_NOT_FOUND && std::cmp_equal(fp_len, sizeof(fp)),
               "kek_fingerprint reports KEK_NOT_FOUND for an unprovisioned service, out_len unchanged");
 
         if (lifecycle_wrap_ok) {
@@ -1223,17 +1223,17 @@ int RunTests() {
         int32_t timed_exists = -1;
         long long t = elapsed_ms([&] { rc = hkdfguard_kek_exists(kServiceNoKek, &timed_exists); });
         Check(rc == HKDFGUARD_OK && timed_exists == 0, "kek_exists (timed) reports no KEK for an unprovisioned service");
-        Check(t >= static_cast<long long>(floor_ms), "kek_exists takes at least the setup floor when there is no KEK");
-        if (t < static_cast<long long>(floor_ms)) std::printf("    (took %lld ms)\n", t);
+        Check(std::cmp_greater_equal(t, floor_ms), "kek_exists takes at least the setup floor when there is no KEK");
+        if (std::cmp_less(t, floor_ms)) std::printf("    (took %lld ms)\n", t);
 
         t = elapsed_ms([&] { rc = hkdfguard_kek_exists(kServiceLifecycle, &timed_exists); });
-        Check(t >= static_cast<long long>(floor_ms), "kek_exists takes at least the setup floor whatever it finds");
+        Check(std::cmp_greater_equal(t, floor_ms), "kek_exists takes at least the setup floor whatever it finds");
 
         // Not elevated, a new KEK can't be created: KEK_ACCESS_DENIED. Elevated,
         // this is the idempotent verify of an existing KEK. Either way, the
         // floor applies to the outcome.
         t = elapsed_ms([&] { rc = hkdfguard_create_kek(kServiceLifecycle); });
-        Check(t >= static_cast<long long>(floor_ms), "create_kek takes at least the setup floor, success or failure");
+        Check(std::cmp_greater_equal(t, floor_ms), "create_kek takes at least the setup floor, success or failure");
 
         if (floor_ms >= 200) {
             t = elapsed_ms([&] { rc = hkdfguard_kek_exists(nullptr, &timed_exists); });
@@ -3980,25 +3980,25 @@ int RunTests() {
                 auto out = canary_buffer(cap);
                 int32_t len = static_cast<int32_t>(cap);
                 int32_t r = hkdfguard_kek_fingerprint(too_long.c_str(), out.data(), &len);
-                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || len != static_cast<int32_t>(cap) || !canary_intact(out, cap)) ++bad;
+                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || std::cmp_not_equal(len, cap) || !canary_intact(out, cap)) ++bad;
 
                 out = canary_buffer(cap); len = static_cast<int32_t>(cap);
                 r = hkdfguard_wrap_dek(too_long.c_str(), dek.data(), HKDFGUARD_DEK_LEN, out.data(), &len);
-                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || len != static_cast<int32_t>(cap) || !canary_intact(out, cap)) ++bad;
+                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || std::cmp_not_equal(len, cap) || !canary_intact(out, cap)) ++bad;
 
                 out = canary_buffer(cap); len = static_cast<int32_t>(cap);
                 r = hkdfguard_generate_and_wrap_dek(too_long.c_str(), out.data(), &len);
-                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || len != static_cast<int32_t>(cap) || !canary_intact(out, cap)) ++bad;
+                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || std::cmp_not_equal(len, cap) || !canary_intact(out, cap)) ++bad;
 
                 out = canary_buffer(cap); len = static_cast<int32_t>(cap);
                 r = hkdfguard_unwrap_dek(too_long.c_str(), synthetic.data(), HKDFGUARD_WRAPPED_MAX_LEN, out.data(), &len);
-                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || len != static_cast<int32_t>(cap) || !canary_intact(out, cap) ||
+                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || std::cmp_not_equal(len, cap) || !canary_intact(out, cap) ||
                     !AllZero(out.data(), cap)) ++bad;
 
                 out = canary_buffer(cap); len = static_cast<int32_t>(cap);
                 r = hkdfguard_open_file("C:\\hkdfguard-no-such-dir\\absent.key", out.data(), &len);
                 const bool open_ok = cap >= HKDFGUARD_WRAPPED_MAX_LEN
-                                         ? (r == HKDFGUARD_ERR_FILE_NOT_FOUND && len == static_cast<int32_t>(cap) && AllZero(out.data(), cap))
+                                         ? (r == HKDFGUARD_ERR_FILE_NOT_FOUND && std::cmp_equal(len, cap) && AllZero(out.data(), cap))
                                          : (r == HKDFGUARD_ERR_BUFFER_TOO_SMALL && len == HKDFGUARD_WRAPPED_MAX_LEN);
                 if (!open_ok || !canary_intact(out, cap)) ++bad;
             }

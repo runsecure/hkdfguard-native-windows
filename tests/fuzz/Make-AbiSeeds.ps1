@@ -1025,7 +1025,10 @@ function Seeds-CliDecrypt {
     $seeds['value-starts-with-dash'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value' '-AAAA'
     $seeds['value-is-a-flag'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value' '--raw'
     $seeds['value-empty'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value' ''
-    $seeds['value-then-unknown'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value' 'SECRETVALUE1' '--bogus'
+    # The value is a substring of the refusal's own wording ("`chachapoly`"),
+    # not an echo of it: fuzzing found this false positive on 2026-12-16.
+    $seeds['value-in-refusal-wording'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '-v' 'hapoly' '-alg' 'bogus'
+    $seeds['value-then-unknown'] =Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value' 'SECRETVALUE1' '--bogus'
     $seeds['missing-value-at-end'] = Argv '-kf' 'k.key' '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value'
     $seeds['missing-key-file'] = Argv '-sn' 's' '-alg' 'aesgcm256' '-sid' 'N' '--value-stdin'
     $seeds['missing-algorithm'] = Argv '-kf' 'k.key' '-sn' 's' '-sid' 'N' '--value-stdin'

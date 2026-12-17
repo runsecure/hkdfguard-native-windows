@@ -25,6 +25,8 @@
 // Seeds: tests/fuzz/Make-AbiSeeds.ps1.
 #include "fuzz_abi.h"
 
+#include <utility> // std::cmp_*
+
 using namespace fuzz;
 
 namespace {
@@ -42,7 +44,7 @@ void CheckWrapped(const char* what, const Ret& ret, int version, const uint8_t* 
     const World& w = TheWorld();
     FUZZ_CHECK(ret.out_len == HKDFGUARD_WRAPPED_MAX_LEN, "%s: OK with *out_len %d", what, ret.out_len.value_or(-1));
     const std::vector<uint8_t> payload(ret.buf.begin(), ret.buf.begin() + HKDFGUARD_WRAPPED_MAX_LEN);
-    FUZZ_CHECK(PayloadParses(payload) && payload[0] == version, "%s: produced a payload that doesn't parse as version %d", what,
+    FUZZ_CHECK(PayloadParses(payload) && std::cmp_equal(payload[0], version), "%s: produced a payload that doesn't parse as version %d", what,
                version);
     FUZZ_CHECK(std::equal(payload.begin() + hkdfguard::kFingerprintOffset, payload.end(),
                           w.genuine[version].begin() + hkdfguard::kFingerprintOffset),

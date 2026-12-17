@@ -22,6 +22,7 @@
 #include <bit>     // std::bit_cast - LARGE_INTEGER to LONGLONG
 #include <cstring>
 #include <string>
+#include <utility> // std::cmp_*
 #include <vector>
 
 namespace hkdfguard {
@@ -720,14 +721,14 @@ namespace hkdfguard {
         if (size == HKDFGUARD_DEK_LEN) {
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, "file is the size of a plaintext DEK");
         }
-        if (size < static_cast<LONGLONG>(kTotalLen)) {
-            if (size <= static_cast<LONGLONG>(kMaxPlaintextTextLen) &&
+        if (std::cmp_less(size, kTotalLen)) {
+            if (std::cmp_less_equal(size, kMaxPlaintextTextLen) &&
                 SmallFileLooksLikePlaintextDek(file)) {
                 throw HkdfGuardError(HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, "file holds a DEK as text, or raw with a line ending");
             }
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_TOO_SHORT, "file is shorter than a wrapped payload");
         }
-        if (size > static_cast<LONGLONG>(kTotalLen)) {
+        if (std::cmp_greater(size, kTotalLen)) {
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_TOO_LONG, "file is longer than a wrapped payload");
         }
 

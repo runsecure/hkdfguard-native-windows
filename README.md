@@ -990,6 +990,65 @@ and the TPM's vendor and firmware, so results can be compared across machines.
 `ctest` registers a `bench_smoke` run (`--quick`) when the option is on. It fails only if
 an operation errors; timings are never pass/fail.
 
+#### Results: encrypt and decrypt (spec §11.6)
+
+Measured 2026-12-16: Release build, elevated, developer security model, default policy.
+AMD Ryzen 5 7600 (6 cores, 12 logical processors), Windows 11 Home build 26300, AMD fTPM
+(TPM 2.0, firmware 6.24.0.6). The figures are medians in microseconds, single-threaded,
+2,000 iterations. "Direct" means CNG and the base64 codec called directly, with no
+session, identity check or C ABI.
+
+| Operation | Size | Library | Direct | Ratio |
+|---|---:|---:|---:|---:|
+| AES-256-GCM encrypt | 64 B | 0.9 | 0.3 | - |
+| AES-256-GCM decrypt | 64 B | 1.3 | 0.6 | - |
+| AES-256-GCM encrypt | 1 KiB | 1.4 | 0.8 | **1.75×** |
+| AES-256-GCM decrypt | 1 KiB | 5.2 | 4.1 | 1.27× |
+| AES-256-GCM encrypt | 64 KiB | 34.0 | 30.7 | 1.11× |
+| AES-256-GCM decrypt | 64 KiB | 269.7 | 245.1 | 1.10× |
+| ChaCha20-Poly1305 encrypt | 64 B | 1.0 | 0.4 | - |
+| ChaCha20-Poly1305 decrypt | 64 B | 1.3 | 0.7 | - |
+| ChaCha20-Poly1305 encrypt | 1 KiB | 2.9 | 2.4 | 1.21× |
+| ChaCha20-Poly1305 decrypt | 1 KiB | 6.4 | 5.7 | 1.12× |
+| ChaCha20-Poly1305 encrypt | 64 KiB | 134.0 | 133.6 | 1.00× |
+| ChaCha20-Poly1305 decrypt | 64 KiB | 348.9 | 347.0 | 1.01× |
+
+The spec's budget is at most 1.5× direct at 1 KiB. The ratio is shown only where the
+budget applies, and at 64 KiB for scale. At 64 B the fixed cost dominates, at about
+0.6 µs.
+
+AES-256-GCM encrypt at 1 KiB misses the budget: 1.75× here, and 2.0× in an earlier run.
+**This was accepted on 2026-12-16.** The direct call takes under 1 µs, so the library's
+roughly 0.6 µs fixed cost shows up as a large ratio. That cost covers:
+
+- the caller-identity read: 0.3 µs, through the per-thread cache in
+  `SecurityAssumptions.md` section 18.4; an uncached read took 1.3-1.5 µs;
+- the session lookup;
+- the C ABI checks.
+
+The other three 1 KiB rows are within budget.
+
+The caller-identity read is timed on its own as `caller identity read
+(ReadCallerIdentity)`: 0.3 µs median.
+
+**The first call for a key file** opens its session: it unwraps the DEK and derives the
+keys. It is 64 B, AES-256-GCM, median of 60:
+
+| Payload version and KEK | First call |
+|---|---:|
+| v2, Software KSP | 1.9 ms |
+| v1, Software KSP | 12.5 ms |
+| v2, TPM (AMD fTPM) | 30.4 ms |
+| v1, TPM (AMD fTPM) | 36.7 ms |
+
+**Across threads**, 1 KiB on the same session, the median per call grows from 1.9 µs at
+1 thread to 2.8 µs at 8 threads (AES-256-GCM encrypt). Throughput rises from about
+520,000 to 2.26 million calls a second. Decrypt goes from 4.8 to 6.2 µs. ChaCha20-Poly1305
+encrypt goes from 3.1 to 6.2 µs.
+
+One open session locks 28 KiB (`BCRYPT_OBJECT_LENGTH`: 3,262 bytes for AES-256-GCM and
+166 bytes for ChaCha20-Poly1305, with four handles pooled per algorithm).
+
 ## Testing and compatibility
 
 This library has been exercised end to end - KEK creation, wrap, unwrap, and
@@ -1011,6 +1070,12 @@ Provider - has run on all three hardware TPMs above: the AMD fTPM, Intel PTT
 and the STMicroelectronics discrete TPM. The full test suite has also passed on
 a **Hyper-V virtual TPM** (manufacturer `MSFT`, 8213.275.21.18467) in Windows
 Server 2022 (build 20348) and Windows Server 2025 (build 26100) guests.
+
+`hkdfguard_encrypt` and `hkdfguard_decrypt` (ADR-0003) were tested on hardware on the
+**AMD fTPM** (manufacturer `AMD`, firmware 6.24.0.6, TPM 2.0), on Windows 11 build
+26300, on 2026-12-16. Sessions were opened over payload version 1 and version 2 TPM KEKs
+through the elevated test suites and the benchmark above. For this project a firmware
+TPM counts as a physical TPM.
 
 Discrete TPMs from other vendors - **Infineon**, **Nuvoton** - have **not yet
 been tested**. They are legitimate Microsoft Platform Crypto Provider backends

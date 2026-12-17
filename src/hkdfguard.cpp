@@ -68,7 +68,7 @@ namespace {
     // no KEK.
     template <typename F>
     void GatedSetup(F &&f) {
-        std::lock_guard<std::mutex> serialized(g_setup_gate);
+        std::scoped_lock serialized(g_setup_gate);
         const auto entered = std::chrono::steady_clock::now();
         const unsigned long floor_ms = LoadSetupMinDelayMs();
 
@@ -339,7 +339,7 @@ extern "C" HKDFGUARD_API int hkdfguard_kek_fingerprint(
         if (out == nullptr && capacity > 0) {
             return HKDFGUARD_ERR_INVALID_ARGUMENT; // a declared capacity with nowhere to write
         }
-        if (capacity < static_cast<int32_t>(kFingerprintLen)) {
+        if (std::cmp_less(capacity, kFingerprintLen)) {
             *out_len = static_cast<int32_t>(kFingerprintLen);
             return HKDFGUARD_ERR_BUFFER_TOO_SMALL;
         }

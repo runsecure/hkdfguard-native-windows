@@ -31,7 +31,9 @@
 // The tool's other subcommands are compiled in, unreferenced.
 #pragma warning(disable : 4505)
 #endif
-#include "../../tools/hkdfguard_cli.cpp"
+// Deliberate: the parser is compiled in whole, without its wmain
+// (HKDFGUARD_CLI_NO_WMAIN), so its internal functions are reachable.
+#include "../../tools/hkdfguard_cli.cpp" // NOLINT(bugprone-suspicious-include)
 
 #include "fuzz_abi.h"
 
@@ -146,6 +148,31 @@ const char* Name(Outcome o) {
     }
 }
 
+// Runs ParseDecryptArgs on argv as wmain builds it: the program, the
+// subcommand, the arguments, each a NUL-terminated string in its own exact
+// allocation. A refusal's message is returned in `message`.
+Outcome Parse(const std::vector<std::string>& args, DecryptArgs& parsed, std::string& message) {
+    std::vector<fuzz::Exact> storage;
+    storage.reserve(args.size() + 2);
+    storage.push_back(fuzz::CString("hkdfguard"));
+    storage.push_back(fuzz::CString("decrypt"));
+    for (const std::string& a : args) storage.push_back(fuzz::CString(a));
+    std::vector<char*> argv;
+    argv.reserve(storage.size() + 1);
+    for (const fuzz::Exact& e : storage) argv.push_back(reinterpret_cast<char*>(e.data()));
+    argv.push_back(nullptr);
+
+    try {
+        return ParseDecryptArgs(static_cast<int>(storage.size()), argv.data(), parsed) == ParseOutcome::Help ? Outcome::Help
+                                                                                                             : Outcome::Run;
+    } catch (const CliError& e) {
+        message = e.message;
+    } catch (...) {
+        Fail("cli decrypt: the parser threw something other than CliError");
+    }
+    return Outcome::Refused;
+}
+
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
@@ -162,37 +189,37 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     if (args.size() < 32 && (size == 0 || data[size - 1] != 0)) args.push_back(current);
     if (size == 0) args.clear();
 
-    // argv as wmain builds it: the program, the subcommand, the arguments,
-    // each a NUL-terminated string in its own exact allocation.
-    std::vector<fuzz::Exact> storage;
-    storage.reserve(args.size() + 2);
-    storage.push_back(fuzz::CString("hkdfguard"));
-    storage.push_back(fuzz::CString("decrypt"));
-    for (const std::string& a : args) storage.push_back(fuzz::CString(a));
-    std::vector<char*> argv;
-    argv.reserve(storage.size() + 1);
-    for (const fuzz::Exact& e : storage) argv.push_back(reinterpret_cast<char*>(e.data()));
-    argv.push_back(nullptr);
-
     const Model expected = Expect(args);
-    Outcome got = Outcome::Refused;
     DecryptArgs parsed;
     std::string message;
-    try {
-        got = ParseDecryptArgs(static_cast<int>(storage.size()), argv.data(), parsed) == ParseOutcome::Help ? Outcome::Help
-                                                                                                           : Outcome::Run;
-    } catch (const CliError& e) {
-        message = e.message;
-    } catch (...) {
-        Fail("cli decrypt: the parser threw something other than CliError");
-    }
+    const Outcome got = Parse(args, parsed, message);
 
     FUZZ_CHECK(got == expected.outcome, "cli decrypt: the parser chose %s, the rules say %s", Name(got), Name(expected.outcome));
     if (got == Outcome::Refused && expected.value.size() >= 6) {
         // Only a value that appears nowhere else could be echoed by mistake.
         size_t seen = 0;
         for (const std::string& a : args) seen += a.find(expected.value) != std::string::npos ? 1 : 0;
-        FUZZ_CHECK(seen > 1 || message.find(expected.value) == std::string::npos, "cli decrypt: a refusal echoed the --value");
+        if (seen == 1) {
+            // Parse again with the value replaced by a string of the same
+            // length that differs from it at every position. A message that
+            // echoed the value would then differ; an identical message did
+            // not echo it. A plain substring search would also flag a value
+            // that happens to occur in the parser's own wording, such as
+            // "hapoly" in "`chachapoly`".
+            std::string other(expected.value.size(), 'Z');
+            for (size_t i = 0; i < other.size(); ++i) {
+                if (expected.value[i] == 'Z') other[i] = 'Y';
+            }
+            std::vector<std::string> substituted = args;
+            for (std::string& a : substituted) {
+                if (a == expected.value) a = other;
+            }
+            DecryptArgs ignored;
+            std::string again;
+            FUZZ_CHECK(Parse(substituted, ignored, again) == Outcome::Refused,
+                       "cli decrypt: replacing the --value changed the outcome");
+            FUZZ_CHECK(again == message, "cli decrypt: a refusal echoed the --value");
+        }
     }
     if (got != Outcome::Run) return 0;
     FUZZ_CHECK(parsed.keyFilePath == expected.key_file, "cli decrypt: --key-file-path parsed differently");

@@ -39,7 +39,6 @@
 #include <sddl.h>
 
 #include <algorithm>
-#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -55,12 +54,16 @@ namespace fuzz {
 
 // Reports a violated property with the values that show it, and aborts:
 // libFuzzer records the input.
-[[noreturn]] inline void Fail(const char* format, ...) {
+// A template rather than a C variadic function; with no arguments the
+// message is printed as it stands.
+template <typename... Args>
+[[noreturn]] void Fail(const char* format, Args... args) {
     std::fprintf(stderr, "fuzz property violated: ");
-    va_list args; // NOLINT(cppcoreguidelines-init-variables): va_start initializes it
-    va_start(args, format);
-    std::vfprintf(stderr, format, args);
-    va_end(args);
+    if constexpr (sizeof...(Args) == 0) {
+        std::fputs(format, stderr);
+    } else {
+        std::fprintf(stderr, format, args...);
+    }
     std::fprintf(stderr, "\n");
     FuzzAbort();
 }

@@ -87,6 +87,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility> // std::cmp_*
 #include <vector>
 
 namespace {
@@ -669,7 +670,7 @@ struct ExpectedKek {
 // policy), any payload passes.
 bool WrittenBy(const std::optional<ExpectedKek>& expected, const uint8_t* wrapped, int len) {
     if (!expected) return true;
-    return len > static_cast<int>(hkdfguard::kProviderTypeOffset) &&
+    return std::cmp_greater(len, hkdfguard::kProviderTypeOffset) &&
            wrapped[hkdfguard::kVersionOffset] == expected->version &&
            wrapped[hkdfguard::kProviderTypeOffset] == expected->provider_type;
 }
@@ -837,10 +838,18 @@ void ExistingKekSection() {
 // sessions lock. VirtualLock draws on the minimum working set, and the
 // library never raises it (spec 7.2): a host that holds many sessions does,
 // as this one does here.
+// `first` with each of `rest` appended: one string grown in place, not a
+// temporary per +.
+template <typename S, typename... T>
+S Cat(S first, const T&... rest) {
+    (first += ... += rest);
+    return first;
+}
+
 bool RaiseWorkingSetFor(size_t sessions) {
     SIZE_T min_ws = 0, max_ws = 0;
     DWORD flags = 0;
-    const SIZE_T more = sessions * (2 * hkdfguard::aead::SessionSlab::RegionBytes() + 16 * 1024);
+    const SIZE_T more = sessions * (2 * hkdfguard::aead::SessionSlab::RegionBytes() + size_t{16} * 1024);
     return GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min_ws, &max_ws, &flags) &&
            SetProcessWorkingSetSizeEx(GetCurrentProcess(), min_ws + more, max_ws + more,
                                       QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
@@ -927,7 +936,7 @@ void HotRows(const std::string& label, const std::string& service, const std::st
     for (const int algorithm : {HKDFGUARD_AEAD_AES_256_GCM, HKDFGUARD_AEAD_CHACHA20_POLY1305}) {
         const std::string alg = AlgorithmName(algorithm);
         if (!hkdfguard::aead::AlgorithmAvailable(algorithm)) {
-            SkipRow(label + " " + alg + ": CNG has no provider for it on this build");
+            SkipRow(Cat(label, " ", alg, ": CNG has no provider for it on this build"));
             continue;
         }
         for (const int size : kAeadSizes) {
@@ -958,8 +967,8 @@ void HotRows(const std::string& label, const std::string& service, const std::st
                 continue;
             }
             const std::string sized = alg + ", " + SizeName(size);
-            const std::string enc = label + " encrypt, " + sized;
-            const std::string dec = label + " decrypt, " + sized;
+            const std::string enc = Cat(label, " encrypt, ", sized);
+            const std::string dec = Cat(label, " decrypt, ", sized);
             const auto enc_stats = Bench(enc, iterations, encrypt);
             const std::vector<char> sealed(value.begin(), value.begin() + value_len);
             const auto dec_stats = Bench(dec, iterations, [&] {
@@ -986,7 +995,7 @@ void HotRows(const std::string& label, const std::string& service, const std::st
         }
         const std::vector<char> sealed(value.begin(), value.begin() + value_len);
         for (const int threads : Opt().threads) {
-            BenchThreads(label + " encrypt (threads), " + alg + ", 1 KiB", threads, iterations, [&] {
+            BenchThreads(Cat(label, " encrypt (threads), ", alg, ", 1 KiB"), threads, iterations, [&] {
                 return std::function<bool()>([&service, &path, &aad, &plaintext, algorithm, cap] {
                     std::vector<char> v(static_cast<size_t>(cap));
                     int len = cap;
@@ -996,7 +1005,7 @@ void HotRows(const std::string& label, const std::string& service, const std::st
             });
         }
         for (const int threads : Opt().threads) {
-            BenchThreads(label + " decrypt (threads), " + alg + ", 1 KiB", threads, iterations, [&] {
+            BenchThreads(Cat(label, " decrypt (threads), ", alg, ", 1 KiB"), threads, iterations, [&] {
                 return std::function<bool()>([&service, &path, &aad, &sealed, algorithm] {
                     std::vector<uint8_t> o(1024);
                     int len = 1024;
@@ -1083,7 +1092,7 @@ void ElevatedAeadSection() {
         std::vector<std::string> paths;
         bool wrote = true;
         for (int i = 0; i < samples && wrote; ++i) {
-            const std::wstring path = dir + L"\\" + service_w + L"." + std::to_wstring(i) + L".key";
+            const std::wstring path = Cat(dir, L"\\", service_w, L".", std::to_wstring(i), L".key");
             wrote = WriteFileBytes(path, payload);
             paths.push_back(Narrow(path));
         }
@@ -1095,7 +1104,7 @@ void ElevatedAeadSection() {
         }
 
         if (!hot_done && !tpm && wrote) {
-            const std::wstring hot = dir + L"\\" + service_w + L".hot.key";
+            const std::wstring hot = Cat(dir, L"\\", service_w, L".hot.key");
             if (WriteFileBytes(hot, payload)) {
                 const int n = Opt().quick ? 5 : (Opt().iterations > 0 ? Opt().iterations : 2000);
                 HotRows("aead", c.service, Narrow(hot), n);

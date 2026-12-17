@@ -1795,7 +1795,7 @@ public:
         if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min_, &max_, &flags)) {
             return;
         }
-        const size_t extra = sessions * (2 * aead::SessionSlab::RegionBytes() + 4 * 4096);
+        const size_t extra = sessions * (2 * aead::SessionSlab::RegionBytes() + size_t{4} * 4096);
         ok_ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), min_ + extra, (std::max)(max_, min_ + extra) + extra,
                                          QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) != FALSE;
     }

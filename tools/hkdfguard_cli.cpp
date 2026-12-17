@@ -134,16 +134,17 @@
 #include <algorithm>
 #include <array>
 #include <bit> // std::bit_cast - LARGE_INTEGER to LONGLONG
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar> // std::swprintf
 #include <exception>
 #include <cctype>
 #include <optional>
 #include <span>
 #include <string>
+#include <utility> // std::cmp_*
 #include <vector>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -163,8 +164,32 @@ namespace {
     std::string WideToUtf8(const std::wstring &w);
     bool EqualsIgnoreCase(const std::string &a, const std::string &b);
     void Print(FILE *stream, const std::string &utf8);
-    void Printf(FILE *stream, const char *format, ...);
-    void PrintfW(FILE *stream, const wchar_t *format, ...);
+    // printf-style output through Print. Templates rather than C variadic
+    // functions; with no arguments the format is printed as it stands (no
+    // call passes a '%' without arguments).
+    template <typename... Args>
+    void Printf(FILE *stream, const char *format, Args... args) {
+        if constexpr (sizeof...(Args) == 0) {
+            Print(stream, format);
+        } else {
+            const int len = std::snprintf(nullptr, 0, format, args...);
+            std::vector<char> buffer(static_cast<size_t>(len > 0 ? len : 0) + 1, '\0');
+            if (len > 0) std::snprintf(buffer.data(), buffer.size(), format, args...);
+            Print(stream, std::string(buffer.data(), static_cast<size_t>(len > 0 ? len : 0)));
+        }
+    }
+
+    template <typename... Args>
+    void PrintfW(FILE *stream, const wchar_t *format, Args... args) {
+        if constexpr (sizeof...(Args) == 0) {
+            Print(stream, WideToUtf8(format));
+        } else {
+            const int len = _scwprintf(format, args...);
+            std::vector<wchar_t> buffer(static_cast<size_t>(len > 0 ? len : 0) + 1, L'\0');
+            if (len > 0) std::swprintf(buffer.data(), buffer.size(), format, args...);
+            Print(stream, WideToUtf8(std::wstring(buffer.data(), static_cast<size_t>(len > 0 ? len : 0))));
+        }
+    }
     constexpr size_t kDekLen = 32;
     // Starting capacity for the wrapped payload; WrapDek retries once at the
     // library-reported size on HKDFGUARD_ERR_BUFFER_TOO_SMALL, so this is a
@@ -266,7 +291,7 @@ namespace {
         int algorithm = 0; // HKDFGUARD_AEAD_*
         ValueSource valueSource = ValueSource::Argument;
         std::string value;          // --value's text, or --value-file's path
-        std::vector<uint8_t> aad{}; // built from --purpose and --secret-name, or --aad-hex
+        std::vector<uint8_t> aad; // built from --purpose and --secret-name, or --aad-hex
         DecryptOutput output = DecryptOutput::Text;
 
         DecryptArgs() = default;
@@ -1258,7 +1283,7 @@ namespace {
     int32_t ReadKekFingerprint(const std::string &service, Fingerprint &out) {
         int32_t len = static_cast<int32_t>(out.size());
         int32_t rc = hkdfguard_kek_fingerprint(service.c_str(), out.data(), &len);
-        if (rc == HKDFGUARD_OK && len != static_cast<int32_t>(out.size())) {
+        if (rc == HKDFGUARD_OK && std::cmp_not_equal(len, out.size())) {
             return HKDFGUARD_ERR_INTERNAL_ERROR;
         }
         return rc;
@@ -1592,32 +1617,6 @@ namespace {
         }
         fwrite(utf8.data(), 1, utf8.size(), stream);
         fflush(stream);
-    }
-
-    void Printf(FILE *stream, const char *format, ...) {
-        va_list args = nullptr;
-        va_start(args, format);
-        va_list sizing = nullptr;
-        va_copy(sizing, args);
-        const int len = vsnprintf(nullptr, 0, format, sizing);
-        va_end(sizing);
-        std::vector<char> buffer(static_cast<size_t>(len > 0 ? len : 0) + 1, '\0');
-        if (len > 0) vsnprintf(buffer.data(), buffer.size(), format, args);
-        va_end(args);
-        Print(stream, std::string(buffer.data(), static_cast<size_t>(len > 0 ? len : 0)));
-    }
-
-    void PrintfW(FILE *stream, const wchar_t *format, ...) {
-        va_list args = nullptr;
-        va_start(args, format);
-        va_list sizing = nullptr;
-        va_copy(sizing, args);
-        const int len = _vscwprintf(format, sizing);
-        va_end(sizing);
-        std::vector<wchar_t> buffer(static_cast<size_t>(len > 0 ? len : 0) + 1, L'\0');
-        if (len > 0) vswprintf(buffer.data(), buffer.size(), format, args);
-        va_end(args);
-        Print(stream, WideToUtf8(std::wstring(buffer.data(), static_cast<size_t>(len > 0 ? len : 0))));
     }
 
     std::string FinalPathOfHandle(HANDLE file, const std::string &path);
@@ -3746,7 +3745,7 @@ namespace {
         if (rc != HKDFGUARD_OK) {
             throw CliError("hkdfguard_decrypt failed: " + StatusName(rc) + ": " + DescribeStatus(rc));
         }
-        if (plaintextLen < 0 || static_cast<size_t>(plaintextLen) > capacity) {
+        if (plaintextLen < 0 || std::cmp_greater(plaintextLen, capacity)) {
             throw CliError("hkdfguard_decrypt failed: " + StatusName(HKDFGUARD_ERR_INTERNAL_ERROR) + ": " +
                            DescribeStatus(HKDFGUARD_ERR_INTERNAL_ERROR));
         }

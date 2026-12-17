@@ -22,6 +22,8 @@
 // Seeds: tests/fuzz/Make-AbiSeeds.ps1.
 #include "fuzz_abi.h"
 
+#include <utility> // std::cmp_*
+
 using namespace fuzz;
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
@@ -57,7 +59,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         FUZZ_CHECK(ret.rc == HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED, "unwrap_dek: payload version %u returned %d", payload[0], ret.rc);
     } else if (!PayloadParses(payload)) {
         FUZZ_CHECK(ret.rc == HKDFGUARD_ERR_PAYLOAD_MALFORMED, "unwrap_dek: a misshapen payload returned %d", ret.rc);
-    } else if (payload[0] != version) {
+    } else if (std::cmp_not_equal(payload[0], version)) {
         FUZZ_CHECK(ret.rc == HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED, "unwrap_dek: a version %u payload under version %d returned %d",
                    payload[0], version, ret.rc);
     }

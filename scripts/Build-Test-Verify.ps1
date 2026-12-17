@@ -164,7 +164,10 @@ foreach ($bin in $dllPath, $cliPath) {
 
 # ---- ctest --------------------------------------------------------------
 Write-Section "Running ctest (roundtrip)"
-ctest --test-dir build -C $Configuration --output-on-failure
+# --timeout: a test that stops making progress fails the run instead of
+# stalling it indefinitely. 15 minutes matches Build-Analysis.ps1, where
+# the same tests run slower, under AddressSanitizer.
+ctest --test-dir build -C $Configuration --output-on-failure --timeout 900
 if ($LASTEXITCODE -eq 0) {
     Write-Ok "ctest: all tests passed"
 } else {
