@@ -19,9 +19,9 @@
 #include "secure_buffer.h"
 #include "service_name.h"   // NormalizeService, ServiceToWide
 #include "wire_format.h"
+#include "wrap_core.h"      // WrapPayload - shared with hkdfguard.exe's envelope path
 
-// bcrypt.h: BCryptGenRandom for each payload's salt and for
-// hkdfguard_generate_and_wrap_dek's new DEK.
+// bcrypt.h: BCryptGenRandom for hkdfguard_generate_and_wrap_dek's new DEK.
 #include <windows.h>
 #include <bcrypt.h>
 #include <sddl.h> // ConvertStringSidToSidA - hkdfguard_key_file_principal_trusted
@@ -98,16 +98,6 @@ namespace {
         std::forward<F>(f)();
     }
 
-    // The version 1 KEK that WrapDekCore opened (reveal_core.cpp has
-    // unwrap's own). It is opened exactly when the payload version is not 2, so it is always
-    // present where this is called; should that ever not hold, this fails
-    // the call instead of reading an empty optional.
-    const ResolvedKek &OpenedV1Kek(const std::optional<ResolvedKek> &kek) {
-        if (!kek.has_value()) {
-            throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "no version 1 KEK is open");
-        }
-        return *kek;
-    }
 
     // Records a failed call in the event log (see event_log.h for which codes
     // produce an event) and hands `code` straight back, so every ABI entry
@@ -171,104 +161,19 @@ namespace {
             return HKDFGUARD_ERR_BUFFER_TOO_SMALL;
         }
 
-        std::wstring service_name = ServiceToWide(normalized_service);
-
-        // The payload version this host writes (ClassicalMode), and with it
-        // which KEK: version 2's (kek_v2.h) or version 1's (kek_store.h).
-        // Either is opened per KeyStoragePolicy, the TPM preferred, and never
-        // created - hkdfguard_create_kek must have already provisioned it -
-        // so this fails with HKDFGUARD_ERR_KEK_NOT_FOUND if the service has
-        // no KEK of this version yet.
-        const uint8_t version = RequirePayloadVersion();
-        std::optional<ResolvedKek> v1_kek;
-        std::unique_ptr<V2Kek> v2_kek;
-        uint8_t provider_type = 0;
-        uint32_t key_id = 0;
-
-        // Fingerprint of the KEK this payload is being wrapped under: stamped
-        // into the payload and bound into the key and the AAD below, so unwrap can both
-        // check it explicitly (before any key derivation) and authenticate it (see
-        // wire_format.h's layout comment).
-        uint8_t fingerprint[kFingerprintLen];
-        if (version == kFormatVersion2) {
-            v2_kek = OpenV2KekForWrap(service_name);
-            v2_kek->Fingerprint(fingerprint);
-            provider_type = v2_kek->provider_type();
-            key_id = v2_kek->key_id();
-        } else {
-            v1_kek.emplace(OpenKekForWrap(service_name));
-            ComputeKekFingerprint(v1_kek->key.get(), fingerprint);
-            provider_type = v1_kek->provider_type;
-            key_id = v1_kek->key_id;
-        }
-
-        // A fresh random salt for this payload: it selects the point H(salt)
-        // the KEK's private key is combined with, and is HKDF's salt, so
-        // every payload gets its own Z and its own wrapping key. Generated
-        // before the AAD, because the salt is part of the header the AAD
-        // authenticates.
-        uint8_t salt[kSaltLen];
-        NTSTATUS salt_status = BCryptGenRandom(nullptr, salt, static_cast<ULONG>(kSaltLen), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-        if (!BCRYPT_SUCCESS(salt_status)) {
-            throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "BCryptGenRandom(salt) failed");
-        }
-
-        // The authenticated bytes = header || KEK fingerprint (see
-        // wire_format.h): the AES-GCM AAD, and with the normalized service
-        // name, HKDF's info. The header is built here exactly as
-        // SerializeWrappedDek will write it below - both go through
-        // SerializeWrappedDekHeader - so the version, provider type and KeyId
-        // the payload carries are the ones bound into the key and the tag.
-        // None of it is secret; unwrap rebuilds it from the received bytes.
-        uint8_t header[kHeaderLen];
-        SerializeWrappedDekHeader(version, provider_type, key_id, salt, header);
-        std::vector<uint8_t> authenticated = BuildWrappedDekAuthenticated(header, fingerprint);
-        // Public parts of the payload, needed after the key's scope ends.
-        uint8_t nonce[kNonceLen];
-        uint8_t ciphertext[kCiphertextLen];
-        uint8_t tag[kTagLen];
-        {
-            // Scoped to this block so the wrapping key is wiped (SecureBuffer,
-            // see secure_buffer.h) as soon as AesGcmEncrypt is done with it.
-            SecureBuffer<32> wrapping_key;
-            // The same derivation unwrap runs, and in both versions one that
-            // needs the KEK itself (inside the TPM for a TPM-backed KEK), so
-            // nobody without access to it can forge a payload:
-            //   version 2: PRF(KEK, the SP 800-108 block over the service
-            //     name and the header) - sp800_108.h;
-            //   version 1: ECDH(KEK private key, H(salt)) + HKDF-SHA512 -
-            //     ecdh_hkdf.h.
-            // Both bind `normalized_service` (not the caller's original-case
-            // `service`), so the key is tied to the case-insensitive service
-            // name and wrap/unwrap agree regardless of casing (see
-            // NormalizeService).
-            if (version == kFormatVersion2) {
-                v2_kek->WrappingKey(normalized_service, header, wrapping_key.span());
-            } else {
-                const ResolvedKek &kek = OpenedV1Kek(v1_kek);
-                DeriveWrappingKey(kek.provider.get(), kek.key.get(), normalized_service, authenticated, wrapping_key);
-            }
-
-            // AES-256-GCM directly from the caller's dek pointer - no
-            // intermediate plaintext staging buffer. The AAD is the
-            // authenticated bytes: the fingerprint binds the ciphertext to
-            // the specific KEK, and the header the routing fields (provider
-            // type, KeyId) and the version, so neither the service (through
-            // the key) nor the routing nor the format can be swapped
-            // undetected.
-            AesGcmEncrypt(
-                wrapping_key.span(), std::span(dek, static_cast<size_t>(dek_len)), authenticated,
-                nonce, ciphertext, tag);
-        } // wrapping_key is zeroed here.
-
-        // Assemble the 132-byte payload directly into the caller's buffer.
-        SerializeWrappedDek(version, provider_type, key_id, salt, nonce, ciphertext, tag, fingerprint, out);
+        // The payload version this host writes (ClassicalMode), then the wrap
+        // itself (wrap_core.h) - the same code hkdfguard.exe's envelope path
+        // runs - straight into the caller's buffer.
+        const WrapResult wrapped = WrapPayload(RequirePayloadVersion(), normalized_service,
+                                               std::span<const uint8_t, 32>(dek, HKDFGUARD_DEK_LEN),
+                                               std::span<uint8_t, kTotalLen>(out, kTotalLen));
         *out_len = static_cast<int32_t>(kTotalLen);
 
         // Audit: who wrapped, for which service, in which version, under
         // which KEK, and a hash of the exact payload produced (public bytes
         // only - see event_log.h).
-        LogDekOperation(op, normalized_service, provider_type, version, fingerprint, out, kTotalLen);
+        LogDekOperation(op, normalized_service, wrapped.provider_type, wrapped.version, wrapped.fingerprint, out,
+                        kTotalLen);
         return HKDFGUARD_OK;
     }
 

@@ -194,9 +194,9 @@ try {
     # ---- 3. An unrecognized top-level command. ----
     $r = Invoke-Cli @("frobnicate")
     Check ($r.ExitCode -eq 2) "unrecognized command exits 2"
-    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `retire`, `status` or `decrypt`') "an unknown subcommand gets the other platforms' wording, naming every subcommand"
+    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "an unknown subcommand gets the other platforms' wording, naming every subcommand"
     $r = Invoke-Cli @()
-    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `retire`, `status` or `decrypt`') "a missing subcommand gets the other platforms' wording, naming every subcommand"
+    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "a missing subcommand gets the other platforms' wording, naming every subcommand"
     Check ($r.StdErr -match "--dek-stdin \| --dek-file <path>") "the usage text shows both DEK sources"
     $r = Invoke-Cli @("provision", "--service-name", "svc", "--force")
     Check (($r.ExitCode -eq 2) -and ($r.StdErr -match 'is not valid for `provision`; it belongs to `wrap`')) "provision refuses wrap-only flags, as on Linux"
@@ -643,7 +643,7 @@ try {
     Check (-not (Test-Path $dekFileKey)) "--dek-file: nothing written for a never-provisioned service"
 
     $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", "svc", "--dek-stdin", "--dek-file", $dekFile) -StdIn $validB64
-    Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "give exactly one of --dek-stdin or --dek-file")) "--dek-file and --dek-stdin together is a usage error"
+    Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "give exactly one of --dek-stdin, --dek-file, --dek-envelope-stdin or --dek-envelope-file")) "--dek-file and --dek-stdin together is a usage error"
     $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", "svc")
     Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "missing required --dek-stdin or --dek-file")) "no DEK source is a usage error"
 

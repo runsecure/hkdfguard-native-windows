@@ -1,0 +1,123 @@
+#pragma once
+
+// Envelope delivery's machine policy (docs/specs/dek-delivery-v1.md
+// section 6; docs/specs/dek-delivery-v1-windows.md section 3): the
+// Windows form of Linux's [delivery] table, under
+// HKLM\Software\Policies\HkdfGuard:
+//
+//   DeliveryKeyDir                     REG_SZ     the delivery directory;
+//                                                 default %ProgramFiles%\HkdfGuard\Delivery
+//   DeliveryMaxEnvelopeLifetimeSeconds REG_DWORD  60..86400, default 3600 (T)
+//   DeliveryClockSkewSeconds           REG_DWORD  0..3600, default 300 (S)
+//   RequireSignedDelivery              REG_DWORD 0 or 1 (1: every service),
+//                                      or REG_MULTI_SZ of service names;
+//                                      default: none
+//   PinnedSigners\<service>            REG_MULTI_SZ, 1 to 16 signer
+//                                      fingerprints (64 hex characters)
+//
+// Read by hkdfguard.exe only - the delivery code is compiled into the
+// tool, never into HkdfGuard.dll, and no C function consults any of it
+// (spec R2, R6). Read once per command, fresh each time, so a pin added or
+// removed takes effect at the next wrap.
+//
+// Every rule of spec section 6 makes the whole delivery policy invalid
+// (HKDFGUARD_ERR_POLICY_INVALID, event 2004) with a message naming the
+// value and the service; on Windows that fails every delivery-key command
+// and every `wrap`, plaintext included, until it is fixed. Values the
+// rules do not cover (KeyStoragePolicy, Session*) keep their own handling.
+
+#include "delivery_format.h" // kFingerprintLen
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace hkdfguard::delivery {
+    inline constexpr uint32_t kDefaultMaxEnvelopeLifetimeSeconds = 3600;
+    inline constexpr uint32_t kMinMaxEnvelopeLifetimeSeconds = 60;
+    inline constexpr uint32_t kMaxMaxEnvelopeLifetimeSeconds = 86400;
+    inline constexpr uint32_t kDefaultClockSkewSeconds = 300;
+    inline constexpr uint32_t kMaxClockSkewSeconds = 3600;
+    inline constexpr size_t kMaxPinnedSignersPerService = 16;
+
+    using Fingerprint = std::array<uint8_t, kFingerprintLen>;
+
+    // The validated policy.
+    struct DeliveryPolicy {
+        std::wstring key_dir; // absolute, on a local drive
+        uint32_t max_envelope_lifetime_seconds = kDefaultMaxEnvelopeLifetimeSeconds;
+        uint32_t clock_skew_seconds = kDefaultClockSkewSeconds;
+        bool require_all = false;                  // RequireSignedDelivery = 1
+        std::vector<std::string> require_services; // the REG_MULTI_SZ form, normalized
+        std::map<std::string, std::vector<Fingerprint>> pinned_signers; // by normalized service
+
+        // Whether `service` (normalized) may not be given a plaintext DEK.
+        [[nodiscard]] bool RequiresSignedDelivery(const std::string &service) const;
+        // The signers pinned for `service` (normalized); empty if none.
+        [[nodiscard]] const std::vector<Fingerprint> &PinnedSigners(const std::string &service) const;
+    };
+
+    // One registry value as read: its REG_* type and its bytes.
+    struct RegistryValue {
+        unsigned long type = 0;
+        std::vector<uint8_t> data;
+
+        static RegistryValue Dword(uint32_t value);
+        static RegistryValue String(const std::wstring &value);
+        static RegistryValue MultiString(const std::vector<std::wstring> &values);
+    };
+
+    // The raw values, before any rule is applied: what LoadDeliveryPolicy
+    // reads, and what a test hands ValidateDeliveryPolicy directly.
+    struct DeliveryPolicyValues {
+        bool policy_key_unreadable = false; // the policy key exists but could not be opened or read
+        std::optional<RegistryValue> key_dir;
+        std::optional<RegistryValue> max_envelope_lifetime_seconds;
+        std::optional<RegistryValue> clock_skew_seconds;
+        std::optional<RegistryValue> require_signed_delivery;
+        bool pinned_signers_unreadable = false; // the PinnedSigners subkey exists but could not be read
+        std::vector<std::pair<std::wstring, RegistryValue>> pinned_signers; // value name, value
+    };
+
+    // Whether envelope delivery can work on this host, for rule 6: CNG has
+    // ML-KEM and ML-DSA (delivery_crypto.h), and the payload version is 2
+    // (a delivery key's seed is sealed under the version 2 KEK). `why` is
+    // the reason when it cannot.
+    struct DeliveryCapability {
+        bool possible = true;
+        std::string why;
+    };
+
+    // Applies every rule of spec section 6 to `values`, with no registry
+    // I/O. `default_key_dir` is used when DeliveryKeyDir is absent. Throws
+    // HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID) naming the value and,
+    // where there is one, the service.
+    DeliveryPolicy ValidateDeliveryPolicy(const DeliveryPolicyValues &values, const DeliveryCapability &capability,
+                                          const std::wstring &default_key_dir);
+
+    // Reads the values from the registry. Never throws for a value's
+    // contents (that is ValidateDeliveryPolicy's job); an unreadable key is
+    // recorded, not thrown.
+    DeliveryPolicyValues ReadDeliveryPolicyValues();
+
+    // %ProgramFiles%\HkdfGuard\Delivery, from the known folder (never the
+    // environment, which the caller controls).
+    std::wstring DefaultDeliveryKeyDir();
+
+    // This host's capability: DeliverySupported() and the payload version.
+    // A ClassicalMode value that is itself invalid is reported by the
+    // callers that read it, not here: it counts as "not possible".
+    DeliveryCapability CurrentDeliveryCapability();
+
+    // ReadDeliveryPolicyValues, validated against CurrentDeliveryCapability.
+    DeliveryPolicy LoadDeliveryPolicy();
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test-only seam: LoadDeliveryPolicy validates these values instead of
+    // the registry's while set. std::nullopt clears it.
+    void SetTestDeliveryPolicyValues(std::optional<DeliveryPolicyValues> values);
+#endif
+} // namespace hkdfguard::delivery

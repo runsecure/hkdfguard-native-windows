@@ -25,6 +25,13 @@ namespace hkdfguard {
         Encrypt,        // hkdfguard_encrypt
         Decrypt,        // hkdfguard_decrypt
         SessionRefresh, // an encrypt/decrypt session's refresher (session_refresh)
+        // Envelope delivery (docs/specs/dek-delivery-v1.md section 11), all
+        // hkdfguard.exe's: the library's C functions never deliver.
+        WrapEnvelope,         // wrap from an envelope
+        DeliveryKeyCreate,    // delivery-key create
+        DeliveryKeyRotate,    // delivery-key rotate
+        DeliveryKeyRetire,    // delivery-key retire
+        WrapPlaintextRefused, // a plaintext DEK refused by RequireSignedDelivery
     };
 
     // A KEK was newly created (not merely found already present).
@@ -161,6 +168,54 @@ namespace hkdfguard {
     // (2005, HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED), for `reason`.
     void LogMemoryProtectionFailed(
         AuditOp op, const std::string &service, const std::wstring &keyFile, const std::wstring &reason) noexcept;
+
+    // ---- Envelope delivery (docs/specs/dek-delivery-v1.md section 11).
+    // Written by hkdfguard.exe (delivery_host.cpp); their messages live in
+    // this DLL's table. Nothing secret is passed to any of these.
+
+    // The public fields of an envelope, for its records. Until its signature
+    // has verified they are whatever its sender wrote: logged as hex or as
+    // numbers, and the service name (which the parser has already held to
+    // the service-name character set) quoted.
+    struct EnvelopeAuditFields {
+        std::string envelope_service;
+        uint8_t envelope_id[16] = {};
+        uint8_t signer[32] = {}; // SHA-256 of the signer's public key, pinned or not
+        uint8_t delivery_key_id[32] = {};
+        uint64_t created_at = 0;
+        uint64_t expires_at = 0;
+    };
+
+    // A delivery key was created (1013, information).
+    void LogDeliveryKeyCreated(const std::string &service, const uint8_t deliveryKeyId[32], uint8_t providerType,
+                               const uint8_t kekFingerprint[32]) noexcept;
+
+    // A delivery key was rotated (op DeliveryKeyRotate: `deliveryKeyId` is
+    // the new current key, `previous` the one kept) or a previous one
+    // retired (op DeliveryKeyRetire: `deliveryKeyId` is the key removed,
+    // `previous` null). 1014, warning.
+    void LogDeliveryKeyChanged(AuditOp op, const std::string &service, const uint8_t deliveryKeyId[32],
+                               const uint8_t *previous) noexcept;
+
+    // A DEK was wrapped from an envelope and the envelope recorded (1015,
+    // information): its public fields, and the payload's as 1002 has them.
+    void LogEnvelopeWrapped(const std::string &service, const EnvelopeAuditFields &envelope, uint8_t providerType,
+                            uint8_t payloadVersion, const uint8_t kekFingerprint[32],
+                            const uint8_t *payload, size_t payloadLen) noexcept;
+
+    // An envelope for `service` was refused for `reason`, an envelope
+    // reason (IsEnvelopeReason). `envelope` holds its fields when it parsed,
+    // else null. 2012: error for SIGNER_UNTRUSTED, SIGNATURE_INVALID,
+    // REPLAYED and AUTH_FAILED, warning for the rest.
+    void LogEnvelopeRefused(const std::string &service, int32_t reason, const EnvelopeAuditFields *envelope) noexcept;
+
+    // Whether `code` is one event 2012 records: an envelope that was looked
+    // at and turned down, as opposed to a host that could not look.
+    bool IsEnvelopeReason(int32_t code) noexcept;
+
+    // A plaintext DEK for `service` was refused by RequireSignedDelivery
+    // before it was read (2013, warning).
+    void LogPlaintextDeliveryRefused(const std::string &service) noexcept;
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
     // Test seam: every record written while capture is on, as written -

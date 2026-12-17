@@ -354,6 +354,17 @@ argument and the order of the checks.
 | -116 | `HKDFGUARD_ERR_CIPHERTEXT_MALFORMED` | The value isn't strict, padded, standard base64 (whitespace, a line ending, the URL-safe alphabet and a leftover `enc::v<n>::` prefix all are refused), or decodes to fewer than 28 bytes. Refused before the key file is read. |
 | -117 | `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` | The tag check failed: the value was altered or truncated, or the AAD, algorithm or DEK is not the one it was encrypted with. |
 | -118 | `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked into RAM and `SessionRequireLockedMemory` requires it, or `SessionUseVbsEnclave` is `1` (this build has no enclave support). |
+| -128 | `HKDFGUARD_ERR_DELIVERY_UNSUPPORTED` | `hkdfguard.exe` only, as are the ten below; no C function returns them. This Windows has no CNG ML-KEM or ML-DSA (before Windows 11 24H2 / Server 2025), or `ClassicalMode` is `1`: envelope delivery is unavailable. |
+| -129 | `HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND` | The service has no delivery key: run `delivery-key create`. |
+| -130 | `HKDFGUARD_ERR_ENVELOPE_MALFORMED` | Not an envelope this version understands. |
+| -131 | `HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE` | The envelope was sealed for another service. |
+| -132 | `HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY` | Sealed to a key that is neither the service's current nor its previous delivery key. |
+| -133 | `HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED` | The signer is not pinned for this service under `PinnedSigners`. |
+| -134 | `HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID` | The ML-DSA-87 signature does not verify. |
+| -135 | `HKDFGUARD_ERR_ENVELOPE_EXPIRED` | Expired, not yet valid, or valid for longer than `DeliveryMaxEnvelopeLifetimeSeconds`. |
+| -136 | `HKDFGUARD_ERR_ENVELOPE_REPLAYED` | Already accepted, or older than an envelope already accepted for the service. |
+| -137 | `HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED` | The DEK failed AES-GCM authentication after decapsulation. |
+| -138 | `HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so `wrap` refused a plaintext DEK before reading it. |
 
 The call that opens a session can also return any code `hkdfguard_open_file` returns for
 the key file and any code `hkdfguard_unwrap_dek` returns for its payload, with the same
@@ -738,6 +749,75 @@ $dekBase64 | .\hkdfguard.exe wrap `
     --dek-stdin --group App_1234 --force
 ```
 
+### Delivering a DEK in an envelope
+
+A plaintext `wrap` means the DEK exists in the pipeline, in transit and in whatever
+carries it to the host. With envelope delivery
+([ADR-0004](docs/adr/0004-signed-ml-kem-dek-delivery.md), spec
+[dek-delivery-v1.md](docs/specs/dek-delivery-v1.md) and its
+[Windows companion](docs/specs/dek-delivery-v1-windows.md)), the pipeline instead
+encrypts the DEK to an ML-KEM-1024 key held by this host for the service, and signs the
+result with an ML-DSA-87 key that the host's policy pins. `wrap --dek-envelope-file`
+works in a fixed order:
+
+1. It checks everything public: the service, the delivery key, that the signer is
+   pinned, the signature, the validity window and replay.
+2. Only after all of that does it unseal the delivery key, decapsulate and decrypt the
+   DEK.
+3. It wraps the DEK exactly as a plaintext `wrap` does, and writes the same key file.
+
+Applications see no difference.
+
+- Needs Windows 11 24H2 or Windows Server 2025 (CNG ML-KEM and ML-DSA) and payload
+  version 2. On older Windows, plaintext `wrap` keeps working.
+- The delivery code is in `hkdfguard.exe` only. `HkdfGuard.dll` exports nothing new.
+- `RequireSignedDelivery` makes the CLI refuse plaintext DEKs for some services or all of
+  them (status -138, event 2013). It does not stop an application that calls
+  `hkdfguard_wrap_dek` itself.
+- A signer key must be used for delivery envelopes and nothing else. A KMS or HSM that
+  signs the 64-byte `mu` from `seal-dek --unsigned` signs it blind, so it should sign
+  only for this pipeline.
+- Deliver envelopes for a service in the order they were sealed: an envelope older than
+  one already accepted is refused as replayed.
+
+```
+hkdfguard.exe delivery-key create|rotate --service-name|-sn <name> --public-key-out <path>
+hkdfguard.exe delivery-key retire --service-name|-sn <name> --fingerprint|-fp <hex>
+hkdfguard.exe delivery-key show --service-name|-sn <name> (--public-key-out <path> | --stdout) [--previous]
+hkdfguard.exe delivery-signer fingerprint --public-key <path> [--service-name|-sn <name>]
+hkdfguard.exe signer-key create --private-key-out <path> --public-key-out <path>
+hkdfguard.exe seal-dek --service-name|-sn <name> --to <encapsulation-key-file> --to-fingerprint <hex>
+              --expires-in <seconds | Ns | Nm | Nh> (--dek-stdin | --dek-file <path>) --out <path>
+              (--sign-key <signing-key-file>
+               | --unsigned --signer-public-key <path> --message-out <path> --mu-out <path>)
+hkdfguard.exe attach-signature --envelope <unsigned-envelope-file> --signature <path> --out <path>
+hkdfguard.exe wrap ... (--dek-envelope-stdin | --dek-envelope-file <path>)
+```
+
+```powershell
+# Host, one-time, elevated (after provision): make the service's delivery key and hand
+# its public key and fingerprint to the pipeline.
+.\hkdfguard.exe delivery-key create -sn myapp --public-key-out C:\Temp\myapp.ek
+
+# Pipeline, one-time: a signing key. Pin its fingerprint on the host; the command
+# prints the reg add line that does it.
+.\hkdfguard.exe signer-key create --private-key-out signer.key --public-key-out signer.pub
+.\hkdfguard.exe delivery-signer fingerprint --public-key signer.pub -sn myapp
+
+# Pipeline, every release: seal and sign the DEK for this host.
+$dekBase64 | .\hkdfguard.exe seal-dek -sn myapp --to myapp.ek --to-fingerprint <delivery key fingerprint> `
+    --expires-in 15m --dek-stdin --sign-key signer.key --out myapp.envelope
+
+# Host, every release, as a deployer: verify, unseal and wrap.
+.\hkdfguard.exe wrap -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn myapp `
+    --dek-envelope-file myapp.envelope --group App_1234 --force
+```
+
+The installer creates the delivery directory, `C:\Program Files\HkdfGuard\Delivery`,
+and its `state` folder. The administration guide's
+"[Deliver DEKs in signed envelopes](docs/admin-guide.md#deliver-deks-in-signed-envelopes)"
+section covers its permissions, the policy values, rotation and troubleshooting.
+
 ### Decrypting a value
 
 `decrypt` reveals one value written by `hkdfguard_encrypt`, or by the .NET, Go, Java,
@@ -1102,7 +1182,7 @@ including the impersonated client when a service acts on someone's behalf.
 |---|---|---|
 | 1000 | Information | A KEK was created (not merely found). |
 | 1001 | Warning | A KEK was created on the software provider because `PreferTpm`'s TPM attempt failed, so it isn't hardware-protected. |
-| 1002 | Information | A DEK was wrapped (`hkdfguard_wrap_dek` or `hkdfguard_generate_and_wrap_dek`). |
+| 1002 | Information | A DEK was wrapped (`hkdfguard_wrap_dek` or `hkdfguard_generate_and_wrap_dek`). A caller-supplied DEK's record ends `delivery=plaintext`. |
 | 1003 | Information | A DEK was unwrapped. 1002 and 1003 both record the payload version, the KEK fingerprint and a SHA-256 of the payload. |
 | 1004 | Warning | A KEK was retired (deleted) by `hkdfguard.exe retire`. Names the service, the provider and the fingerprint, or why the key was corrupt. Written by the CLI; the library has no delete. |
 | 1005 | Warning | `hkdfguard_open_file` read a key file under the developer security model, which trusts the caller's own key files. Once per process. Not expected on a production machine. |
@@ -1122,6 +1202,11 @@ including the impersonated client when a service acts on someone's behalf.
 | 2009 | Error | A session was suspended and its keys wiped: `reason=refresh_failures` or `expired`, `failures`, `last_result` (a code name, or `TIMEOUT`). |
 | 2010 | Error | A key reached its encryption limit in this process: `algorithm`, `limit`. Once per key. |
 | 2011 | Warning | Decrypt authentication failures on a session: `algorithm`, `failures` since the last 2011. The first failure, then at most one per 60 s per session. |
+| 1013 | Information | `delivery-key create` made a service's delivery key: `service`, `delivery_key_id`, `provider`, `kek_fingerprint`. |
+| 1014 | Warning | A delivery key was rotated or retired: `action`, `delivery_key_id`, `previous_delivery_key_id` (rotation). |
+| 1015 | Information | `wrap` wrapped a DEK from an envelope: `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`, `provider`, `kek_fingerprint`, `payload_sha256`. Written instead of 1002. |
+| 2012 | Error or Warning | `wrap` refused an envelope: `reason` and every public field that parsed. Error for `SIGNER_UNTRUSTED`, `SIGNATURE_INVALID`, `REPLAYED` and `AUTH_FAILED`; warning otherwise. |
+| 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK for the service. |
 
 The wrap and unwrap events also record the KEK's fingerprint and a SHA-256 of the
 wrapped payload. Both are public values that reveal nothing about the DEK. Because the

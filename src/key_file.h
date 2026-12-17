@@ -6,6 +6,10 @@
 #include <cstdint>
 #include <string>
 
+namespace hkdfguard_nofollow {
+    struct FolderChain; // no_follow_open.h
+}
+
 namespace hkdfguard {
     // Reads exactly kTotalLen (132) bytes of the wrapped-key file at `path`
     // (null-terminated UTF-8) into `out`, after refusing any path that is a
@@ -60,6 +64,29 @@ namespace hkdfguard {
     // rights on them - the rule itself, so the CLI's pre-check can ask
     // instead of keeping a copy. Same exceptions as CallerMayWriteKeyFiles.
     bool IsTrustedKeyFilePrincipal(PSID sid);
+
+    // Whom a trust check trusts, besides SYSTEM, Administrators and
+    // TrustedInstaller.
+    //   KeyFiles:  ReadWrappedKeyFile's rule - the deployer groups and their
+    //              direct members (Production), or this account (Developer).
+    //   KekAdmins: whoever may create KEKs - nobody else (Production), or
+    //              this account (Developer). The envelope delivery
+    //              directory and its delivery key files are held to it
+    //              (docs/specs/dek-delivery-v1-windows.md).
+    enum class TrustScope { KeyFiles, KekAdmins };
+
+    // The owner and DACL test, on an open handle, for `object`'s rights
+    // (kFileWriteRights, kFolderRights or kDriveRootRights) under `scope`.
+    // Throws HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED) naming `what`, or
+    // the policy errors of CallerMayWriteKeyFiles.
+    void CheckObjectTrust(HANDLE handle, KeyFileObject object, TrustScope scope, const std::string &what);
+
+    // The folder-chain test ReadWrappedKeyFile applies to every folder above
+    // a key file (drive root included), under `scope`. Same exceptions.
+    void CheckFolderChainTrust(const hkdfguard_nofollow::FolderChain &chain, TrustScope scope);
+
+    // Whether `sid` may own an object under `scope`.
+    bool IsTrustedPrincipal(PSID sid, TrustScope scope);
 
     // `path` (null-terminated UTF-8) converted to UTF-16, exactly as
     // ReadWrappedKeyFile converts it. Throws HkdfGuardError

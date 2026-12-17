@@ -159,9 +159,37 @@
         Impersonate="no"
         Return="check" />
 
+    <!--
+      ADR-0004 signed DEK delivery: create [HkdfGuardRootDir]Delivery (the
+      delivery-key folder, DeliveryKeyDir's default) and Delivery\state (the
+      replay state), with the ACLs the CLI checks (delivery_store.cpp):
+      Delivery is SYSTEM and Administrators only, plus read for
+      HkdfGuardDeployers, with inheritance from Program Files removed;
+      state additionally lets HkdfGuardDeployers modify, so a deployer can
+      record envelopes it has used. Runs after the groups exist. Re-applied
+      on repair (which is how an administrator resets these ACLs), and never
+      removed on uninstall: the sealed delivery keys and replay state stay,
+      like the KEKs themselves.
+    -->
+    <SetProperty
+        Id="CreateHkdfGuardDeliveryDirs"
+        Value="&quot;[System64Folder]cmd.exe&quot; /d /c &quot;(if not exist &quot;[HkdfGuardRootDir]Delivery\state&quot; mkdir &quot;[HkdfGuardRootDir]Delivery\state&quot;) &amp;&amp; &quot;[System64Folder]icacls.exe&quot; &quot;[HkdfGuardRootDir]Delivery&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F HkdfGuardDeployers:(OI)(CI)RX &amp;&amp; &quot;[System64Folder]icacls.exe&quot; &quot;[HkdfGuardRootDir]Delivery\state&quot; /grant:r HkdfGuardDeployers:(OI)(CI)M&quot;"
+        Before="CreateHkdfGuardDeliveryDirs"
+        Sequence="execute"
+        Condition="NOT REMOVE" />
+
+    <CustomAction
+        Id="CreateHkdfGuardDeliveryDirs"
+        BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+        DllEntry="WixQuietExec"
+        Execute="deferred"
+        Impersonate="no"
+        Return="check" />
+
     <InstallExecuteSequence>
       <Custom Action="CreateHkdfGuardUsersGroup" After="InstallFiles" Condition="NOT REMOVE" />
       <Custom Action="CreateHkdfGuardDeployersGroup" After="CreateHkdfGuardUsersGroup" Condition="NOT REMOVE" />
+      <Custom Action="CreateHkdfGuardDeliveryDirs" After="CreateHkdfGuardDeployersGroup" Condition="NOT REMOVE" />
     </InstallExecuteSequence>
 
   </Package>

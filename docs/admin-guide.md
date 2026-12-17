@@ -15,6 +15,7 @@ see the [README](../README.md).
 - [Install](#install)
 - [Set up a service](#set-up-a-service)
 - [Check or retire a KEK](#check-or-retire-a-kek)
+- [Deliver DEKs in signed envelopes](#deliver-deks-in-signed-envelopes)
 - [Machine policy settings](#machine-policy-settings)
 - [Encrypt and decrypt sessions](#encrypt-and-decrypt-sessions)
 - [Monitoring and auditing](#monitoring-and-auditing)
@@ -123,6 +124,7 @@ with a restart required. For anything else, see `install.log`.
 | Registry | `HKLM\Software\hkdfguard-native-windows`, value `InstallPath` (`REG_SZ`). Applications read it to find the DLL. |
 | Event log | Registers the Application log source `hkdfguard-native-windows`. |
 | Local groups | Creates `HkdfGuardUsers` (applications: wrap and unwrap) and `HkdfGuardDeployers` (deployers: wrap, unwrap, and write key files) if they don't already exist. |
+| Delivery folders | Creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes), and sets their permissions: SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and modify on `state`, nothing inherited. A repair resets these permissions. |
 
 The installer doesn't set any policy values. Those are left to whatever already manages
 machine policy, such as Group Policy, Intune or SCCM.
@@ -441,6 +443,132 @@ one: the library has no delete function.
 Each retirement is logged as event **1004**, with the service, key store, fingerprint and
 the account that ran it. Afterwards the service name can be provisioned again, which
 creates a new KEK with a new fingerprint.
+
+## Deliver DEKs in signed envelopes
+
+With a plaintext `wrap`, the DEK passes through the deployment pipeline and travels to the
+host. With envelope delivery, the pipeline instead **seals** the DEK. It encrypts the DEK
+to an ML-KEM-1024 *delivery key* that this machine holds for the service, and signs the
+result with an ML-DSA-87 *signer key*. Then:
+
+1. `wrap --dek-envelope-file` (or `--dek-envelope-stdin`) checks that the signer is
+   pinned in this machine's policy, the signature, the service, the validity window and
+   replay.
+2. Only after those checks does it unseal the delivery key and decrypt the DEK.
+3. It wraps the DEK into the same key file that a plaintext `wrap` writes.
+
+The design is in [ADR-0004](adr/0004-signed-ml-kem-dek-delivery.md). The formats are in
+[dek-delivery-v1.md](specs/dek-delivery-v1.md), and the Windows specifics in
+[dek-delivery-v1-windows.md](specs/dek-delivery-v1-windows.md).
+
+**Requirements.**
+
+- Windows 11 24H2 or Windows Server 2025, with the November 2025 update (CNG's ML-KEM
+  and ML-DSA).
+- Payload version 2 (`ClassicalMode` not `1`). The delivery key's private half is
+  sealed under the service's version 2 KEK.
+
+Elsewhere, the delivery commands fail with `DELIVERY_UNSUPPORTED` and plaintext `wrap`
+works as before.
+
+### On the host (elevated, once per service)
+
+```powershell
+$exe = "C:\Program Files\HkdfGuard\v1\hkdfguard.exe"
+& $exe provision -sn myapp                                  # if not done already
+& $exe delivery-key create -sn myapp --public-key-out C:\Temp\myapp.ek
+```
+
+`create` prints the delivery key's fingerprint. Send the `.ek` file and the fingerprint
+to the pipeline; neither is secret. Running `create` again returns the existing key.
+`delivery-key show` writes it out again at any time.
+
+Pin the pipeline's signer key: the pipeline gives you its fingerprint, or its public key
+file, for which `delivery-signer fingerprint` prints the command:
+
+```powershell
+& $exe delivery-signer fingerprint --public-key signer.pub -sn myapp
+reg add HKLM\Software\Policies\HkdfGuard\PinnedSigners /v myapp /t REG_MULTI_SZ /d <fingerprint> /f
+```
+
+### In the pipeline
+
+```powershell
+# Once: a signer key. Use it for delivery envelopes and nothing else.
+hkdfguard.exe signer-key create --private-key-out signer.key --public-key-out signer.pub
+
+# Every release: seal and sign the DEK for one service on one host.
+$dekBase64 | hkdfguard.exe seal-dek -sn myapp --to myapp.ek --to-fingerprint <delivery key fingerprint> `
+    --expires-in 15m --dek-stdin --sign-key signer.key --out myapp.envelope
+```
+
+The pipeline commands need no policy, KEK or elevation.
+
+To sign in a KMS or HSM instead, run `seal-dek --unsigned --signer-public-key <pub>
+--message-out m.bin --mu-out mu.bin`. Then sign the message, or the 64-byte `mu` (for
+example with AWS KMS's `EXTERNAL_MU`), with ML-DSA-87 (pure, empty context). Finally,
+run `attach-signature --envelope <unsigned> --signature <sig> --out <envelope>`, which
+verifies the signature before writing the envelope. A signer given only `mu` signs
+blind, so keep that key for this one purpose.
+
+### Wrapping from an envelope (every release, as a deployer)
+
+```powershell
+& $exe wrap -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn myapp `
+    --dek-envelope-file myapp.envelope --group App_1234 --force
+```
+
+`wrap` prints the envelope's ID and its signer, and writes event 1015. Deliver a
+service's envelopes in the order they were sealed: an envelope that is already used, or
+older than one already used, is refused as replayed.
+
+### Delivery settings
+
+| Value | Type | Default | Meaning |
+|---|---|---|---|
+| `DeliveryKeyDir` | `REG_SZ` | `%ProgramFiles%\HkdfGuard\Delivery` | Where delivery keys and replay state are kept. Prepare another folder as the installer prepares the default (below). |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | 3600 | 60 to 86400. Envelopes valid for longer are refused. |
+| `DeliveryClockSkewSeconds` | `REG_DWORD` | 300 | 0 to 3600. Clock difference tolerated between pipeline and host. |
+| `RequireSignedDelivery` | `REG_DWORD` or `REG_MULTI_SZ` | none | `1`: refuse plaintext `wrap` for every service. A list of service names: for those services only. Every service it covers must have pinned signers. |
+| `PinnedSigners\<service>` | `REG_MULTI_SZ` | none | 1 to 16 signer fingerprints accepted for the service. |
+
+- Any invalid value makes **every** `wrap` and delivery-key command fail with
+  `POLICY_INVALID` (event 2004), plaintext included, until it is fixed. The message
+  names the value.
+- `RequireSignedDelivery` is a deployment control, not a security boundary.
+  `hkdfguard.exe` enforces it; an application calling `hkdfguard_wrap_dek` is not
+  bound by it.
+- Upgrade HkdfGuard before setting it: older versions ignore it.
+
+### The delivery folder
+
+```text
+Delivery\                   SYSTEM, Administrators: full; HkdfGuardDeployers: read
+Delivery\<service>.dk       the delivery key (its private half sealed under the KEK)
+Delivery\<service>.dk-prev  the previous key, after a rotation
+Delivery\state\             as above, plus HkdfGuardDeployers: modify
+Delivery\state\<service>.state, .lock   replay state and lock
+```
+
+- The folder and everything above it must be owned and writable only by SYSTEM,
+  Administrators and TrustedInstaller. `state` may also be written by deployers.
+- If the folder is missing, `wrap` and `delivery-key` print the commands that create
+  it. Repairing the install also does.
+- Keep it on a local disk that survives restarts. Losing it loses the delivery keys,
+  and the pipeline must then pin a new one.
+- A deployer can delete a service's replay state, so the state cannot stop replay
+  against a deployer. Each envelope still needs a pinned signer's signature, has a short
+  lifetime, and is bound to this host's delivery key.
+
+### Rotation and retirement
+
+- `delivery-key rotate -sn <name> --public-key-out <path>` makes a new current key. The
+  previous key is still accepted, so envelopes already sealed to it still work.
+- Once the pipeline uses the new key, `delivery-key retire -sn <name> -fp <old
+  fingerprint>` removes the previous one. Both changes are logged as event 1014.
+- Retiring the service's last version 2 KEK also deletes its delivery files.
+- To stop trusting a signer, remove its fingerprint from `PinnedSigners`. The next
+  `wrap` refuses its envelopes.
 
 ## Machine policy settings
 
@@ -783,6 +911,11 @@ User field is the calling account.
 | 2009 | Error | A session was suspended and its keys wiped: its refreshes kept failing (`reason=refresh_failures`, with the last failure's code) or were overdue (`reason=expired`). The refresh failures themselves are logged as 2000, 2003, 2004 or 2005 with `op=session_refresh`. |
 | 2010 | Error | A key reached its encryption limit (2^31) in one process; encryption with it now fails there. Rotate the DEK. |
 | 2011 | Warning | Values failed authentication on decrypt: tampered with, or decrypted with the wrong key file, name, purpose or algorithm. The first failure, then at most one event per minute per session, with a count. |
+| 1013 | Information | A service's delivery key was created. |
+| 1014 | Warning | A delivery key was rotated or retired. |
+| 1015 | Information | A DEK was wrapped from a signed envelope: names the envelope, signer and delivery key. Written instead of 1002. |
+| 2012 | Error or Warning | `wrap` refused an envelope; `reason` says why. Error (investigate) for an unpinned signer, a bad signature, a replay or a failed decryption; warning for expiry, wrong service and the like. |
+| 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK. |
 
 Wrap and unwrap events include a SHA-256 of the wrapped payload, so each unwrap can be
 traced to the wrap that produced it. To compare against a key file:
@@ -795,7 +928,7 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='hkdfgua
 
 Any local user can write to the Application log, so treat these events as an operational
 aid, not tamper-proof evidence. Forward them to your SIEM for retention and alerting. Events
-2002, 2006, 2003, 2008, 2009, 2010, 2011, 1010, 1005, 1004 and 1001 are good candidates for
+2002, 2006, 2003, 2008, 2009, 2010, 2011, 2012, 1010, 1005, 1004 and 1001 are good candidates for
 alerts.
 
 ## Upgrade
@@ -821,6 +954,8 @@ You can also uninstall **HkdfGuard for Windows** from **Settings → Apps**. Uni
 - **The `HkdfGuardUsers` group.** A recreated group would get a new SID and lose access to
   existing KEKs.
 - **Policy values** under `HKLM\Software\Policies\HkdfGuard`.
+- **The delivery folder** `C:\Program Files\HkdfGuard\Delivery`, with its delivery keys and
+  replay state.
 
 ## Troubleshooting
 
@@ -838,6 +973,14 @@ was attempted) and `1` for an operational failure. On failure it prints an `erro
 | `this account may not persist key files` | Under the production model, `wrap` ran as an account that is neither an elevated administrator nor a member of `HkdfGuardDeployers` or a `DeployerGroups` group. Nothing was written. | Run `wrap` as a deployer: add the account to `HkdfGuardDeployers`, then sign in again. |
 | `invalid machine policy` | `KeyStoragePolicy` isn't a `REG_DWORD` of `0`, `1` or `2`, or `SecurityModel` or `ClassicalMode` isn't a `REG_DWORD` of `0` or `1`. | Correct or remove the value. |
 | `payload version 2 is unavailable on this host` | The TPM can't be used for version 2 and the `KeyStoragePolicy` (or a TPM KEK or key file) rules out the software key store. Event 2008 names the reason. | Fix what event 2008 names. Or set `KeyStoragePolicy` to allow the software key store, or set [ClassicalMode](#classicalmode) to `1` before provisioning. |
+| `DELIVERY_UNSUPPORTED` | This Windows has no CNG ML-KEM / ML-DSA, or `ClassicalMode` is `1`. | Use Windows 11 24H2 or Server 2025 with current updates, or keep plaintext `wrap`. |
+| `DELIVERY_KEY_NOT_FOUND` | The service has no delivery key on this machine. | Run `delivery-key create` elevated and give the pipeline the new key. |
+| `ENVELOPE_WRONG_SERVICE` / `ENVELOPE_WRONG_DELIVERY_KEY` | The envelope was sealed for another service, or to another machine's (or a retired) delivery key. | Seal again with this service and this machine's current `.ek` file. |
+| `ENVELOPE_SIGNER_UNTRUSTED` | The signer isn't in `PinnedSigners\<service>`. | Pin it (`delivery-signer fingerprint ... -sn`) if it should be trusted; otherwise investigate (event 2012). |
+| `ENVELOPE_SIGNATURE_INVALID` / `ENVELOPE_AUTH_FAILED` | The envelope was altered, or signed or sealed wrongly. | Investigate (event 2012), then seal again. |
+| `ENVELOPE_EXPIRED` | Expired, not yet valid, or a lifetime over `DeliveryMaxEnvelopeLifetimeSeconds`; or the clocks differ by more than `DeliveryClockSkewSeconds`. | Check both clocks, then seal again with a shorter `--expires-in`. |
+| `ENVELOPE_REPLAYED` | This envelope, or a newer one for the service, was already used. | Seal a new envelope. Deliver envelopes in the order they were sealed. |
+| `SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so plaintext `--dek-stdin`/`--dek-file` is refused. | Use `--dek-envelope-file` or `--dek-envelope-stdin`. |
 | `not the payload version this host uses` | The key file was wrapped while `ClassicalMode` had the other value. | Set `ClassicalMode` back to what it was when the file was wrapped, or provision this version's KEK and wrap the DEK again. |
 | `kek: access list invalid` from `status` | The ACL on a version 2 KEK grants someone it shouldn't, such as use for an over-broad group like Users or Everyone. | Restore the access list; do not retire the key. |
 | `a KeyUseGroups or DeployerGroups policy entry is ...` | An entry in either value is invalid, or a deployer group's members couldn't be read. | Fix the entry. See [KeyUseGroups](#keyusegroups) and [DeployerGroups](#deployergroups). |

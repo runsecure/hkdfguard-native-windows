@@ -5,6 +5,8 @@
 // under AddressSanitizer.
 #include "event_log.h"
 
+#include "../include/hkdfguard.h" // the envelope reason codes, for IsEnvelopeReason
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -134,5 +136,47 @@ namespace hkdfguard {
         Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
         Touch(reason.data(), reason.size() * sizeof(wchar_t));
         g_sink += static_cast<uint64_t>(op);
+    }
+
+    // Envelope delivery's events (1013, 1014, 1015, 2012, 2013).
+    void LogDeliveryKeyCreated(const std::string &service, const uint8_t deliveryKeyId[32], uint8_t providerType,
+                               const uint8_t kekFingerprint[32]) noexcept {
+        Touch(service.data(), service.size());
+        Touch(deliveryKeyId, 32);
+        Touch(kekFingerprint, 32);
+        g_sink += providerType;
+    }
+
+    void LogDeliveryKeyChanged(AuditOp op, const std::string &service, const uint8_t deliveryKeyId[32],
+                               const uint8_t *previous) noexcept {
+        Touch(service.data(), service.size());
+        Touch(deliveryKeyId, 32);
+        if (previous != nullptr) Touch(previous, 32);
+        g_sink += static_cast<uint64_t>(op);
+    }
+
+    void LogEnvelopeWrapped(const std::string &service, const EnvelopeAuditFields &envelope, uint8_t providerType,
+                            uint8_t payloadVersion, const uint8_t kekFingerprint[32], const uint8_t *payload,
+                            size_t payloadLen) noexcept {
+        Touch(service.data(), service.size());
+        Touch(envelope.envelope_service.data(), envelope.envelope_service.size());
+        Touch(kekFingerprint, 32);
+        Touch(payload, payloadLen);
+        g_sink += providerType + payloadVersion + envelope.created_at + envelope.expires_at;
+    }
+
+    void LogEnvelopeRefused(const std::string &service, int32_t reason, const EnvelopeAuditFields *envelope) noexcept {
+        Touch(service.data(), service.size());
+        if (envelope != nullptr) Touch(envelope->envelope_service.data(), envelope->envelope_service.size());
+        g_sink += static_cast<uint64_t>(reason);
+    }
+
+    // The real classification, not a stub: callers branch on it.
+    bool IsEnvelopeReason(int32_t code) noexcept {
+        return code <= HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND && code >= HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED;
+    }
+
+    void LogPlaintextDeliveryRefused(const std::string &service) noexcept {
+        Touch(service.data(), service.size());
     }
 } // namespace hkdfguard

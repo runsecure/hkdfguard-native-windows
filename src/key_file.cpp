@@ -257,13 +257,20 @@ namespace hkdfguard {
             // groups) at construction. Throws HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID)
             // for an invalid SecurityModel value, and
             // HKDFGUARD_ERR_WIN_GROUP_INVALID for a bad DeployerGroups entry.
-            TrustedPrincipals() : model_(LoadSecurityModel()) {
+            //
+            // `scope` KekAdmins (the delivery directory, delivery_store.h)
+            // trusts only whoever may create KEKs: under Production no
+            // deployer, under Developer this account as well.
+            explicit TrustedPrincipals(TrustScope scope = TrustScope::KeyFiles)
+                : model_(LoadSecurityModel()), scope_(scope) {
                 switch (model_) {
                     case SecurityModel::Developer:
                         extra_.push_back(ProcessTokenSid(TokenUser));
                         break;
                     case SecurityModel::Production:
-                        extra_ = ResolveDeployerPrincipals(LoadDeployerGroupsPolicy());
+                        if (scope_ == TrustScope::KeyFiles) {
+                            extra_ = ResolveDeployerPrincipals(LoadDeployerGroupsPolicy());
+                        }
                         break;
                     default:
                         throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "invalid SecurityModel policy");
@@ -288,13 +295,17 @@ namespace hkdfguard {
             }
 
             // Who, besides SYSTEM, Administrators and TrustedInstaller, is
-            // trusted - for error messages.
+            // trusted - for error messages, appended to that list.
             [[nodiscard]] const char *Others() const {
-                return model_ == SecurityModel::Developer ? "this account" : "a deployer group or its member";
+                if (model_ == SecurityModel::Developer) {
+                    return " or this account";
+                }
+                return scope_ == TrustScope::KeyFiles ? " or a deployer group or its member" : "";
             }
 
         private:
             SecurityModel model_;
+            TrustScope scope_;
             std::vector<std::vector<BYTE>> extra_;
             TrustedInstallerSid trusted_installer_;
         };
@@ -306,7 +317,7 @@ namespace hkdfguard {
             if (owner == nullptr || !trusted.MayOwn(owner)) {
                 throw HkdfGuardError(
                     HKDFGUARD_ERR_FILE_UNTRUSTED,
-                    (std::string(what) + " is not owned by SYSTEM, Administrators, TrustedInstaller or " +
+                    (std::string(what) + " is not owned by SYSTEM, Administrators, TrustedInstaller" +
                      trusted.Others()).c_str());
             }
             if (!dacl_present || dacl == nullptr) {
@@ -326,9 +337,9 @@ namespace hkdfguard {
                         HKDFGUARD_ERR_FILE_UNTRUSTED,
                         (std::string(what) +
                          (create_only
-                              ? " lets an account other than SYSTEM, Administrators, TrustedInstaller or "
+                              ? " lets an account other than SYSTEM, Administrators, TrustedInstaller"
                               : " grants write, delete or ownership rights to an account other than SYSTEM, "
-                                "Administrators, TrustedInstaller or ") +
+                                "Administrators, TrustedInstaller") +
                          trusted.Others() + (create_only ? " create files or folders in it" : "")).c_str());
                 }
             });
@@ -563,6 +574,23 @@ namespace hkdfguard {
                 CheckOwnerAndDacl(owner, dacl, dacl_present != FALSE, kDriveRootRights, trusted, "the drive root");
                 break;
         }
+    }
+
+    void CheckObjectTrust(HANDLE handle, KeyFileObject object, TrustScope scope, const std::string &what) {
+        const TrustedPrincipals trusted(scope);
+        const ACCESS_MASK forbidden = object == KeyFileObject::File     ? kFileWriteRights
+                                      : object == KeyFileObject::Folder ? kFolderRights
+                                                                        : kDriveRootRights;
+        CheckHandleSecurity(handle, forbidden, trusted, what.c_str());
+    }
+
+    void CheckFolderChainTrust(const hkdfguard_nofollow::FolderChain &chain, TrustScope scope) {
+        const TrustedPrincipals trusted(scope);
+        CheckFolderChain(chain, trusted);
+    }
+
+    bool IsTrustedPrincipal(PSID sid, TrustScope scope) {
+        return TrustedPrincipals(scope).MayOwn(sid);
     }
 
     bool IsTrustedKeyFilePrincipal(PSID sid) {

@@ -1373,3 +1373,72 @@ seams, so a broken search can't pass.
 - **The encryption budget is per process.** Random 96-bit nonces bound a key to 2^31
   encryptions per process, but many processes or hosts sharing one DEK are not counted
   together; the DEK must be rotated before their total nears that.
+
+## 19. Signed, ML-KEM-encrypted DEK delivery (design decision + verified where noted)
+
+**Claim.** `hkdfguard.exe wrap --dek-envelope-*` wraps a DEK only if the envelope meets
+every one of these conditions:
+
+- it is for this service;
+- it was sealed to this machine's current or previous delivery key for the service;
+- it was signed with ML-DSA-87 by a signer pinned under
+  `HKLM\Software\Policies\HkdfGuard\PinnedSigners\<service>`;
+- it is inside its validity window;
+- it is newer than every envelope already accepted for the service.
+
+All of that is checked before any secret is touched: no KEK, seed or provider is used
+until the signature and the replay state pass (spec §7.1 steps 0 to 7). The DEK is
+then wrapped by the same `WrapPayload` that a plaintext wrap uses, so the key file is
+indistinguishable from one. The design is
+`docs/adr/0004-signed-ml-kem-dek-delivery.md`. The format and order are
+`docs/specs/dek-delivery-v1.md`, and the Windows specifics are
+`docs/specs/dek-delivery-v1-windows.md`.
+
+**Verified** (`tests/test_delivery.cpp`, `tests/test_cli_delivery.ps1`,
+`fuzz_delivery_formats`):
+
+- **Vectors.** Every vector of `dek-delivery-v1-vectors.json` is reproduced byte for
+  byte through CNG: key derivation from seeds, encapsulation, `K`, sealing, `M`, `mu`
+  and signatures. `attach-signature` rebuilds the vector envelope from its unsigned form
+  and signature. Each invalid vector is refused with its own reason.
+- **Order.** The order of checks holds with a counting fake KEK. An envelope refused
+  at any of steps 1 to 7 makes no `LabeledKey` call. Each refusal writes exactly one
+  2012 record with the right severity and leaves the replay state unchanged.
+- **Commit.** Replay state is committed only after the key file is written, and a
+  failed write leaves the envelope usable.
+- **Seed.** The sealed seed uses the label `hkdfguard-delivery-key-v1`, so it cannot open
+  as a DEK and a DEK cannot open as it. A `.dk` whose seed does not derive its `ek` is
+  `FILE_MALFORMED`.
+- **Step 8 mapping.** The mapping is read-write while in use and no longer mapped
+  afterwards (test seam `TestLastMapping`).
+- **Plaintext refusal.** `RequireSignedDelivery` refuses a plaintext DEK before it is
+  read, with event 2013. The policy rules of spec §6 hold, including that a requirement
+  without pins is invalid.
+- **Exports.** `HkdfGuard.dll` exports nothing new. The delivery sources are linked into
+  `hkdfguard.exe` and the tests only.
+- **File replacement.** Delivery files are replaced by renaming through the file's own
+  handle relative to its folder handle (`NtSetInformationFile`, `RootDirectory`). A
+  bare-name `SetFileInformationByHandle(FileRenameInfo)` turned out to resolve the name
+  against the process's current directory, not the file's folder, so it is not used.
+
+**Assumed / not verified.**
+
+- **CNG's ML-KEM and ML-DSA** are correct and constant-time. The vectors check
+  correctness only.
+- **CNG's own copies.** CNG wipes the expanded decapsulation and signing keys held in
+  its key objects when the handle is destroyed. Its allocations are outside this
+  library's locked mapping.
+- **The elevated host flow** of `test_cli_delivery.ps1`, with the real KEK, real
+  `Program Files` ACLs and the MSI's folders, runs only from an elevated prompt.
+  `test_delivery` covers the same procedure with a fake KEK.
+
+**Residual risk.**
+
+- **`RequireSignedDelivery` binds the CLI only** (R6). An account allowed to call
+  `hkdfguard_wrap_dek` can still wrap a DEK of its choosing.
+- **A deployer can delete a service's replay state** (it must be able to write it).
+  Replay is then bounded by the envelope lifetime (`DeliveryMaxEnvelopeLifetimeSeconds`),
+  the pinned signature and the binding to this host's delivery key.
+- **A signer key must have no other use.** A KMS signing `mu` signs blind.
+- **The delivery folder must persist.** Losing it loses the delivery keys, and the
+  pipeline must pin new ones.

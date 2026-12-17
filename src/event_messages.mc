@@ -82,6 +82,24 @@ Language=English
 %1
 .
 
+MessageId=1013
+SymbolicName=HKDFGUARD_EVT_DELIVERY_KEY_CREATED
+Language=English
+%1
+.
+
+MessageId=1014
+SymbolicName=HKDFGUARD_EVT_DELIVERY_KEY_CHANGED
+Language=English
+%1
+.
+
+MessageId=1015
+SymbolicName=HKDFGUARD_EVT_DEK_WRAPPED_FROM_ENVELOPE
+Language=English
+%1
+.
+
 MessageId=2000
 SymbolicName=HKDFGUARD_EVT_ACCESS_DENIED
 Language=English
@@ -144,6 +162,18 @@ Language=English
 
 MessageId=2011
 SymbolicName=HKDFGUARD_EVT_DECRYPT_AUTH_FAILURES
+Language=English
+%1
+.
+
+MessageId=2012
+SymbolicName=HKDFGUARD_EVT_ENVELOPE_REFUSED
+Language=English
+%1
+.
+
+MessageId=2013
+SymbolicName=HKDFGUARD_EVT_PLAINTEXT_DELIVERY_REFUSED
 Language=English
 %1
 .

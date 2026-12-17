@@ -28,6 +28,7 @@ two libraries have the same surface.
 | `fuzz_cli_decrypt` | `hkdfguard decrypt`'s argument parser (`tools/hkdfguard_cli.cpp`, compiled in without its `wmain`): any arguments, as NUL-separated bytes, seeded from the vectors' CLI cases | it runs, asks for help or refuses exactly as an independent restatement of spec section 15.1's rules says, and on a run fills every field - the AAD included - as they say; it throws nothing but its own error type; a refusal never echoes the `--value` |
 | `fuzz_kek_dacl` | the two DACL walks that decide whether a KEK's access control is acceptable | no ACL Windows accepts crashes them or makes them read past an ACE; they refuse only with their documented codes |
 | `fuzz_v2_kdf` | payload version 2's SP 800-108 framing | two different (service, header) pairs never give the same block |
+| `fuzz_delivery_formats` | envelope delivery's parsers: envelope, unsigned envelope, `.dk` key file, replay state, signer public key | no parser reads past its input; an accepted `.dk` or state file re-serializes to itself |
 
 ## How a memory error is caught
 
@@ -135,6 +136,8 @@ a seed for every finding, named for it.
 
 `Make-Seeds.ps1` writes the few checked-in seeds of `fuzz_kek_dacl` and
 `fuzz_v2_kdf` (`corpus\`).
+`tests\gen_delivery_vectors.py` writes `fuzz_delivery_formats`'s seeds from the
+delivery vectors.
 
 ## Nightly campaigns
 

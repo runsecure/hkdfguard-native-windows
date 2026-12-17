@@ -1,0 +1,314 @@
+<#
+.SYNOPSIS
+    hkdfguard.exe's envelope delivery commands (docs/specs/dek-delivery-v1.md
+    section 8): wrap --dek-envelope-*, delivery-key, delivery-signer,
+    signer-key, seal-dek and attach-signature.
+
+.DESCRIPTION
+    Part 1 runs at any privilege level: the pipeline commands - which need no
+    policy, provider or KEK - against the spec's vectors (the signer's raw and
+    DER public keys and fingerprint, attach-signature reproducing the signed
+    envelope); the files they write and the access they grant; their refusals;
+    wrap's DEK-source rules; and the envelope refusals wrap makes before it
+    looks at the delivery directory.
+
+    Part 2 needs elevation: the whole host flow on the software key store. A
+    service is provisioned; its delivery key created, shown and rotated; a
+    signer pinned; an envelope sealed, wrapped, and refused the second time;
+    a plaintext DEK refused by RequireSignedDelivery; the previous key
+    retired; and the service's delivery files removed with its KEK. The
+    delivery directory is a fresh folder (DeliveryKeyDir), and every policy
+    value touched is restored afterwards.
+
+    Both parts need CNG's ML-KEM and ML-DSA (Windows 11 24H2, Windows Server
+    2025); on an older Windows the delivery commands are checked to refuse
+    and nothing else runs. Exit code 0 means every check passed.
+#>
+param(
+    [Parameter(Mandatory = $true)][string]$CliExePath,
+    [Parameter(Mandatory = $true)][string]$VectorsPath
+)
+
+$ErrorActionPreference = "Stop"
+$failures = 0
+function Check([bool]$Condition, [string]$What) {
+    if ($Condition) { Write-Host "[PASS] $What" } else { Write-Host "[FAIL] $What"; $script:failures++ }
+}
+
+function Run-Cli([string[]]$Arguments, [byte[]]$StdIn = $null) {
+    # Standard input as raw bytes (an envelope is binary), and stdout and
+    # stderr apart: the fingerprint commands print only on stdout.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $CliExePath
+    $psi.Arguments = ($Arguments | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq "") { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join " "
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $errTask = $p.StandardError.ReadToEndAsync()
+    if ($null -ne $StdIn) {
+        $p.StandardInput.BaseStream.Write($StdIn, 0, $StdIn.Length)
+    }
+    $p.StandardInput.Close()
+    $p.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $p.ExitCode; Out = $outTask.Result; Err = $errTask.Result }
+}
+
+function From-Hex([string]$Hex) {
+    $bytes = New-Object byte[] ($Hex.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($Hex.Substring(2 * $i, 2), 16) }
+    return ,$bytes
+}
+
+function Same-Bytes([byte[]]$A, [byte[]]$B) {
+    if ($A.Length -ne $B.Length) { return $false }
+    for ($i = 0; $i -lt $A.Length; $i++) { if ($A[$i] -ne $B[$i]) { return $false } }
+    return $true
+}
+
+# Who a file's DACL grants anything to, as account names.
+function Grantees([string]$Path) {
+    return @((Get-Acl -LiteralPath $Path).Access | ForEach-Object { $_.IdentityReference.Value })
+}
+
+$vectors = Get-Content -Raw -LiteralPath $VectorsPath | ConvertFrom-Json
+$workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hkdfguard-cli-delivery-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $workDir | Out-Null
+$dekB64 = [Convert]::ToBase64String((From-Hex $vectors.dek))
+$dekBytes = [System.Text.Encoding]::ASCII.GetBytes($dekB64)
+$ekPath = Join-Path $workDir "host.ek"
+[System.IO.File]::WriteAllBytes($ekPath, (From-Hex $vectors.delivery_key.ek))
+$ekFp = $vectors.delivery_key.id
+
+$supported = [Environment]::OSVersion.Version.Build -ge 26100
+$principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
+$elevated = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+
+try {
+    # ===================== Part 1: any privilege level =====================
+
+    # ---- Usage. ----
+    $r = Run-Cli @("wrap", "-kf", (Join-Path $workDir "k.bin"), "-sn", "svc", "--dek-stdin", "--dek-envelope-stdin")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "give exactly one of --dek-stdin, --dek-file, --dek-envelope-stdin or --dek-envelope-file")) "wrap: a plaintext and an envelope source together is a usage error"
+    $r = Run-Cli @("wrap", "-kf", (Join-Path $workDir "k.bin"), "-sn", "svc", "--dek-envelope-stdin", "--dek-envelope-file", "x")
+    Check ($r.ExitCode -eq 2) "wrap: two envelope sources is a usage error"
+    $r = Run-Cli @("wrap", "-kf", (Join-Path $workDir "k.bin"), "-sn", "svc")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "--dek-envelope-stdin or --dek-envelope-file")) "wrap: no DEK source names the envelope sources too"
+    $r = Run-Cli @("delivery-key")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "delivery-key: missing action")) "delivery-key with no action is a usage error"
+    $r = Run-Cli @("delivery-key", "destroy", "-sn", "svc")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match 'unknown action "destroy"')) "delivery-key with an unknown action is a usage error"
+    $r = Run-Cli @("delivery-key", "show", "-sn", "svc")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "--public-key-out <path> or --stdout")) "delivery-key show needs exactly one output"
+    $r = Run-Cli @("delivery-key", "retire", "-sn", "svc", "--public-key-out", "x")
+    Check ($r.ExitCode -eq 2) "delivery-key retire takes no --public-key-out"
+    $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "1h", "--dek-stdin", "--out", "x", "--sign-key", "k", "--unsigned")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "exactly one of --sign-key or --unsigned")) "seal-dek: --sign-key and --unsigned together is a usage error"
+    $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "1h", "--dek-stdin", "--out", "x", "--unsigned")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "--unsigned requires --signer-public-key")) "seal-dek --unsigned needs the signer's public key"
+    foreach ($bad in "59", "25h", "1d", "", "10x", "-5") {
+        $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", $bad, "--dek-stdin", "--out", "x", "--sign-key", "k")
+        Check ($r.ExitCode -eq 2) "seal-dek --expires-in '$bad' is a usage error"
+    }
+    $r = Run-Cli @("frobnicate")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "a delivery command \(``delivery-key``")) "the unknown-subcommand message names the delivery commands"
+
+    if (-not $supported) {
+        $r = Run-Cli @("signer-key", "create", "--private-key-out", (Join-Path $workDir "s.key"), "--public-key-out", (Join-Path $workDir "s.pub"))
+        Check ($r.ExitCode -eq 1) "no CNG ML-DSA on this Windows: signer-key create fails"
+        Write-Host "[SKIP] the rest: this Windows has no CNG ML-KEM and ML-DSA (Windows 11 24H2 / Server 2025)"
+        exit $(if ($failures -eq 0) { 0 } else { 1 })
+    }
+
+    # ---- delivery-signer fingerprint: the vectors' signer, raw and DER. ----
+    $rawPub = Join-Path $workDir "vector-signer.pub"
+    $derPub = Join-Path $workDir "vector-signer.der"
+    [System.IO.File]::WriteAllBytes($rawPub, (From-Hex $vectors.signer.public_key))
+    [System.IO.File]::WriteAllBytes($derPub, (From-Hex $vectors.signer.public_key_der))
+    $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $rawPub)
+    Check (($r.ExitCode -eq 0) -and ($r.Out.Trim() -eq $vectors.signer.fingerprint)) "delivery-signer fingerprint of the raw key is the vectors' fingerprint, alone on stdout"
+    $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $derPub)
+    Check (($r.ExitCode -eq 0) -and ($r.Out.Trim() -eq $vectors.signer.fingerprint)) "and of the DER SubjectPublicKeyInfo the same"
+    $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $derPub, "-sn", "Com.Company.Orders")
+    Check (($r.ExitCode -eq 0) -and ($r.Out -match "PinnedSigners /v com\.company\.orders /t REG_MULTI_SZ /d $($vectors.signer.fingerprint)")) "with --service-name: the reg command that pins it, for the normalized service"
+    $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $ekPath)
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "expected an ML-DSA-87 public key")) "a file that is no signer key is refused"
+
+    # ---- signer-key create. ----
+    $signKey = Join-Path $workDir "signer.key"
+    $signPub = Join-Path $workDir "signer.pub"
+    $r = Run-Cli @("signer-key", "create", "--private-key-out", $signKey, "--public-key-out", $signPub)
+    Check (($r.ExitCode -eq 0) -and ($r.Out -match "fingerprint: ([0-9a-f]{64})")) "signer-key create makes a key pair and prints its fingerprint"
+    $signerFp = $Matches[1]
+    Check (((Get-Item $signKey).Length -eq 32) -and ((Get-Item $signPub).Length -eq 2592)) "the signing key is the 32-byte seed, the public key 2592 bytes"
+    $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $keyGrantees = Grantees $signKey
+    Check (($keyGrantees.Count -eq 1) -and -not ((Get-Acl $signKey).AreAccessRulesProtected -eq $false)) "the signing key's DACL is protected and grants its owner only"
+    Check ((Grantees $signPub) -contains "Everyone") "the public key is readable by everyone"
+    $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $signPub)
+    Check ($r.Out.Trim() -eq $signerFp) "delivery-signer fingerprint agrees with signer-key create"
+    $r = Run-Cli @("signer-key", "create", "--private-key-out", $signKey, "--public-key-out", (Join-Path $workDir "other.pub"))
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "already exists; this command never replaces a file")) "signer-key create never replaces a file"
+
+    # ---- seal-dek. ----
+    $env1 = Join-Path $workDir "one.envelope"
+    $r = Run-Cli @("seal-dek", "-sn", "Com.Company.Orders", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "15m", "--dek-stdin", "--out", $env1, "--sign-key", $signKey) -StdIn $dekBytes
+    Check (($r.ExitCode -eq 0) -and ($r.Out -match "envelope written") -and ($r.Out -match 'service "com\.company\.orders"') -and ($r.Out -match "expires in 900 seconds")) "seal-dek --sign-key writes a signed envelope for the normalized service"
+    Check ((Get-Item $env1).Length -eq 8919 + "com.company.orders".Length) "the envelope is 8919 bytes plus the service name"
+    Check ((Grantees $env1).Count -eq 1) "the envelope is readable by its owner only"
+    $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", ("00" * 32), "--expires-in", "15m", "--dek-stdin", "--out", (Join-Path $workDir "x.envelope"), "--sign-key", $signKey) -StdIn $dekBytes
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "refusing to seal to a key that is not the one pinned") -and -not (Test-Path (Join-Path $workDir "x.envelope"))) "seal-dek refuses an encapsulation key that is not the one pinned"
+    $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $signPub, "--to-fingerprint", $ekFp, "--expires-in", "15m", "--dek-stdin", "--out", (Join-Path $workDir "x.envelope"), "--sign-key", $signKey) -StdIn $dekBytes
+    Check ($r.ExitCode -eq 1) "seal-dek refuses a --to that is not an encapsulation key"
+    $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "15m", "--dek-stdin", "--out", (Join-Path $workDir "x.envelope"), "--sign-key", $signPub) -StdIn $dekBytes
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "--sign-key")) "seal-dek refuses a signing key file that is not 32 bytes"
+
+    $unsignedEnv = Join-Path $workDir "two.unsigned"
+    $msg = Join-Path $workDir "two.m"
+    $mu = Join-Path $workDir "two.mu"
+    $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "1h", "--dek-stdin", "--out", $unsignedEnv, "--unsigned", "--signer-public-key", $derPub, "--message-out", $msg, "--mu-out", $mu) -StdIn $dekBytes
+    Check (($r.ExitCode -eq 0) -and ($r.Out -match "attach-signature")) "seal-dek --unsigned writes the unsigned envelope, M and mu"
+    Check (((Get-Item $unsignedEnv).Length -eq 4292 + 3) -and ((Get-Item $mu).Length -eq 64) -and ((Get-Item $msg).Length -eq 26 + 4292 + 3)) "their sizes: the unsigned envelope, the label and it, and 64 bytes"
+
+    # ---- attach-signature: the vectors' signature completes their envelope. ----
+    $valid = $vectors.valid[0]
+    $vUnsigned = Join-Path $workDir "vector.unsigned"
+    $vSig = Join-Path $workDir "vector.sig"
+    [System.IO.File]::WriteAllBytes($vUnsigned, (From-Hex $valid.unsigned_envelope))
+    [System.IO.File]::WriteAllBytes($vSig, (From-Hex $valid.signature))
+    $vOut = Join-Path $workDir "vector.envelope"
+    $r = Run-Cli @("attach-signature", "--envelope", $vUnsigned, "--signature", $vSig, "--out", $vOut)
+    Check (($r.ExitCode -eq 0) -and (Same-Bytes ([System.IO.File]::ReadAllBytes($vOut)) (From-Hex $valid.envelope))) "attach-signature reproduces the vectors' envelope byte for byte"
+    $badSig = From-Hex $valid.signature
+    $badSig[100] = $badSig[100] -bxor 1
+    [System.IO.File]::WriteAllBytes($vSig, $badSig)
+    $vBad = Join-Path $workDir "vector-bad.envelope"
+    $r = Run-Cli @("attach-signature", "--envelope", $vUnsigned, "--signature", $vSig, "--out", $vBad)
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_SIGNATURE_INVALID") -and ($r.Err -match "non-empty context") -and -not (Test-Path $vBad)) "a signature that does not verify: exit 1, the usual causes, nothing written"
+
+    # ---- wrap's envelope refusals before the delivery directory. ----
+    $keyOut = Join-Path $workDir "never.key"
+    $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "other.service", "--dek-envelope-file", $env1)
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_WRONG_SERVICE") -and -not (Test-Path $keyOut)) "wrap: an envelope sealed for another service is ENVELOPE_WRONG_SERVICE"
+    $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "svc", "--dek-envelope-file", $unsignedEnv)
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED") -and -not (Test-Path $keyOut)) "wrap: an unsigned envelope is ENVELOPE_MALFORMED"
+    $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "com.company.orders", "--dek-envelope-stdin") -StdIn ([System.IO.File]::ReadAllBytes($env1) + [byte[]](0))
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED")) "wrap: an envelope on stdin with a byte too many is ENVELOPE_MALFORMED"
+    $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "svc", "--dek-envelope-file", (Join-Path $workDir "absent.envelope"))
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "failed to open --dek-envelope-file")) "wrap: a missing envelope file is reported as such"
+
+    # ===================== Part 2: elevated - the host flow =====================
+    if (-not $elevated) {
+        Write-Host "[SKIP] the host flow: not elevated (it provisions a KEK and sets machine policy)"
+        exit $(if ($failures -eq 0) { 0 } else { 1 })
+    }
+
+    $policyKey = "HKLM:\Software\Policies\HkdfGuard"
+    $pinKey = "$policyKey\PinnedSigners"
+    $names = "ClassicalMode", "KeyStoragePolicy", "DeliveryKeyDir", "RequireSignedDelivery"
+    $saved = @{}
+    if (-not (Test-Path $policyKey)) { New-Item -Path $policyKey -Force | Out-Null }
+    foreach ($name in $names) {
+        $item = Get-ItemProperty -Path $policyKey -Name $name -ErrorAction SilentlyContinue
+        $saved[$name] = if ($null -ne $item) { @{ Value = $item.$name; Kind = (Get-Item $policyKey).GetValueKind($name) } } else { $null }
+    }
+    $pinKeyExisted = Test-Path $pinKey
+    $tag = [Guid]::NewGuid().ToString("N").Substring(0, 8)
+    $service = "hkdfguardclidelivery$tag"
+    $deliveryDir = Join-Path $env:ProgramData "HkdfGuardDeliveryTest$tag"
+    $keyDir = Join-Path $env:ProgramData "HkdfGuardDeliveryTestKeys$tag"
+    $kekFp = $null
+    try {
+        Set-ItemProperty -Path $policyKey -Name ClassicalMode -Type DWord -Value 0
+        Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value 2
+        # The delivery directory as the installer makes it: SYSTEM and
+        # Administrators only, the state folder inside.
+        New-Item -ItemType Directory -Path (Join-Path $deliveryDir "state") -Force | Out-Null
+        & icacls.exe $deliveryDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+        New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
+        & icacls.exe $keyDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+        Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $deliveryDir
+
+        $r = Run-Cli @("provision", "-sn", $service)
+        if ($r.Out -match "fingerprint: ([0-9a-f]{64})") { $kekFp = $Matches[1] }
+        Check (($r.ExitCode -eq 0) -and $kekFp) "host: provision a version 2 KEK on the software key store"
+
+        $hostEk = Join-Path $workDir "host-real.ek"
+        $r = Run-Cli @("delivery-key", "create", "-sn", $service, "--public-key-out", $hostEk)
+        $dkFp = $r.Out.Trim()
+        Check (($r.ExitCode -eq 0) -and ($dkFp -match "^[0-9a-f]{64}$") -and ($r.Err -match "delivery key created") -and ((Get-Item $hostEk).Length -eq 1568)) "host: delivery-key create writes the public key and prints its fingerprint"
+        Check (Test-Path (Join-Path $deliveryDir "$service.dk")) "host: the key file is in the delivery directory"
+        $again = Join-Path $workDir "host-again.ek"
+        $r = Run-Cli @("delivery-key", "create", "-sn", $service, "--public-key-out", $again)
+        Check (($r.ExitCode -eq 0) -and ($r.Out.Trim() -eq $dkFp) -and ($r.Err -match "already exists")) "host: create again returns the same key"
+        $r = Run-Cli @("delivery-key", "show", "-sn", $service, "--stdout")
+        Check (($r.ExitCode -eq 0) -and (Same-Bytes ([Convert]::FromBase64String($r.Out.Trim())) ([System.IO.File]::ReadAllBytes($hostEk))) -and ($r.Err -match $dkFp)) "host: show --stdout prints the same key as base64, the fingerprint on stderr"
+
+        # An envelope from an unpinned signer is refused; pinned, accepted.
+        $sealed = Join-Path $workDir "host.envelope"
+        $r = Run-Cli @("seal-dek", "-sn", $service, "--to", $hostEk, "--to-fingerprint", $dkFp, "--expires-in", "10m", "--dek-stdin", "--out", $sealed, "--sign-key", $signKey) -StdIn $dekBytes
+        Check ($r.ExitCode -eq 0) "host: seal-dek to the host's delivery key"
+        $hostKey = Join-Path $keyDir "app.key"
+        $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed)
+        Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_SIGNER_UNTRUSTED") -and -not (Test-Path $hostKey)) "host: an envelope from a signer not pinned is refused, nothing written"
+        if (-not (Test-Path $pinKey)) { New-Item -Path $pinKey -Force | Out-Null }
+        New-ItemProperty -Path $pinKey -Name $service -PropertyType MultiString -Value @($signerFp) -Force | Out-Null
+        $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed)
+        Check (($r.ExitCode -eq 0) -and ($r.Out -match "wrapped key written") -and ($r.Out -match "delivered in envelope [0-9a-f]{32}, signed by $signerFp")) "host: pinned, the envelope is wrapped into the key file"
+        if ($r.ExitCode -ne 0) { Write-Host "    $($r.Err)" }
+        Check (Test-Path (Join-Path $deliveryDir "state\$service.state")) "host: the envelope is recorded in the replay state"
+        $r = Run-Cli @("wrap", "-kf", (Join-Path $keyDir "again.key"), "-sn", $service, "--dek-envelope-file", $sealed)
+        Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_REPLAYED")) "host: the same envelope again is ENVELOPE_REPLAYED"
+
+        # The plaintext path still works, until the policy refuses it.
+        $plainKey = Join-Path $keyDir "plain.key"
+        $r = Run-Cli @("wrap", "-kf", $plainKey, "-sn", $service, "--dek-stdin") -StdIn $dekBytes
+        Check ($r.ExitCode -eq 0) "host: a plaintext DEK still wraps when the policy allows it"
+        New-ItemProperty -Path $policyKey -Name RequireSignedDelivery -PropertyType MultiString -Value @($service) -Force | Out-Null
+        $refused = Join-Path $keyDir "refused.key"
+        $r = Run-Cli @("wrap", "-kf", $refused, "-sn", $service, "--dek-file", (Join-Path $workDir "no-such-dek-file"))
+        Check (($r.ExitCode -eq 1) -and ($r.Err -match "SIGNED_DELIVERY_REQUIRED") -and -not (Test-Path $refused)) "host: RequireSignedDelivery refuses a plaintext DEK before reading it"
+        Remove-ItemProperty -Path $policyKey -Name RequireSignedDelivery
+
+        # Rotation.
+        $rotated = Join-Path $workDir "host-rotated.ek"
+        $r = Run-Cli @("delivery-key", "rotate", "-sn", $service, "--public-key-out", $rotated)
+        $newFp = $r.Out.Trim()
+        Check (($r.ExitCode -eq 0) -and ($newFp -ne $dkFp) -and ($r.Err -match "previous key: $dkFp") -and ($r.Err -match "delivery-key retire")) "host: rotate makes a new key and names the retire command for the old one"
+        $r = Run-Cli @("delivery-key", "rotate", "-sn", $service, "--public-key-out", (Join-Path $workDir "x.ek"))
+        Check ($r.ExitCode -eq 1) "host: a second rotate before retire is refused"
+        $r = Run-Cli @("delivery-key", "retire", "-sn", $service, "-fp", $newFp)
+        Check ($r.ExitCode -eq 1) "host: retire refuses the current key"
+        $r = Run-Cli @("delivery-key", "retire", "-sn", $service, "-fp", $dkFp)
+        Check (($r.ExitCode -eq 0) -and -not (Test-Path (Join-Path $deliveryDir "$service.dk-prev"))) "host: retire removes the previous key"
+
+        # Retiring the KEK removes the delivery files.
+        $r = Run-Cli @("retire", "-sn", $service, "-fp", $kekFp)
+        Check ($r.ExitCode -eq 0) "host: retire the KEK"
+        Check (-not (Test-Path (Join-Path $deliveryDir "$service.dk")) -and -not (Test-Path (Join-Path $deliveryDir "state\$service.state"))) "host: and the service's delivery files go with it"
+        $kekFp = $null
+    } finally {
+        if ($kekFp) { Run-Cli @("retire", "-sn", $service, "-fp", $kekFp) | Out-Null }
+        foreach ($name in $names) {
+            if ($null -eq $saved[$name]) {
+                Remove-ItemProperty -Path $policyKey -Name $name -ErrorAction SilentlyContinue
+            } else {
+                New-ItemProperty -Path $policyKey -Name $name -PropertyType $saved[$name].Kind -Value $saved[$name].Value -Force | Out-Null
+            }
+        }
+        if ($pinKeyExisted) {
+            Remove-ItemProperty -Path $pinKey -Name $service -ErrorAction SilentlyContinue
+        } else {
+            Remove-Item -Path $pinKey -Recurse -ErrorAction SilentlyContinue
+        }
+        Remove-Item -Recurse -Force $deliveryDir, $keyDir -ErrorAction SilentlyContinue
+    }
+} finally {
+    Remove-Item -Recurse -Force $workDir -ErrorAction SilentlyContinue
+}
+
+if ($failures -eq 0) { Write-Host "All delivery CLI checks passed."; exit 0 }
+Write-Host "$failures delivery CLI check(s) failed."
+exit 1

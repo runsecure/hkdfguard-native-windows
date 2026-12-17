@@ -28,6 +28,7 @@ namespace hkdfguard {
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
         std::optional<std::string> g_test_tpm_unusable;
+        TestV2KekOpener g_test_kek_opener;
 #endif
 
         constexpr size_t kPrfLen = 32; // one HMAC-SHA-256 output
@@ -261,10 +262,11 @@ namespace hkdfguard {
                 std::memcpy(out, value.data(), kFingerprintLen);
             }
 
-            void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen],
-                             std::span<uint8_t, 32> out) override {
+            void LabeledKey(std::string_view label, const std::string &service, const uint8_t header[kHeaderLen],
+                            std::span<uint8_t, 32> out) override {
                 HKDFGUARD_REVEAL_PROBE(out.data(), out.size(), "K_wrap");
-                Prf(WrapBlock(1, service, header, kHeaderLen), out.data());
+                const std::vector<uint8_t> context = WrapContext(service, header, kHeaderLen);
+                Prf(Sp800108Block(1, label, context.data(), context.size()), out.data());
             }
 
         private:
@@ -313,10 +315,10 @@ namespace hkdfguard {
                 std::memcpy(out, value.data(), kFingerprintLen);
             }
 
-            void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen],
-                             std::span<uint8_t, 32> out) override {
+            void LabeledKey(std::string_view label, const std::string &service, const uint8_t header[kHeaderLen],
+                            std::span<uint8_t, 32> out) override {
                 HKDFGUARD_REVEAL_PROBE(out.data(), out.size(), "K_wrap");
-                KspDerive(key_.get(), kWrapLabel, WrapContext(service, header, kHeaderLen), out.data());
+                KspDerive(key_.get(), label, WrapContext(service, header, kHeaderLen), out.data());
             }
 
         private:
@@ -647,6 +649,11 @@ namespace hkdfguard {
     }
 
     std::unique_ptr<V2Kek> OpenV2KekForWrap(const std::wstring &service) {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        if (g_test_kek_opener) {
+            return g_test_kek_opener(service);
+        }
+#endif
         switch (RequirePolicy()) {
             case KeyStoragePolicy::RequireTpm:
                 return OpenTpmKekOrReport(service);
@@ -674,6 +681,15 @@ namespace hkdfguard {
     }
 
     std::unique_ptr<V2Kek> OpenV2KekForUnwrap(const std::wstring &service, uint8_t provider_type, uint32_t key_id) {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        if (g_test_kek_opener) {
+            if (key_id != kCurrentKeyId) {
+                throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "unrecognized key id");
+            }
+            (void)provider_type;
+            return g_test_kek_opener(service);
+        }
+#endif
         const KeyStoragePolicy policy = RequirePolicy();
         if (key_id != kCurrentKeyId) {
             throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "unrecognized key id");
@@ -766,6 +782,10 @@ namespace hkdfguard {
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
     void SetTestV2TpmUnusable(std::optional<std::string> reason) {
         g_test_tpm_unusable = std::move(reason);
+    }
+
+    void SetTestV2KekOpener(TestV2KekOpener opener) {
+        g_test_kek_opener = std::move(opener);
     }
 #endif
 } // namespace hkdfguard

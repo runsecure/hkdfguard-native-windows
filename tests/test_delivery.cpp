@@ -1,0 +1,1005 @@
+// test_delivery: envelope delivery of DEKs (docs/adr/0004-signed-ml-kem-dek-delivery.md,
+// docs/specs/dek-delivery-v1.md, docs/specs/dek-delivery-v1-windows.md).
+//
+// Compiles the library's own delivery sources with the test seams, as
+// hkdfguard.exe compiles them without. Needs CNG's ML-KEM-1024 and
+// ML-DSA-87 (Windows 11 24H2, Windows Server 2025): on an older host it
+// says so and checks only what needs neither. Needs no elevation and no
+// real KEK: the host procedure runs against a fake version 2 KEK
+// (SetTestV2KekOpener) in a folder under %TEMP%, under the developer
+// security model. Sections:
+//
+//   1. The vectors (spec section 12.2): every valid envelope parses to its
+//      fields; header, AAD, M, mu, the KDF input and K are reproduced; the
+//      signature verifies, and not under a non-empty context; seal-dek
+//      reproduces the unsigned envelope byte for byte (with the vectors'
+//      encapsulation and random bytes substituted), and attach-signature
+//      the envelope; the delivery key's seed derives its ek and
+//      decapsulates the shared secret; the signer's seed, raw and DER
+//      public keys and fingerprint agree. Every invalid envelope that the
+//      parser must refuse is refused.
+//   2. Pure rules: the delivery policy's validation, and replay acceptance.
+//   3. The host procedure (section 7.1) against each vector: every refusal
+//      is the vector's reason code, writes one 2012 record, and - before
+//      step 8 - never touches the KEK; every valid envelope wraps a payload
+//      that unwraps to the DEK, is recorded on Commit (1015), and is
+//      REPLAYED the second time; an uncommitted delivery records nothing;
+//      step 8's secrets mapping is gone afterwards.
+//   4. The delivery key's lifecycle: create (idempotent), show, rotate (and
+//      the second rotate refused), retire (the current key refused), and
+//      the clean-up retire does.
+//   5. The plaintext refusal (RequireSignedDelivery, event 2013), and
+//      DELIVERY_UNSUPPORTED.
+
+#include "../include/hkdfguard.h"
+#include "delivery_crypto.h"
+#include "delivery_format.h"
+#include "delivery_host.h"
+#include "delivery_policy.h"
+#include "delivery_seal.h"
+#include "delivery_store.h"
+#include "event_log.h"
+#include "hkdf_errors.h"
+#include "kek_v2.h"
+#include "policy.h"
+#include "reveal_core.h"
+#include "reveal_staging.h"
+#include "sp800_108.h"
+#include "wire_format.h"
+
+#include "delivery_vectors.h"
+#include "test_support.h"
+
+#include <windows.h>
+#include <bcrypt.h>
+#include <sddl.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <functional>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "bcrypt.lib")
+
+namespace {
+    namespace d = hkdfguard::delivery;
+    namespace v = delivery_vectors;
+
+    int g_failures = 0;
+
+    void Check(bool condition, const std::string &what) {
+        if (condition) {
+            std::printf("  ok    %s\n", what.c_str());
+        } else {
+            std::printf("  FAIL  %s\n", what.c_str());
+            ++g_failures;
+        }
+    }
+
+    std::vector<uint8_t> Hex(const char *text) {
+        const size_t len = std::strlen(text);
+        std::optional<std::vector<uint8_t>> bytes = d::ParseHexAny(std::string_view(text, len), len / 2);
+        if (!bytes) throw std::runtime_error(std::string("bad hex in the vectors: ") + std::string(text, 16));
+        return *bytes;
+    }
+
+    template <size_t N>
+    std::array<uint8_t, N> HexArray(const char *text) {
+        const std::vector<uint8_t> bytes = Hex(text);
+        if (bytes.size() != N) throw std::runtime_error("a vector field has the wrong length");
+        std::array<uint8_t, N> out{};
+        std::copy(bytes.begin(), bytes.end(), out.begin());
+        return out;
+    }
+
+    template <typename A, typename B>
+    bool Same(const A &a, const B &b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+    }
+
+    std::string Code(int code) {
+        return " (got " + std::to_string(code) + ")";
+    }
+
+    // The reason code a vector names, without the HKDFGUARD_ERR_ prefix.
+    int ReasonCode(const std::string &name) {
+        static const std::map<std::string, int> kCodes = {
+            {"DELIVERY_UNSUPPORTED", HKDFGUARD_ERR_DELIVERY_UNSUPPORTED},
+            {"DELIVERY_KEY_NOT_FOUND", HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND},
+            {"ENVELOPE_MALFORMED", HKDFGUARD_ERR_ENVELOPE_MALFORMED},
+            {"ENVELOPE_WRONG_SERVICE", HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE},
+            {"ENVELOPE_WRONG_DELIVERY_KEY", HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY},
+            {"ENVELOPE_SIGNER_UNTRUSTED", HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED},
+            {"ENVELOPE_SIGNATURE_INVALID", HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID},
+            {"ENVELOPE_EXPIRED", HKDFGUARD_ERR_ENVELOPE_EXPIRED},
+            {"ENVELOPE_REPLAYED", HKDFGUARD_ERR_ENVELOPE_REPLAYED},
+            {"ENVELOPE_AUTH_FAILED", HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED},
+        };
+        const auto it = kCodes.find(name);
+        if (it == kCodes.end()) throw std::runtime_error("unknown reason in the vectors: " + name);
+        return it->second;
+    }
+
+    // Runs `body`, returning the HkdfGuardError code it throws, or OK.
+    template <typename F>
+    int CodeOf(F &&body) {
+        try {
+            body();
+            return HKDFGUARD_OK;
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            return e.code();
+        }
+    }
+
+    // A Staging on the heap: the CNG key blobs ML-KEM and ML-DSA stage are
+    // too large for this test's stack frames.
+    class HeapStaging {
+    public:
+        explicit HeapStaging(size_t size) : memory_(size), staging_(std::span<uint8_t>(memory_)) {}
+        hkdfguard::Staging &get() { return staging_; }
+
+    private:
+        std::vector<uint8_t> memory_;
+        hkdfguard::Staging staging_;
+    };
+
+    // ---- A fake version 2 KEK -------------------------------------------
+
+    // HMAC-SHA-256 under a fixed key over the SP 800-108 block the real
+    // providers' PRF takes - enough to tell labels, services and headers
+    // apart, and to count how often the "provider" was asked.
+    std::atomic<int> g_kek_calls{0};
+    std::atomic<int> g_kek_opens{0};
+
+    void HmacSha256(std::span<const uint8_t> key, std::span<const uint8_t> data, uint8_t out[32]) {
+        if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_HMAC_SHA256_ALG_HANDLE, const_cast<PUCHAR>(key.data()),
+                                       static_cast<ULONG>(key.size()), const_cast<PUCHAR>(data.data()),
+                                       static_cast<ULONG>(data.size()), out, 32))) {
+            throw std::runtime_error("BCryptHash(HMAC-SHA-256) failed");
+        }
+    }
+
+    class FakeKek final : public hkdfguard::V2Kek {
+    public:
+        explicit FakeKek(uint8_t key_byte)
+            : V2Kek(hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId) {
+            key_.fill(key_byte);
+        }
+
+        void Fingerprint(uint8_t out[hkdfguard::kFingerprintLen]) override {
+            const char label[] = "fake kek fingerprint";
+            HmacSha256(key_, std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(label), sizeof(label)), out);
+        }
+
+        void LabeledKey(std::string_view label, const std::string &service, const uint8_t header[hkdfguard::kHeaderLen],
+                        std::span<uint8_t, 32> out) override {
+            ++g_kek_calls;
+            std::vector<uint8_t> block(label.begin(), label.end());
+            block.push_back(0);
+            block.insert(block.end(), service.begin(), service.end());
+            block.push_back(0);
+            block.insert(block.end(), header, header + hkdfguard::kHeaderLen);
+            HmacSha256(key_, block, out.data());
+        }
+
+    private:
+        std::array<uint8_t, 32> key_{};
+    };
+
+    void UseFakeKek(uint8_t key_byte = 0x5A) {
+        hkdfguard::SetTestV2KekOpener([key_byte](const std::wstring &) {
+            ++g_kek_opens;
+            return std::make_unique<FakeKek>(key_byte);
+        });
+    }
+
+    // ---- Files ----------------------------------------------------------
+
+    std::wstring TestDirectory(const wchar_t *tag) {
+        wchar_t temp[MAX_PATH + 1] = {};
+        GetTempPathW(MAX_PATH + 1, temp);
+        wchar_t temp_long[MAX_PATH + 1] = {};
+        const DWORD long_len = GetLongPathNameW(temp, temp_long, MAX_PATH + 1);
+        std::wstring dir = std::wstring(long_len > 0 && long_len <= MAX_PATH ? temp_long : temp) + tag +
+                           std::to_wstring(GetCurrentProcessId());
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir;
+    }
+
+    void RemoveTree(const std::wstring &dir) {
+        WIN32_FIND_DATAW found{};
+        HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &found);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                const std::wstring name = found.cFileName;
+                if (name == L"." || name == L"..") continue;
+                const std::wstring full = dir + L"\\" + name;
+                if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    RemoveTree(full);
+                } else {
+                    SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
+                    DeleteFileW(full.c_str());
+                }
+            } while (FindNextFileW(h, &found));
+            FindClose(h);
+        }
+        RemoveDirectoryW(dir.c_str());
+    }
+
+    bool WriteBytes(const std::wstring &path, std::span<const uint8_t> bytes) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        const bool ok = WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+                        written == bytes.size();
+        CloseHandle(h);
+        return ok;
+    }
+
+    std::optional<std::vector<uint8_t>> ReadBytes(const std::wstring &path) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+        std::vector<uint8_t> bytes(1 << 16);
+        DWORD got = 0;
+        const bool ok = ReadFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &got, nullptr);
+        CloseHandle(h);
+        if (!ok) return std::nullopt;
+        bytes.resize(got);
+        return bytes;
+    }
+
+    bool Exists(const std::wstring &path) {
+        return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+
+    std::wstring Wide(const std::string &s) {
+        return std::wstring(s.begin(), s.end()); // service names are ASCII
+    }
+
+    // ---- Events ---------------------------------------------------------
+
+    std::vector<hkdfguard::CapturedEvent> TakeEvents() {
+        std::vector<hkdfguard::CapturedEvent> events = hkdfguard::TestCapturedEvents();
+        hkdfguard::SetTestEventCapture(true);
+        return events;
+    }
+
+    size_t CountId(const std::vector<hkdfguard::CapturedEvent> &events, unsigned long id) {
+        size_t n = 0;
+        for (const auto &e : events) n += (e.id & 0xFFFF) == id ? 1 : 0;
+        return n;
+    }
+
+    const hkdfguard::CapturedEvent *FindId(const std::vector<hkdfguard::CapturedEvent> &events, unsigned long id) {
+        for (const auto &e : events) {
+            if ((e.id & 0xFFFF) == id) return &e;
+        }
+        return nullptr;
+    }
+
+    bool Contains(const std::wstring &text, const std::string &needle) {
+        return text.find(Wide(needle)) != std::wstring::npos;
+    }
+
+    // ==== 1. The vectors =================================================
+
+    void ValidVectorChecks(const v::Valid &vec, bool supported) {
+        const auto ek = HexArray<d::kEkLen>(v::kDeliveryEkHex);
+        const auto signer_pub = HexArray<d::kSignerPubkeyLen>(v::kSignerPublicKeyHex);
+        const std::string n = std::string("[") + vec.name + "] ";
+        const std::vector<uint8_t> envelope = Hex(vec.envelope_hex);
+        const std::vector<uint8_t> unsigned_envelope = Hex(vec.unsigned_envelope_hex);
+        std::string why;
+        const std::optional<d::Envelope> parsed = d::ParseEnvelope(envelope, why);
+        Check(parsed.has_value(), n + "the envelope parses" + (why.empty() ? "" : ": " + why));
+        if (!parsed) return;
+        Check(parsed->service() == vec.service, n + "service");
+        Check(Same(parsed->envelope_id(), Hex(vec.envelope_id_hex)), n + "envelope_id");
+        Check(parsed->created_at() == vec.created_at && parsed->expires_at() == vec.expires_at, n + "the times");
+        Check(Same(parsed->delivery_key_id(), Hex(v::kDeliveryKeyIdHex)), n + "delivery_key_id");
+        Check(Same(parsed->signer_pubkey(), signer_pub), n + "signer_pubkey");
+        Check(Same(parsed->nonce(), Hex(vec.nonce_hex)), n + "nonce");
+        Check(Same(parsed->header(), Hex(vec.header_hex)), n + "header");
+        Check(Same(parsed->aad(), Hex(vec.aad_hex)), n + "AAD");
+        Check(Same(parsed->unsigned_bytes(), unsigned_envelope), n + "the unsigned envelope");
+        Check(Same(parsed->signature(), Hex(vec.signature_hex)), n + "signature");
+        const std::optional<d::Envelope> parsed_unsigned = d::ParseUnsignedEnvelope(unsigned_envelope, why);
+        Check(parsed_unsigned.has_value() && !parsed_unsigned->is_signed(), n + "the unsigned envelope parses unsigned");
+        Check(!d::ParseUnsignedEnvelope(envelope, why), n + "the signed envelope is not an unsigned one");
+
+        const std::vector<uint8_t> message = d::BuildMessage(unsigned_envelope);
+        Check(Same(message, Hex(vec.message_hex)), n + "M");
+        Check(Same(d::MessageOf(unsigned_envelope), message), n + "MessageOf is M");
+        Check(Same(d::ComputeMu(signer_pub, message), Hex(vec.mu_hex)), n + "mu");
+        Check(Same(d::MuOf(unsigned_envelope), Hex(vec.mu_hex)), n + "MuOf is mu");
+        const std::array<uint8_t, 32> header_hash = d::Sha256(parsed->header());
+        Check(Same(d::EnvelopeKdfInput(header_hash), Hex(vec.kdf_input_hex)), n + "the KDF input");
+
+        HeapStaging staging(1024);
+        std::array<uint8_t, 32> key{};
+        const auto ss = HexArray<d::kSharedSecretLen>(vec.shared_secret_hex);
+        d::DeriveEnvelopeKey(ss, parsed->header(), staging.get(), key);
+        Check(Same(key, Hex(vec.key_hex)), n + "K");
+
+        if (!supported) return;
+        Check(d::VerifySignature(signer_pub, message, parsed->signature()), n + "the signature verifies over M");
+        const uint8_t context[] = {'x'};
+        Check(!d::VerifySignatureWithContext(signer_pub, message, context, parsed->signature()),
+              n + "and not with a non-empty context");
+
+        // seal-dek, with the vectors' encapsulation and random bytes.
+        const std::span<const uint8_t> header = parsed->header();
+        d::TestEncapsulation fixed{};
+        std::copy(header.end() - d::kKemCiphertextLen, header.end(), fixed.ciphertext.begin());
+        fixed.shared_secret = ss;
+        d::SetTestEncapsulation(fixed);
+        d::TestSealRandom random{};
+        random.envelope_id = HexArray<d::kEnvelopeIdLen>(vec.envelope_id_hex);
+        random.nonce = HexArray<d::kEnvelopeNonceLen>(vec.nonce_hex);
+        d::SetTestSealRandom(random);
+        d::SealRequest request;
+        request.service = vec.service;
+        request.encapsulation_key = ek;
+        request.signer_pubkey = signer_pub;
+        request.created_at = vec.created_at;
+        request.expires_at = vec.expires_at;
+        const auto dek = HexArray<d::kDekLen>(v::kDekHex);
+        const std::vector<uint8_t> sealed = d::SealUnsigned(request, dek);
+        d::SetTestEncapsulation(std::nullopt);
+        d::SetTestSealRandom(std::nullopt);
+        Check(Same(sealed, unsigned_envelope), n + "seal-dek reproduces the unsigned envelope byte for byte");
+
+        const std::vector<uint8_t> attached = d::AttachSignature(unsigned_envelope, Hex(vec.signature_hex));
+        Check(Same(attached, envelope), n + "attach-signature reproduces the envelope");
+        std::vector<uint8_t> bad_signature = Hex(vec.signature_hex);
+        bad_signature[0] ^= 1;
+        Check(CodeOf([&] { d::AttachSignature(unsigned_envelope, bad_signature); }) ==
+                  HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID,
+              n + "attach-signature refuses a signature that does not verify");
+
+        const auto seed = HexArray<d::kSignerSeedLen>(v::kSignerSeedHex);
+        const std::vector<uint8_t> signed_here = d::SignEnvelope(unsigned_envelope, seed);
+        const std::optional<d::Envelope> reparsed = d::ParseEnvelope(signed_here, why);
+        Check(reparsed && Same(reparsed->unsigned_bytes(), unsigned_envelope) &&
+                  d::VerifySignature(signer_pub, message, reparsed->signature()),
+              n + "SignEnvelope signs M with the signer's seed");
+        const auto other_seed = HexArray<d::kSignerSeedLen>(v::kOtherSignerSeedHex);
+        Check(CodeOf([&] { d::SignEnvelope(unsigned_envelope, other_seed); }) == HKDFGUARD_ERR_INVALID_ARGUMENT,
+              n + "SignEnvelope refuses a seed that is not the envelope's signer");
+    }
+
+    void KeyChecks() {
+        const auto ek = HexArray<d::kEkLen>(v::kDeliveryEkHex);
+        const auto signer_pub = HexArray<d::kSignerPubkeyLen>(v::kSignerPublicKeyHex);
+        const auto seed = HexArray<d::kSignerSeedLen>(v::kSignerSeedHex);
+        Check(Same(d::SignerPubkeyOf(seed), signer_pub), "the signer's seed derives its public key");
+        const auto kem_seed = HexArray<d::kKemSeedLen>(v::kDeliverySeedHex);
+        HeapStaging staging(16384);
+        std::array<uint8_t, d::kEkLen> derived{};
+        d::EkFromSeed(kem_seed, staging.get(), derived);
+        Check(Same(derived, ek), "the delivery key's seed derives its ek");
+        Check(d::EncapsulationKeyIsValid(ek), "the vectors' ek passes the encapsulation key check");
+        std::array<uint8_t, d::kEkLen> bad_ek = ek;
+        std::fill(bad_ek.begin(), bad_ek.begin() + 384, 0xFF);
+        Check(!d::EncapsulationKeyIsValid(bad_ek), "an ek with out-of-range coefficients fails it");
+        const v::Valid &first = v::kValid[0];
+        const std::vector<uint8_t> header = Hex(first.header_hex);
+        std::array<uint8_t, d::kKemCiphertextLen> ct{};
+        std::copy(header.end() - d::kKemCiphertextLen, header.end(), ct.begin());
+        std::array<uint8_t, d::kSharedSecretLen> ss{};
+        const bool decapsulated = d::DecapsulateWithSeed(kem_seed, ek, ct, staging.get(), ss);
+        Check(decapsulated && Same(ss, Hex(first.shared_secret_hex)), "the seed decapsulates the vectors' shared secret");
+        std::array<uint8_t, d::kEkLen> other_ek = ek;
+        other_ek[d::kEkLen - 1] ^= 1;
+        Check(!d::DecapsulateWithSeed(kem_seed, other_ek, ct, staging.get(), ss),
+              "decapsulation refuses a seed whose ek is not the one expected");
+
+        std::array<uint8_t, d::kSignerSeedLen> made{};
+        std::array<uint8_t, d::kSignerPubkeyLen> made_pub{};
+        d::MakeSignerKey(made, made_pub);
+        Check(Same(d::SignerPubkeyOf(made), made_pub), "signer-key create: the seed derives the public key written");
+    }
+
+    void VectorChecks(bool supported) {
+        std::printf("1. The vectors\n");
+        const auto ek = HexArray<d::kEkLen>(v::kDeliveryEkHex);
+        const auto signer_pub = HexArray<d::kSignerPubkeyLen>(v::kSignerPublicKeyHex);
+
+        Check(Same(d::Sha256(ek), Hex(v::kDeliveryKeyIdHex)), "the delivery key's ID is SHA-256 of its ek");
+        Check(Same(d::Sha256(signer_pub), Hex(v::kSignerFingerprintHex)), "the signer's fingerprint is SHA-256 of its key");
+        const std::optional<std::array<uint8_t, d::kSignerPubkeyLen>> from_der =
+            d::SignerPubkeyFromFile(Hex(v::kSignerPublicKeyDerHex));
+        Check(from_der && Same(*from_der, signer_pub), "a DER SubjectPublicKeyInfo signer key reads as the raw key");
+        Check(d::SignerPubkeyFromFile(signer_pub).has_value(), "a raw signer key reads as itself");
+        std::vector<uint8_t> bad_der = Hex(v::kSignerPublicKeyDerHex);
+        bad_der[8] ^= 1;
+        Check(!d::SignerPubkeyFromFile(bad_der), "a DER key with another algorithm's prefix is refused");
+        bad_der.pop_back();
+        Check(!d::SignerPubkeyFromFile(bad_der), "a signer key of any other length is refused");
+
+        for (const v::Valid &vec : v::kValid) {
+            ValidVectorChecks(vec, supported);
+        }
+
+        if (supported) {
+            KeyChecks();
+        }
+
+        size_t malformed = 0;
+        size_t refused = 0;
+        for (const v::Invalid &vec : v::kInvalid) {
+            if (std::string(vec.reason) != "ENVELOPE_MALFORMED") continue;
+            ++malformed;
+            std::string why;
+            const std::vector<uint8_t> envelope = Hex(vec.envelope_hex);
+            if (!d::ParseEnvelope(envelope, why)) {
+                ++refused;
+            } else {
+                Check(false, std::string("[") + vec.name + "] the parser refuses it");
+            }
+        }
+        Check(malformed > 0 && refused == malformed,
+              "the parser refuses all " + std::to_string(malformed) + " malformed envelopes");
+    }
+
+    // ==== 2. Pure rules ==================================================
+
+    void PolicyChecks() {
+        std::printf("2. The delivery policy and replay acceptance\n");
+        using RV = d::RegistryValue;
+        const d::DeliveryCapability can{};
+        const d::DeliveryCapability cannot{false, "no ML-KEM here"};
+        const std::wstring def = L"C:\\Program Files\\HkdfGuard\\Delivery";
+        auto code = [&](const d::DeliveryPolicyValues &values, const d::DeliveryCapability &cap = d::DeliveryCapability{}) {
+            return CodeOf([&] { d::ValidateDeliveryPolicy(values, cap, def); });
+        };
+
+        d::DeliveryPolicyValues values;
+        const d::DeliveryPolicy defaults = d::ValidateDeliveryPolicy(values, can, def);
+        Check(defaults.key_dir == def && defaults.max_envelope_lifetime_seconds == 3600 &&
+                  defaults.clock_skew_seconds == 300 && !defaults.RequiresSignedDelivery("svc") &&
+                  defaults.PinnedSigners("svc").empty(),
+              "no policy: the defaults, and nothing required or pinned");
+        Check(code(values, cannot) == HKDFGUARD_OK, "no policy is valid on a host that can't deliver envelopes");
+
+        auto with = [&](auto set) {
+            d::DeliveryPolicyValues changed;
+            set(changed);
+            return code(changed);
+        };
+        Check(with([](auto &x) { x.max_envelope_lifetime_seconds = RV::Dword(59); }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "DeliveryMaxEnvelopeLifetimeSeconds 59 is invalid");
+        Check(with([](auto &x) { x.max_envelope_lifetime_seconds = RV::Dword(86401); }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "DeliveryMaxEnvelopeLifetimeSeconds 86401 is invalid");
+        Check(with([](auto &x) { x.max_envelope_lifetime_seconds = RV::Dword(60); }) == HKDFGUARD_OK,
+              "DeliveryMaxEnvelopeLifetimeSeconds 60 is valid");
+        Check(with([](auto &x) { x.max_envelope_lifetime_seconds = RV::String(L"600"); }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "a lifetime that is not a REG_DWORD is invalid");
+        Check(with([](auto &x) { x.clock_skew_seconds = RV::Dword(3601); }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "DeliveryClockSkewSeconds 3601 is invalid");
+        Check(with([](auto &x) { x.clock_skew_seconds = RV::Dword(0); }) == HKDFGUARD_OK,
+              "DeliveryClockSkewSeconds 0 is valid");
+        Check(with([](auto &x) { x.key_dir = RV::String(L"relative\\dir"); }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "a relative DeliveryKeyDir is invalid");
+        Check(with([](auto &x) { x.key_dir = RV::String(L"\\\\server\\share\\dir"); }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "a UNC DeliveryKeyDir is invalid");
+        Check(with([](auto &x) { x.key_dir = RV::String(L"D:\\Keys\\..\\Delivery"); }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "a DeliveryKeyDir that is not in canonical form is invalid");
+        Check(with([](auto &x) { x.key_dir = RV::String(L"D:\\Keys\\Delivery"); }) == HKDFGUARD_OK,
+              "an absolute DeliveryKeyDir is valid");
+        Check(with([](auto &x) { x.policy_key_unreadable = true; }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "a policy key that can't be read is invalid");
+
+        Check(with([](auto &x) { x.require_signed_delivery = RV::Dword(2); }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "RequireSignedDelivery 2 is invalid");
+        const std::wstring fp = Wide(v::kSignerFingerprintHex);
+        const std::wstring other = Wide(v::kOtherSignerFingerprintHex);
+        d::DeliveryPolicyValues all;
+        all.require_signed_delivery = RV::Dword(1);
+        Check(code(all) == HKDFGUARD_ERR_POLICY_INVALID,
+              "RequireSignedDelivery 1 with no signer pinned anywhere is invalid: no DEK could arrive");
+        all.pinned_signers.emplace_back(L"svc", RV::MultiString({fp}));
+        const d::DeliveryPolicy all_policy = d::ValidateDeliveryPolicy(all, can, def);
+        Check(all_policy.RequiresSignedDelivery("any.service"), "RequireSignedDelivery 1 covers every service");
+        Check(code(all, cannot) == HKDFGUARD_ERR_POLICY_INVALID,
+              "RequireSignedDelivery on a host that can't deliver envelopes is invalid (rule 6)");
+        d::DeliveryPolicyValues some;
+        some.require_signed_delivery = RV::MultiString({L"Com.Company.Orders", L"b"});
+        some.pinned_signers.emplace_back(L"com.company.orders", RV::MultiString({fp}));
+        Check(code(some) == HKDFGUARD_ERR_POLICY_INVALID,
+              "RequireSignedDelivery listing a service with no pinned signer is invalid");
+        some.pinned_signers.emplace_back(L"b", RV::MultiString({other}));
+        const d::DeliveryPolicy some_policy = d::ValidateDeliveryPolicy(some, can, def);
+        Check(some_policy.RequiresSignedDelivery("com.company.orders") && some_policy.RequiresSignedDelivery("b") &&
+                  !some_policy.RequiresSignedDelivery("c"),
+              "RequireSignedDelivery as a list covers its services, normalized, and no other");
+        Check(with([](auto &x) { x.require_signed_delivery = RV::MultiString({L"bad..name"}); }) ==
+                  HKDFGUARD_ERR_POLICY_INVALID,
+              "RequireSignedDelivery listing an invalid service name is invalid");
+
+        d::DeliveryPolicyValues pinned;
+        pinned.pinned_signers.emplace_back(L"Com.Company.Orders", RV::MultiString({fp, other}));
+        const d::DeliveryPolicy pinned_policy = d::ValidateDeliveryPolicy(pinned, can, def);
+        Check(pinned_policy.PinnedSigners("com.company.orders").size() == 2 &&
+                  pinned_policy.PinnedSigners("other").empty(),
+              "PinnedSigners: two fingerprints for the service, by its normalized name");
+        Check(with([&](auto &x) { x.pinned_signers.emplace_back(L"svc", RV::MultiString({fp.substr(1)})); }) ==
+                  HKDFGUARD_ERR_POLICY_INVALID,
+              "a pinned fingerprint of 63 hex characters is invalid");
+        Check(with([&](auto &x) { x.pinned_signers.emplace_back(L"svc", RV::String(fp)); }) ==
+                  HKDFGUARD_ERR_POLICY_INVALID,
+              "pinned signers that are not a REG_MULTI_SZ are invalid");
+        Check(with([&](auto &x) {
+                  x.pinned_signers.emplace_back(L"svc", RV::MultiString(std::vector<std::wstring>(17, fp)));
+              }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "17 pinned signers for one service are invalid");
+        Check(with([&](auto &x) { x.pinned_signers.emplace_back(L"svc", RV::MultiString({})); }) ==
+                  HKDFGUARD_ERR_POLICY_INVALID,
+              "no pinned signers in a service's value is invalid");
+        Check(with([&](auto &x) { x.pinned_signers.emplace_back(L".svc", RV::MultiString({fp})); }) ==
+                  HKDFGUARD_ERR_POLICY_INVALID,
+              "pinned signers under an invalid service name are invalid");
+        Check(with([&](auto &x) { x.pinned_signers_unreadable = true; }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "a PinnedSigners key that can't be read is invalid");
+
+        // Replay acceptance (section 6).
+        std::array<uint8_t, d::kEnvelopeIdLen> id1{};
+        id1.fill(1);
+        std::array<uint8_t, d::kEnvelopeIdLen> id2{};
+        id2.fill(2);
+        d::ReplayState next;
+        Check(d::AcceptEnvelope(std::nullopt, 1000, id1, 1100, next) == d::ReplayRefusal::None && next.floor == 1000 &&
+                  next.entries.size() == 1,
+              "replay: the first envelope is accepted, and the floor rises to its created_at");
+        const d::ReplayState first = next;
+        Check(d::AcceptEnvelope(first, 1000, id1, 1100, next) == d::ReplayRefusal::AlreadyAccepted,
+              "replay: the same envelope again is AlreadyAccepted");
+        Check(d::AcceptEnvelope(first, 999, id2, 1100, next) == d::ReplayRefusal::BeforeTheFloor,
+              "replay: an envelope older than the floor is BeforeTheFloor");
+        Check(d::AcceptEnvelope(first, 1000, id2, 1100, next) == d::ReplayRefusal::None && next.entries.size() == 2,
+              "replay: another envelope at the floor is accepted");
+        Check(d::AcceptEnvelope(std::nullopt, 5000, id1, 1100, next) == d::ReplayRefusal::None && next.floor == 1100,
+              "replay: a created_at ahead of the clock raises the floor only to now");
+        d::ReplayState full;
+        for (size_t i = 0; i < d::kMaxStateEntries; ++i) {
+            d::StateEntry e;
+            e.created_at = 2000;
+            e.envelope_id.fill(0);
+            e.envelope_id[0] = static_cast<uint8_t>(i);
+            e.envelope_id[1] = 0xEE;
+            full.entries.push_back(e);
+        }
+        full.floor = 2000;
+        Check(d::AcceptEnvelope(full, 2000, id1, 2100, next) == d::ReplayRefusal::Full,
+              "replay: a 256th envelope at the floor is Full");
+        Check(d::AcceptEnvelope(full, 2001, id1, 2100, next) == d::ReplayRefusal::None && next.entries.size() <= 255,
+              "replay: a newer envelope prunes the entries below the new floor");
+
+        std::string why;
+        const std::vector<uint8_t> state_bytes = d::SerializeState(first);
+        const std::optional<d::ReplayState> state_back = d::ParseState(state_bytes, why);
+        Check(state_back && *state_back == first, "the state file round-trips");
+        std::vector<uint8_t> bad_state = state_bytes;
+        bad_state.push_back(0);
+        Check(!d::ParseState(bad_state, why), "a state file with a trailing byte is malformed");
+    }
+
+    // ==== 3. The host procedure ==========================================
+
+    struct HostFixture {
+        std::wstring dir;
+
+        HostFixture() {
+            dir = TestDirectory(L"hkdfguard-delivery-");
+            CreateDirectoryW((dir + L"\\state").c_str(), nullptr);
+            hkdfguard::SetTestSecurityModelOverride(hkdfguard::SecurityModel::Developer);
+            hkdfguard::SetTestPayloadVersionOverride(hkdfguard::PayloadVersionPolicy::Version2);
+            hkdfguard::SetTestSetupMinDelayMsOverride(0);
+            d::SetTestLockWait(std::chrono::milliseconds(2000));
+            d::SetTestNow(v::kHostNow);
+            UseFakeKek();
+            Policy();
+        }
+        ~HostFixture() {
+            hkdfguard::SetTestV2KekOpener(nullptr);
+            d::SetTestNow(std::nullopt);
+            d::SetTestDeliveryPolicyValues(std::nullopt);
+            d::SetTestLockWait(std::nullopt);
+            hkdfguard::SetTestSetupMinDelayMsOverride(std::nullopt);
+            hkdfguard::SetTestPayloadVersionOverride(std::nullopt);
+            hkdfguard::SetTestSecurityModelOverride(std::nullopt);
+            RemoveTree(dir);
+        }
+        HostFixture(const HostFixture &) = delete;
+        HostFixture &operator=(const HostFixture &) = delete;
+        HostFixture(HostFixture &&) = delete;
+        HostFixture &operator=(HostFixture &&) = delete;
+
+        // The vectors' host: their lifetime and skew, the signer pinned
+        // for each of their services; plus whatever `extra` adds.
+        void Policy(const std::function<void(d::DeliveryPolicyValues &)> &extra = {}) const {
+            using RV = d::RegistryValue;
+            d::DeliveryPolicyValues values;
+            values.key_dir = RV::String(dir);
+            values.max_envelope_lifetime_seconds = RV::Dword(v::kHostMaxLifetimeSeconds);
+            values.clock_skew_seconds = RV::Dword(v::kHostClockSkewSeconds);
+            const std::wstring fp = Wide(v::kSignerFingerprintHex);
+            for (const v::Valid &vec : v::kValid) {
+                values.pinned_signers.emplace_back(Wide(vec.service), RV::MultiString({fp}));
+            }
+            values.pinned_signers.emplace_back(L"life.svc", RV::MultiString({fp}));
+            if (extra) extra(values);
+            d::SetTestDeliveryPolicyValues(values);
+        }
+
+        std::wstring KeyFile(const std::string &service, bool previous = false) const {
+            return dir + L"\\" + Wide(service) + (previous ? L".dk-prev" : L".dk");
+        }
+
+        // The vectors' delivery key, installed for `service`: its seed
+        // sealed under the (fake) KEK, as create would.
+        bool InstallVectorKey(const std::string &service) const {
+            d::DeliveryKeyFile file;
+            file.created_at = v::kHostNow - 86400;
+            file.ek = HexArray<d::kEkLen>(v::kDeliveryEkHex);
+            const auto seed = HexArray<d::kKemSeedLen>(v::kDeliverySeedHex);
+            d::SealSeed(service, seed, file.wrapped_seed);
+            return WriteBytes(KeyFile(service), d::SerializeKeyFile(file));
+        }
+    };
+
+    // Unwraps `payload` as the DLL would (with the fake KEK in place).
+    bool UnwrapsTo(const std::string &service, std::span<const uint8_t> payload, std::span<const uint8_t> dek) {
+        HeapStaging staging(4096);
+        std::array<uint8_t, HKDFGUARD_DEK_LEN> out{};
+        try {
+            hkdfguard::UnwrapCore(service, payload, staging.get(), out);
+        } catch (const hkdfguard::HkdfGuardError &) {
+            return false;
+        }
+        const bool same = Same(out, dek);
+        SecureZeroMemory(out.data(), out.size());
+        return same;
+    }
+
+    void HostChecks() {
+        std::printf("3. The host procedure (spec section 7.1)\n");
+        HostFixture fx;
+        bool installed = true;
+        for (const v::Valid &vec : v::kValid) installed = fx.InstallVectorKey(vec.service) && installed;
+        Check(installed, "setup: the vectors' delivery key is installed for each service");
+        TakeEvents();
+
+        const auto dek = HexArray<d::kDekLen>(v::kDekHex);
+        std::array<uint8_t, hkdfguard::kTotalLen> payload{};
+
+        // Every invalid vector is refused with its reason, before any
+        // envelope is accepted (so the replay floor is still unset).
+        for (const v::Invalid &vec : v::kInvalid) {
+            const std::string n = std::string("[") + vec.name + "] ";
+            const int expected = ReasonCode(vec.reason);
+            const std::vector<uint8_t> envelope = Hex(vec.envelope_hex);
+            const int before = g_kek_calls.load();
+            payload.fill(0xCC);
+            const int got = CodeOf([&] { d::WrapFromEnvelope(vec.service, envelope, payload); });
+            Check(got == expected, n + "refused as " + vec.reason + Code(got));
+            const bool after_step8 = expected == HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED;
+            Check(after_step8 || g_kek_calls.load() == before, n + "the KEK was never used");
+            Check(std::all_of(payload.begin(), payload.end(), [](uint8_t b) { return b == 0; }),
+                  n + "the payload buffer is wiped");
+            const std::vector<hkdfguard::CapturedEvent> events = TakeEvents();
+            const hkdfguard::CapturedEvent *refusal = FindId(events, 2012);
+            Check(events.size() == 1 && refusal != nullptr, n + "one 2012 record");
+            if (refusal != nullptr) {
+                const bool error = expected == HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED ||
+                                   expected == HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID ||
+                                   expected == HKDFGUARD_ERR_ENVELOPE_REPLAYED ||
+                                   expected == HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED;
+                Check(refusal->type == (error ? EVENTLOG_ERROR_TYPE : EVENTLOG_WARNING_TYPE),
+                      n + (error ? "an error" : "a warning"));
+                Check(!Contains(refusal->text, v::kDekHex), n + "the record holds no DEK");
+            }
+        }
+        Check(!Exists(fx.dir + L"\\state\\com.company.orders.state"), "no refusal wrote replay state");
+
+        // An uncommitted delivery records nothing: the envelope may come again.
+        {
+            const v::Valid &vec = v::kValid[0];
+            const std::vector<uint8_t> envelope = Hex(vec.envelope_hex);
+            const int got = CodeOf([&] { d::PendingDelivery pending = d::WrapFromEnvelope(vec.service, envelope, payload); });
+            Check(got == HKDFGUARD_OK, "an envelope wrapped but not committed" + Code(got));
+            Check(!Exists(fx.dir + L"\\state\\" + Wide(vec.service) + L".state"), "an uncommitted delivery records nothing");
+            Check(CountId(TakeEvents(), 1015) == 0, "an uncommitted delivery writes no 1015");
+        }
+
+        for (const v::Valid &vec : v::kValid) {
+            const std::string n = std::string("[") + vec.name + "] ";
+            const std::vector<uint8_t> envelope = Hex(vec.envelope_hex);
+            const int before = g_kek_calls.load();
+            int got = HKDFGUARD_OK;
+            try {
+                d::PendingDelivery pending = d::WrapFromEnvelope(vec.service, envelope, payload);
+                Check(Same(pending.envelope_id(), Hex(vec.envelope_id_hex)), n + "the pending delivery's envelope ID");
+                Check(Same(pending.signer(), Hex(v::kSignerFingerprintHex)), n + "and its signer");
+                pending.Commit();
+                Check(CodeOf([&] { pending.Commit(); }) == HKDFGUARD_ERR_INTERNAL_ERROR, n + "a second Commit is refused");
+            } catch (const hkdfguard::HkdfGuardError &e) {
+                got = e.code();
+            }
+            Check(got == HKDFGUARD_OK, n + "wrapped and committed" + Code(got));
+            Check(g_kek_calls.load() - before == 2, n + "the KEK was used twice: the seed, and the wrap");
+            Check(UnwrapsTo(vec.service, payload, dek), n + "the payload unwraps to the DEK");
+
+            const std::vector<hkdfguard::CapturedEvent> events = TakeEvents();
+            const hkdfguard::CapturedEvent *wrapped = FindId(events, 1015);
+            Check(wrapped != nullptr && CountId(events, 1002) == 0, n + "one 1015, and no 1002");
+            if (wrapped != nullptr) {
+                Check(Contains(wrapped->text, "delivery=envelope") &&
+                          Contains(wrapped->text, vec.envelope_id_hex) &&
+                          Contains(wrapped->text, v::kSignerFingerprintHex) &&
+                          Contains(wrapped->text, v::kDeliveryKeyIdHex),
+                      n + "1015 names the envelope, its signer and the delivery key");
+                Check(!Contains(wrapped->text, v::kDekHex), n + "1015 holds no DEK");
+            }
+
+            const std::optional<std::vector<uint8_t>> state = ReadBytes(fx.dir + L"\\state\\" + Wide(vec.service) + L".state");
+            std::string why;
+            const std::optional<d::ReplayState> parsed = state ? d::ParseState(*state, why) : std::nullopt;
+            Check(parsed && parsed->floor == vec.created_at && parsed->entries.size() == 1,
+                  n + "the state records the envelope, the floor at its created_at");
+
+            const int again = CodeOf([&] { d::WrapFromEnvelope(vec.service, envelope, payload); });
+            Check(again == HKDFGUARD_ERR_ENVELOPE_REPLAYED, n + "delivered again: REPLAYED" + Code(again));
+            TakeEvents();
+
+            const d::TestMapping mapping = d::TestLastMapping();
+            MEMORY_BASIC_INFORMATION info{};
+            const bool queried = mapping.base != nullptr && VirtualQuery(mapping.base, &info, sizeof(info)) != 0;
+            Check(mapping.length > 0 && queried && info.State != MEM_COMMIT,
+                  n + "step 8's secrets mapping is gone once the call returns");
+        }
+
+        // A state file whose floor is far ahead of the clock is refused as
+        // tampering, not taken as a replay.
+        {
+            d::ReplayState ahead;
+            ahead.floor = v::kHostNow + 7 * 86400;
+            WriteBytes(fx.dir + L"\\state\\a.state", d::SerializeState(ahead));
+            const std::vector<uint8_t> envelope = Hex(v::kValid[0].envelope_hex);
+            const int got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
+            Check(got == HKDFGUARD_ERR_FILE_MALFORMED, "a replay floor far ahead of the clock is FILE_MALFORMED" + Code(got));
+            DeleteFileW((fx.dir + L"\\state\\a.state").c_str());
+            TakeEvents();
+        }
+
+        // A key file that is not this library's is refused, not used.
+        {
+            const std::wstring key = fx.KeyFile("a");
+            std::optional<std::vector<uint8_t>> bytes = ReadBytes(key);
+            if (bytes) {
+                std::vector<uint8_t> broken = *bytes;
+                broken[0] ^= 1;
+                WriteBytes(key, broken);
+                const std::vector<uint8_t> envelope = Hex(v::kValid[0].envelope_hex);
+                const int got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
+                Check(got == HKDFGUARD_ERR_FILE_MALFORMED, "a damaged delivery key file is FILE_MALFORMED" + Code(got));
+                WriteBytes(key, *bytes);
+            }
+            TakeEvents();
+        }
+
+        // The seed must open only as a seed: under another service's name
+        // (another SP 800-108 context) it does not.
+        {
+            const std::optional<std::vector<uint8_t>> mine = ReadBytes(fx.KeyFile("a"));
+            if (mine) {
+                std::string why;
+                const std::optional<d::DeliveryKeyFile> file = d::ParseKeyFile(*mine, why);
+                HeapStaging heap(hkdfguard::kRevealStagingBytes);
+                hkdfguard::Staging &staging = heap.get();
+                std::array<uint8_t, d::kKemSeedLen> seed{};
+                const int own = file ? CodeOf([&] { d::UnsealSeed("a", file->wrapped_seed, staging, seed); }) : -1;
+                Check(own == HKDFGUARD_OK && Same(seed, Hex(v::kDeliverySeedHex)),
+                      "the sealed seed unseals for its own service" + Code(own));
+                const int other = file ? CodeOf([&] { d::UnsealSeed("b", file->wrapped_seed, staging, seed); }) : -1;
+                Check(other == HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED, "and not for another service" + Code(other));
+                Check(file && !UnwrapsTo("a", file->wrapped_seed, dek), "a sealed seed never unwraps as a DEK");
+            }
+        }
+
+        // The service has no delivery key.
+        {
+            const std::vector<uint8_t> envelope = Hex(v::kValid[0].envelope_hex);
+            DeleteFileW(fx.KeyFile("a").c_str());
+            const int got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
+            Check(got == HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND, "no delivery key: DELIVERY_KEY_NOT_FOUND" + Code(got));
+            TakeEvents();
+        }
+    }
+
+    // ==== 4. The delivery key's lifecycle ================================
+
+    void LifecycleChecks(bool supported) {
+        std::printf("4. The delivery key's lifecycle\n");
+        if (!supported) {
+            std::printf("  skip  (no CNG ML-KEM on this host)\n");
+            return;
+        }
+        HostFixture fx;
+        const std::string service = "life.svc";
+        TakeEvents();
+
+        const int missing = CodeOf([&] { d::ShowDeliveryKey(service, false); });
+        Check(missing == HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND, "show before create: DELIVERY_KEY_NOT_FOUND" + Code(missing));
+
+        d::DeliveryKey created;
+        Check(CodeOf([&] { created = d::CreateDeliveryKey(service); }) == HKDFGUARD_OK && created.created,
+              "create makes a delivery key");
+        Check(Same(d::Sha256(created.encapsulation_key), created.id) && d::EncapsulationKeyIsValid(created.encapsulation_key),
+              "its ID is SHA-256 of a valid ek");
+        std::vector<hkdfguard::CapturedEvent> events = TakeEvents();
+        Check(CountId(events, 1013) == 1 && Contains(FindId(events, 1013)->text, d::Hex(created.id)),
+              "create writes 1013 with the key's ID");
+        d::DeliveryKey again;
+        Check(CodeOf([&] { again = d::CreateDeliveryKey(service); }) == HKDFGUARD_OK && !again.created &&
+                  again.id == created.id,
+              "create again returns the same key and makes nothing");
+        d::DeliveryKey shown;
+        Check(CodeOf([&] { shown = d::ShowDeliveryKey(service, false); }) == HKDFGUARD_OK && shown.id == created.id &&
+                  shown.encapsulation_key == created.encapsulation_key,
+              "show returns the current key");
+        TakeEvents();
+
+        d::RotatedKey rotated;
+        Check(CodeOf([&] { rotated = d::RotateDeliveryKey(service); }) == HKDFGUARD_OK &&
+                  rotated.previous == created.id && rotated.key.id != created.id,
+              "rotate makes a new current key and keeps the old one");
+        events = TakeEvents();
+        Check(CountId(events, 1014) == 1, "rotate writes 1014");
+        Check(Exists(fx.KeyFile(service, true)), "the previous key's file exists");
+        Check(CodeOf([&] { d::RotateDeliveryKey(service); }) != HKDFGUARD_OK, "a second rotate before retire is refused");
+        d::DeliveryKey previous;
+        Check(CodeOf([&] { previous = d::ShowDeliveryKey(service, true); }) == HKDFGUARD_OK && previous.id == created.id,
+              "show --previous returns the old key");
+
+        // An envelope sealed to the previous key is still accepted.
+        {
+            const auto signer_seed = HexArray<d::kSignerSeedLen>(v::kSignerSeedHex);
+            d::SealRequest request;
+            request.service = service;
+            request.encapsulation_key = created.encapsulation_key;
+            request.signer_pubkey = d::SignerPubkeyOf(signer_seed);
+            request.created_at = v::kHostNow - 10;
+            request.expires_at = v::kHostNow + 600;
+            const auto dek = HexArray<d::kDekLen>(v::kDekHex);
+            const std::vector<uint8_t> envelope = d::SignEnvelope(d::SealUnsigned(request, dek), signer_seed);
+            std::array<uint8_t, hkdfguard::kTotalLen> payload{};
+            int got = CodeOf([&] { d::WrapFromEnvelope(service, envelope, payload).Commit(); });
+            Check(got == HKDFGUARD_OK && UnwrapsTo(service, payload, dek),
+                  "an envelope sealed to the previous key is accepted until it is retired" + Code(got));
+
+            Check(CodeOf([&] { d::RetireDeliveryKey(service, rotated.key.id); }) != HKDFGUARD_OK,
+                  "retire refuses the current key");
+            Check(CodeOf([&] { d::RetireDeliveryKey(service, created.id); }) == HKDFGUARD_OK, "retire removes the previous key");
+            Check(!Exists(fx.KeyFile(service, true)), "its file is gone");
+            Check(CodeOf([&] { d::ShowDeliveryKey(service, true); }) == HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND,
+                  "show --previous after retire: DELIVERY_KEY_NOT_FOUND");
+
+            request.created_at = v::kHostNow;
+            const std::vector<uint8_t> late = d::SignEnvelope(d::SealUnsigned(request, dek), signer_seed);
+            got = CodeOf([&] { d::WrapFromEnvelope(service, late, payload); });
+            Check(got == HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY,
+                  "an envelope sealed to the retired key: WRONG_DELIVERY_KEY" + Code(got));
+        }
+        TakeEvents();
+
+        // An interrupted rotation (a .dk-prev equal to the .dk) is put
+        // right by create.
+        {
+            const std::optional<std::vector<uint8_t>> current = ReadBytes(fx.KeyFile(service));
+            if (current) WriteBytes(fx.KeyFile(service, true), *current);
+            d::DeliveryKey healed;
+            Check(CodeOf([&] { healed = d::CreateDeliveryKey(service); }) == HKDFGUARD_OK && !healed.created &&
+                      !Exists(fx.KeyFile(service, true)),
+                  "create removes a duplicate previous key left by an interrupted rotation");
+        }
+
+        // Without a KEK there is no delivery key.
+        {
+            hkdfguard::SetTestV2KekOpener([](const std::wstring &) -> std::unique_ptr<hkdfguard::V2Kek> {
+                throw hkdfguard::HkdfGuardError(HKDFGUARD_ERR_KEK_NOT_FOUND, "no KEK");
+            });
+            const int got = CodeOf([&] { d::CreateDeliveryKey("nokek.svc"); });
+            Check(got == HKDFGUARD_ERR_KEK_NOT_FOUND, "create with no KEK: KEK_NOT_FOUND" + Code(got));
+            Check(!Exists(fx.KeyFile("nokek.svc")), "and writes no key file");
+            UseFakeKek();
+        }
+
+        // hkdfguard retire's clean-up.
+        WriteBytes(fx.dir + L"\\state\\other.svc.state", d::SerializeState(d::ReplayState{}));
+        const std::vector<std::string> problems = d::RemoveDeliveryFiles(service);
+        Check(problems.empty(), "RemoveDeliveryFiles reports no problem");
+        Check(!Exists(fx.KeyFile(service)) && !Exists(fx.dir + L"\\state\\" + Wide(service) + L".state"),
+              "it removes the service's key and state files");
+        Check(Exists(fx.dir + L"\\state\\other.svc.state"), "and no other service's");
+        TakeEvents();
+    }
+
+    // ==== 5. The plaintext refusal and DELIVERY_UNSUPPORTED ==============
+
+    void PlaintextAndCapabilityChecks() {
+        std::printf("5. The plaintext refusal, and DELIVERY_UNSUPPORTED\n");
+        HostFixture fx;
+        TakeEvents();
+        Check(d::PlaintextDeliveryAllowed("com.company.orders"), "no RequireSignedDelivery: a plaintext DEK is allowed");
+        Check(TakeEvents().empty(), "and nothing is logged");
+
+        fx.Policy([](d::DeliveryPolicyValues &values) {
+            values.require_signed_delivery = d::RegistryValue::MultiString({L"com.company.orders"});
+        });
+        Check(!d::PlaintextDeliveryAllowed("com.company.orders"), "a listed service's plaintext DEK is refused");
+        std::vector<hkdfguard::CapturedEvent> events = TakeEvents();
+        Check(CountId(events, 2013) == 1 && FindId(events, 2013)->type == EVENTLOG_WARNING_TYPE,
+              "the refusal writes one 2013 warning");
+        Check(d::PlaintextDeliveryAllowed("other.svc"), "another service's plaintext DEK is allowed");
+
+        fx.Policy([](d::DeliveryPolicyValues &values) {
+            values.max_envelope_lifetime_seconds = d::RegistryValue::Dword(5);
+        });
+        Check(CodeOf([&] { d::PlaintextDeliveryAllowed("other.svc"); }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "an invalid delivery policy refuses even a plaintext DEK (POLICY_INVALID)");
+        fx.Policy();
+
+        d::SetTestDeliveryUnsupported(std::string("test: no ML-KEM"));
+        std::array<uint8_t, hkdfguard::kTotalLen> payload{};
+        const std::vector<uint8_t> envelope = Hex(v::kValid[0].envelope_hex);
+        int got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
+        Check(got == HKDFGUARD_ERR_DELIVERY_UNSUPPORTED, "no CNG ML-KEM: wrap from an envelope is DELIVERY_UNSUPPORTED" + Code(got));
+        got = CodeOf([&] { d::CreateDeliveryKey("a"); });
+        Check(got == HKDFGUARD_ERR_DELIVERY_UNSUPPORTED, "and so is create" + Code(got));
+        Check(d::PlaintextDeliveryAllowed("com.company.orders"), "but a plaintext DEK still wraps");
+        d::SetTestDeliveryUnsupported(std::nullopt);
+
+        hkdfguard::SetTestPayloadVersionOverride(hkdfguard::PayloadVersionPolicy::Version1);
+        got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
+        Check(got == HKDFGUARD_ERR_DELIVERY_UNSUPPORTED, "ClassicalMode 1: DELIVERY_UNSUPPORTED" + Code(got));
+        hkdfguard::SetTestPayloadVersionOverride(hkdfguard::PayloadVersionPolicy::Version2);
+        TakeEvents();
+    }
+} // namespace
+
+int main() try {
+    hkdfguard::SetTestEventCapture(true);
+    const bool supported = d::DeliverySupported();
+    std::printf("CNG ML-KEM-1024 and ML-DSA-87: %s\n", supported ? "available" : "NOT available");
+    VectorChecks(supported);
+    PolicyChecks();
+    if (supported) {
+        HostChecks();
+    } else {
+        std::printf("3. The host procedure\n  skip  (no CNG ML-KEM on this host)\n");
+    }
+    LifecycleChecks(supported);
+    PlaintextAndCapabilityChecks();
+    hkdfguard::SetTestEventCapture(false);
+
+    if (g_failures == 0) {
+        std::printf("\nAll checks passed.\n");
+        return 0;
+    }
+    std::printf("\n%d check(s) failed.\n", g_failures);
+    return 1;
+} catch (const std::exception &e) {
+    std::printf("\nFAIL: unexpected exception: %s\n", e.what());
+    return 1;
+}

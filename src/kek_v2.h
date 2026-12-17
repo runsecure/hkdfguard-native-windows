@@ -1,13 +1,16 @@
 #pragma once
 
 #include "secure_buffer.h" // SecureBuffer<N>
+#include "sp800_108.h"     // kWrapLabel
 #include "wire_format.h"   // kFingerprintLen, kHeaderLen
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 
 // The version 2 KEK (docs/adr/0001-post-quantum-payload-version-2.md): a
 // symmetric key the provider holds and uses as an HMAC-SHA-256 PRF, so there
@@ -63,8 +66,16 @@ namespace hkdfguard {
         // writes it straight into `out` (NCryptSignHash, NCryptKeyDerivation),
         // with no buffer of this library's in between, so a session's reveal
         // gets it directly in its staging region.
-        virtual void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen],
-                                 std::span<uint8_t, 32> out) = 0;
+        void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen], std::span<uint8_t, 32> out) {
+            LabeledKey(kWrapLabel, service, header, out);
+        }
+
+        // The same derivation under another SP 800-108 label: kWrapLabel
+        // for a DEK (WrappingKey), kDeliveryKeyLabel for a delivery key's
+        // sealed seed (delivery_keys.h). Written straight into `out`, as
+        // WrappingKey.
+        virtual void LabeledKey(std::string_view label, const std::string &service, const uint8_t header[kHeaderLen],
+                                std::span<uint8_t, 32> out) = 0;
 
     protected:
         V2Kek(uint8_t provider_type, uint32_t key_id) : provider_type_(provider_type), key_id_(key_id) {}
@@ -148,5 +159,12 @@ namespace hkdfguard {
     // `reason`, so PreferTpm's fallback and RequireTpm's refusal can be
     // tested on a machine whose TPM works. std::nullopt clears it.
     void SetTestV2TpmUnusable(std::optional<std::string> reason);
+
+    // Test-only seam: while set, OpenV2KekForWrap and OpenV2KekForUnwrap
+    // return what this returns (for any service and routing), so the
+    // delivery host path can be tested without an elevated caller or a
+    // real KEK. An empty function clears it.
+    using TestV2KekOpener = std::function<std::unique_ptr<V2Kek>(const std::wstring &service)>;
+    void SetTestV2KekOpener(TestV2KekOpener opener);
 #endif
 } // namespace hkdfguard
