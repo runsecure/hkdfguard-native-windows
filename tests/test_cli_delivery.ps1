@@ -17,7 +17,8 @@
     signer pinned; an envelope sealed, wrapped, and refused the second time;
     a plaintext DEK refused by RequireSignedDelivery; the previous key
     retired; and the service's delivery files removed with its KEK. The
-    delivery directory is a fresh folder (DeliveryKeyDir), and every policy
+    delivery directory and the key files are in a fresh folder under the
+    system drive's root (DeliveryKeyDir points into it), and every policy
     value touched is restored afterwards.
 
     Both parts need CNG's ML-KEM and ML-DSA (Windows 11 24H2, Windows Server
@@ -205,6 +206,12 @@ try {
         exit $(if ($failures -eq 0) { 0 } else { 1 })
     }
 
+    # A host check that fails shows what the last command printed.
+    function HostCheck([bool]$Condition, [string]$What) {
+        Check $Condition $What
+        if (-not $Condition -and $script:r -and $script:r.Err) { Write-Host "    $($script:r.Err.Trim())" }
+    }
+
     $policyKey = "HKLM:\Software\Policies\HkdfGuard"
     $pinKey = "$policyKey\PinnedSigners"
     $names = "ClassicalMode", "KeyStoragePolicy", "DeliveryKeyDir", "RequireSignedDelivery"
@@ -217,77 +224,83 @@ try {
     $pinKeyExisted = Test-Path $pinKey
     $tag = [Guid]::NewGuid().ToString("N").Substring(0, 8)
     $service = "hkdfguardclidelivery$tag"
-    $deliveryDir = Join-Path $env:ProgramData "HkdfGuardDeliveryTest$tag"
-    $keyDir = Join-Path $env:ProgramData "HkdfGuardDeliveryTestKeys$tag"
+    # One fresh folder directly under the system drive's root, holding both
+    # the delivery directory and the key files: not under C:\ProgramData,
+    # where any account can create entries, so the folder-chain checks of
+    # the delivery directory and of the key files would (rightly) refuse it.
+    $testRoot = Join-Path "$env:SystemDrive\" "HkdfGuardDeliveryTest$tag"
+    $deliveryDir = Join-Path $testRoot "Delivery"
+    $keyDir = Join-Path $testRoot "Keys"
     $kekFp = $null
     try {
         Set-ItemProperty -Path $policyKey -Name ClassicalMode -Type DWord -Value 0
         Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value 2
-        # The delivery directory as the installer makes it: SYSTEM and
-        # Administrators only, the state folder inside.
+        # SYSTEM and Administrators only, owned by Administrators, inherited
+        # by the delivery directory (with its state folder, as the installer
+        # makes them) and the key folder.
+        New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
+        & icacls.exe $testRoot /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
         New-Item -ItemType Directory -Path (Join-Path $deliveryDir "state") -Force | Out-Null
-        & icacls.exe $deliveryDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
         New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
-        & icacls.exe $keyDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+        & icacls.exe $testRoot /setowner "*S-1-5-32-544" /T | Out-Null
         Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $deliveryDir
 
         $r = Run-Cli @("provision", "-sn", $service)
         if ($r.Out -match "fingerprint: ([0-9a-f]{64})") { $kekFp = $Matches[1] }
-        Check (($r.ExitCode -eq 0) -and $kekFp) "host: provision a version 2 KEK on the software key store"
+        HostCheck (($r.ExitCode -eq 0) -and $kekFp) "host: provision a version 2 KEK on the software key store"
 
         $hostEk = Join-Path $workDir "host-real.ek"
         $r = Run-Cli @("delivery-key", "create", "-sn", $service, "--public-key-out", $hostEk)
         $dkFp = $r.Out.Trim()
-        Check (($r.ExitCode -eq 0) -and ($dkFp -match "^[0-9a-f]{64}$") -and ($r.Err -match "delivery key created") -and ((Get-Item $hostEk).Length -eq 1568)) "host: delivery-key create writes the public key and prints its fingerprint"
-        Check (Test-Path (Join-Path $deliveryDir "$service.dk")) "host: the key file is in the delivery directory"
+        HostCheck (($r.ExitCode -eq 0) -and ($dkFp -match "^[0-9a-f]{64}$") -and ($r.Err -match "delivery key created") -and ((Get-Item $hostEk).Length -eq 1568)) "host: delivery-key create writes the public key and prints its fingerprint"
+        HostCheck (Test-Path (Join-Path $deliveryDir "$service.dk")) "host: the key file is in the delivery directory"
         $again = Join-Path $workDir "host-again.ek"
         $r = Run-Cli @("delivery-key", "create", "-sn", $service, "--public-key-out", $again)
-        Check (($r.ExitCode -eq 0) -and ($r.Out.Trim() -eq $dkFp) -and ($r.Err -match "already exists")) "host: create again returns the same key"
+        HostCheck (($r.ExitCode -eq 0) -and ($r.Out.Trim() -eq $dkFp) -and ($r.Err -match "already exists")) "host: create again returns the same key"
         $r = Run-Cli @("delivery-key", "show", "-sn", $service, "--stdout")
-        Check (($r.ExitCode -eq 0) -and (Same-Bytes ([Convert]::FromBase64String($r.Out.Trim())) ([System.IO.File]::ReadAllBytes($hostEk))) -and ($r.Err -match $dkFp)) "host: show --stdout prints the same key as base64, the fingerprint on stderr"
+        HostCheck (($r.ExitCode -eq 0) -and (Same-Bytes ([Convert]::FromBase64String($r.Out.Trim())) ([System.IO.File]::ReadAllBytes($hostEk))) -and ($r.Err -match $dkFp)) "host: show --stdout prints the same key as base64, the fingerprint on stderr"
 
         # An envelope from an unpinned signer is refused; pinned, accepted.
         $sealed = Join-Path $workDir "host.envelope"
         $r = Run-Cli @("seal-dek", "-sn", $service, "--to", $hostEk, "--to-fingerprint", $dkFp, "--expires-in", "10m", "--dek-stdin", "--out", $sealed, "--sign-key", $signKey) -StdIn $dekBytes
-        Check ($r.ExitCode -eq 0) "host: seal-dek to the host's delivery key"
+        HostCheck ($r.ExitCode -eq 0) "host: seal-dek to the host's delivery key"
         $hostKey = Join-Path $keyDir "app.key"
         $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed)
-        Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_SIGNER_UNTRUSTED") -and -not (Test-Path $hostKey)) "host: an envelope from a signer not pinned is refused, nothing written"
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_SIGNER_UNTRUSTED") -and -not (Test-Path $hostKey)) "host: an envelope from a signer not pinned is refused, nothing written"
         if (-not (Test-Path $pinKey)) { New-Item -Path $pinKey -Force | Out-Null }
         New-ItemProperty -Path $pinKey -Name $service -PropertyType MultiString -Value @($signerFp) -Force | Out-Null
         $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed)
-        Check (($r.ExitCode -eq 0) -and ($r.Out -match "wrapped key written") -and ($r.Out -match "delivered in envelope [0-9a-f]{32}, signed by $signerFp")) "host: pinned, the envelope is wrapped into the key file"
-        if ($r.ExitCode -ne 0) { Write-Host "    $($r.Err)" }
-        Check (Test-Path (Join-Path $deliveryDir "state\$service.state")) "host: the envelope is recorded in the replay state"
+        HostCheck (($r.ExitCode -eq 0) -and ($r.Out -match "wrapped key written") -and ($r.Out -match "delivered in envelope [0-9a-f]{32}, signed by $signerFp")) "host: pinned, the envelope is wrapped into the key file"
+        HostCheck (Test-Path (Join-Path $deliveryDir "state\$service.state")) "host: the envelope is recorded in the replay state"
         $r = Run-Cli @("wrap", "-kf", (Join-Path $keyDir "again.key"), "-sn", $service, "--dek-envelope-file", $sealed)
-        Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_REPLAYED")) "host: the same envelope again is ENVELOPE_REPLAYED"
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_REPLAYED")) "host: the same envelope again is ENVELOPE_REPLAYED"
 
         # The plaintext path still works, until the policy refuses it.
         $plainKey = Join-Path $keyDir "plain.key"
         $r = Run-Cli @("wrap", "-kf", $plainKey, "-sn", $service, "--dek-stdin") -StdIn $dekBytes
-        Check ($r.ExitCode -eq 0) "host: a plaintext DEK still wraps when the policy allows it"
+        HostCheck ($r.ExitCode -eq 0) "host: a plaintext DEK still wraps when the policy allows it"
         New-ItemProperty -Path $policyKey -Name RequireSignedDelivery -PropertyType MultiString -Value @($service) -Force | Out-Null
         $refused = Join-Path $keyDir "refused.key"
         $r = Run-Cli @("wrap", "-kf", $refused, "-sn", $service, "--dek-file", (Join-Path $workDir "no-such-dek-file"))
-        Check (($r.ExitCode -eq 1) -and ($r.Err -match "SIGNED_DELIVERY_REQUIRED") -and -not (Test-Path $refused)) "host: RequireSignedDelivery refuses a plaintext DEK before reading it"
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "SIGNED_DELIVERY_REQUIRED") -and -not (Test-Path $refused)) "host: RequireSignedDelivery refuses a plaintext DEK before reading it"
         Remove-ItemProperty -Path $policyKey -Name RequireSignedDelivery
 
         # Rotation.
         $rotated = Join-Path $workDir "host-rotated.ek"
         $r = Run-Cli @("delivery-key", "rotate", "-sn", $service, "--public-key-out", $rotated)
         $newFp = $r.Out.Trim()
-        Check (($r.ExitCode -eq 0) -and ($newFp -ne $dkFp) -and ($r.Err -match "previous key: $dkFp") -and ($r.Err -match "delivery-key retire")) "host: rotate makes a new key and names the retire command for the old one"
+        HostCheck (($r.ExitCode -eq 0) -and ($newFp -ne $dkFp) -and ($r.Err -match "previous key: $dkFp") -and ($r.Err -match "delivery-key retire")) "host: rotate makes a new key and names the retire command for the old one"
         $r = Run-Cli @("delivery-key", "rotate", "-sn", $service, "--public-key-out", (Join-Path $workDir "x.ek"))
-        Check ($r.ExitCode -eq 1) "host: a second rotate before retire is refused"
+        HostCheck ($r.ExitCode -eq 1) "host: a second rotate before retire is refused"
         $r = Run-Cli @("delivery-key", "retire", "-sn", $service, "-fp", $newFp)
-        Check ($r.ExitCode -eq 1) "host: retire refuses the current key"
+        HostCheck ($r.ExitCode -eq 1) "host: retire refuses the current key"
         $r = Run-Cli @("delivery-key", "retire", "-sn", $service, "-fp", $dkFp)
-        Check (($r.ExitCode -eq 0) -and -not (Test-Path (Join-Path $deliveryDir "$service.dk-prev"))) "host: retire removes the previous key"
+        HostCheck (($r.ExitCode -eq 0) -and -not (Test-Path (Join-Path $deliveryDir "$service.dk-prev"))) "host: retire removes the previous key"
 
         # Retiring the KEK removes the delivery files.
         $r = Run-Cli @("retire", "-sn", $service, "-fp", $kekFp)
-        Check ($r.ExitCode -eq 0) "host: retire the KEK"
-        Check (-not (Test-Path (Join-Path $deliveryDir "$service.dk")) -and -not (Test-Path (Join-Path $deliveryDir "state\$service.state"))) "host: and the service's delivery files go with it"
+        HostCheck ($r.ExitCode -eq 0) "host: retire the KEK"
+        HostCheck (-not (Test-Path (Join-Path $deliveryDir "$service.dk")) -and -not (Test-Path (Join-Path $deliveryDir "state\$service.state"))) "host: and the service's delivery files go with it"
         $kekFp = $null
     } finally {
         if ($kekFp) { Run-Cli @("retire", "-sn", $service, "-fp", $kekFp) | Out-Null }
@@ -303,7 +316,7 @@ try {
         } else {
             Remove-Item -Path $pinKey -Recurse -ErrorAction SilentlyContinue
         }
-        Remove-Item -Recurse -Force $deliveryDir, $keyDir -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $testRoot -ErrorAction SilentlyContinue
     }
 } finally {
     Remove-Item -Recurse -Force $workDir -ErrorAction SilentlyContinue

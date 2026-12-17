@@ -71,6 +71,7 @@ jobs:
           - fuzz_cli_decrypt
           - fuzz_kek_dacl
           - fuzz_v2_kdf
+          - fuzz_delivery_formats
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
