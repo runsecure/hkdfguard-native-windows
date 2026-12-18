@@ -11,6 +11,7 @@
 #include "secure_pages.h"
 #include "service_name.h"    // ServiceToWide
 #include "sp800_108.h"       // kDeliveryKeyLabel
+#include "stack_scrub.h"     // WithStackScrubbed
 #include "wall_clock.h"      // FirstWrapTime - a delivered DEK's dek_created_at
 #include "wrap_core.h"       // WrapPayload - the one wrap
 
@@ -79,20 +80,6 @@ namespace hkdfguard::delivery {
                 }
             } floor{until};
             return std::forward<F>(f)();
-        }
-
-        // Overwrites the stack below the caller's frame: what CNG's ML-KEM,
-        // ML-DSA, HMAC and AES-GCM left there while handling a seed, a
-        // shared secret, K or a DEK (spec section 7.2's "wiped stack"; on
-        // Windows CNG runs on the caller's stack). 4 x 12 KiB, each frame
-        // below the last.
-        __declspec(noinline) void ScrubStack(int depth = 4) {
-            volatile uint8_t region[12 * 1024];
-            SecureZeroMemory(const_cast<uint8_t *>(region), sizeof(region));
-            if (depth > 1) {
-                ScrubStack(depth - 1);
-            }
-            region[0] = 0; // keeps the frame from being folded into the call
         }
 
         // The secrets of one call, in one SecurePages mapping (section 7.2):
@@ -181,7 +168,7 @@ namespace hkdfguard::delivery {
         // returns.
         DeliveryKeyFile Generate(const std::string &service) {
             DeliveryKeyFile file;
-            {
+            WithStackScrubbed([&] {
                 SecretMapping secrets;
                 const auto seed = secrets.seed();
                 if (!BCRYPT_SUCCESS(BCryptGenRandom(nullptr, seed.data(), static_cast<ULONG>(seed.size()),
@@ -191,8 +178,7 @@ namespace hkdfguard::delivery {
                 EkFromSeed(seed, secrets.staging(), file.ek);
                 SealSeed(service, seed, file.wrapped_seed);
                 SecretMapping::Wipe(seed);
-            }
-            ScrubStack();
+            }); // the mapping is wiped and released, then the stack scrubbed, whatever happened
             file.created_at = Now();
             return file;
         }
@@ -320,6 +306,19 @@ namespace hkdfguard::delivery {
                                ", before an envelope already accepted for this service (no envelope created before " +
                                std::to_string(state.has_value() ? state->floor : 0) +
                                " is accepted any more); envelopes are delivered in the order they were sealed");
+                case ReplayRefusal::BeforeANewerOne: {
+                    uint64_t newest = 0;
+                    for (const StateEntry &e : state->entries) newest = (std::max)(newest, e.created_at);
+                    Refuse(HKDFGUARD_ERR_ENVELOPE_REPLAYED,
+                           "envelope " + HexOf(id) + " was refused as a replay: it was created at " +
+                               std::to_string(envelope.created_at()) +
+                               ", before an envelope already accepted for this service, created at " +
+                               std::to_string(newest) +
+                               "; accepting it would replace that envelope's DEK with an older one. Envelopes are "
+                               "delivered in the order they were sealed. If the newer envelope was sealed by a clock "
+                               "running ahead, envelopes are accepted again once this host's clock reaches " +
+                               std::to_string(newest));
+                }
                 case ReplayRefusal::Full:
                     Refuse(HKDFGUARD_ERR_ENVELOPE_REPLAYED,
                            "envelope " + HexOf(id) + " was refused as a replay: " + std::to_string(kMaxStateEntries) +
@@ -644,7 +643,7 @@ namespace hkdfguard::delivery {
             // in the protected mapping and each wiped as soon as it has been
             // used.
             WrapResult wrapped;
-            {
+            WithStackScrubbed([&] {
                 SecretMapping secrets;
                 Staging &staging = secrets.staging();
                 const auto seed = secrets.seed();
@@ -685,8 +684,7 @@ namespace hkdfguard::delivery {
                 // created_at (spec section 17.1).
                 wrapped = WrapPayload(kFormatVersion2, service, dek, FirstWrapTime(), payload_out);
                 SecretMapping::Wipe(dek);
-            } // the mapping is wiped and released here, whatever happened
-            ScrubStack();
+            }); // the mapping is wiped and released, then the stack scrubbed, whatever happened
 
             pending.lock_ = std::move(lock);
             pending.service_ = service;

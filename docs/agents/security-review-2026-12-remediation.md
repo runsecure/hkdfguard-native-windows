@@ -319,6 +319,24 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
   - Match Linux's reason text.
 - **Done when:** the scenario test passes, the §12.3 replay tests exist and pass, and
   `tests\test_cli_delivery.ps1` still passes.
+- **Status (2026-12-18):** done.
+  - `AcceptEnvelope` adds `ReplayRefusal::BeforeANewerOne`: `created_at` earlier than any
+    entry's is refused, equal is allowed, and it maps to `ENVELOPE_REPLAYED`.
+  - `CheckReplay`'s message matches Linux's text and names the newest `created_at`, when
+    deliveries resume.
+  - Tests in `test_delivery.cpp`:
+    - The scenario, with E_old at 1200 and E_new at 1300 accepted at now = 1100.
+    - The §12.3 cases: above the floor but before a fast-clock envelope; a correctly
+      dated envelope refused until the clock reaches the fast one, then accepted; equal
+      times accepted.
+    - A host-level check of the code and the message.
+  - Before the rule existed, five of these checks failed, including the host flow
+    accepting E_old (`got 0`).
+  - The fuzz target gains two invariants: no accepted envelope is older than one
+    remembered, and the accepted one is the newest. A 90 s run made 460k executions and
+    found nothing.
+  - `SecurityAssumptions.md` and the admin guide's `ENVELOPE_REPLAYED` row now state the
+    rule precisely.
 
 ### DEL-2 · Low · Verified: the stack scrub is skipped on every failure path
 
@@ -336,6 +354,15 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
   it at every listed call site.
 - **Test:** impractical to observe directly. Review, then run the delivery tests and the
   delivery fuzz target.
+- **Status (2026-12-18):** done.
+  - `src/stack_scrub.h` holds the one `ScrubStack`, plus `WithStackScrubbed(f)`, which now
+    covers all six secret blocks: `Generate`, step 8, and the four in `delivery_seal.cpp`.
+  - Not the suggested RAII guard. On x64 MSVC, unwinding destructors run below the
+    throwing frames, which stay in place until the catch ends. So the helper catches,
+    lets the catch end, scrubs from its own frame, then rethrows.
+  - The delivery and CLI tests pass in the debug and fuzz trees, including
+    `fuzz_delivery_formats`.
+  - The Windows spec §4 says the scrub also runs on failure.
 
 ### DEL-3 · Note · Verified: commit af68002 changed the `.dk` format in place
 
@@ -346,6 +373,7 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
 - **Action:** none in code. Before the release that includes delivery, make sure no test
   host keeps an old `.dk` file, and mention the change in the release notes if a preview
   build ever shipped one.
+- **Status (2026-12-18):** nothing to change in code. It's a release checklist item.
 
 ---
 

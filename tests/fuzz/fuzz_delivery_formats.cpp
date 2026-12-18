@@ -140,6 +140,11 @@ namespace {
             FUZZ_REQUIRE(next.floor <= std::max(now, state ? state->floor : 0), "the floor never passes the clock");
             FUZZ_REQUIRE(std::ranges::any_of(next.entries, [&](const StateEntry &e) { return e.envelope_id == id; }),
                          "the accepted envelope is recorded");
+            FUZZ_REQUIRE(!state || std::ranges::all_of(state->entries,
+                                                       [&](const StateEntry &e) { return e.created_at <= created_at; }),
+                         "no envelope older than one remembered is accepted");
+            FUZZ_REQUIRE(std::ranges::all_of(next.entries, [&](const StateEntry &e) { return e.created_at <= created_at; }),
+                         "the accepted envelope is the newest remembered");
             const std::vector<uint8_t> written = SerializeState(next);
             const std::optional<ReplayState> back = ParseState(written, why);
             FUZZ_REQUIRE(back && *back == next, "the next state is one ParseState reads back");

@@ -241,13 +241,27 @@ namespace hkdfguard::delivery {
     // Empty on refusal, `why` the sentence of the FILE_MALFORMED message.
     std::optional<ReplayState> ParseState(std::span<const uint8_t> bytes, std::string &why);
 
-    enum class ReplayRefusal { None, AlreadyAccepted, BeforeTheFloor, Full };
+    // Why the replay check refused an envelope. BeforeANewerOne: it was
+    // created before the newest envelope accepted (the latest created_at
+    // in `entries`), so accepting it would replace that envelope's DEK
+    // with an older one.
+    enum class ReplayRefusal { None, AlreadyAccepted, BeforeTheFloor, BeforeANewerOne, Full };
 
     // The replay check of section 5.3 and the state after it. Accepted
-    // when created_at >= floor and the ID is not remembered; accepting
-    // raises the floor to min(created_at, now) if that is later, forgets
-    // entries the new floor refuses by itself, and adds this one - more
-    // than 255 entries is Full. `state` empty means nothing was accepted.
+    // when the ID is not remembered, created_at >= floor, and created_at
+    // is not earlier than the newest created_at in `entries` (equal is
+    // allowed). Accepting raises the floor to min(created_at, now) if that
+    // is later, forgets entries the new floor refuses by itself, and adds
+    // this one - more than 255 entries is Full. `state` empty means
+    // nothing was accepted.
+    //
+    // The floor stops at `now` so that an envelope sealed by a clock
+    // running ahead doesn't raise it into the future; the newest-envelope
+    // rule still keeps an older envelope, held back and dated between the
+    // floor and that one, from replacing its DEK. The newest accepted
+    // envelope stays in `entries` until the floor passes it. The cost:
+    // after a fast-dated envelope, correctly dated ones are refused until
+    // the host's clock reaches its time, at most the skew allowed.
     ReplayRefusal AcceptEnvelope(const std::optional<ReplayState> &state, uint64_t created_at,
                                  std::span<const uint8_t, kEnvelopeIdLen> envelope_id, uint64_t now,
                                  ReplayState &next);

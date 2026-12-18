@@ -571,6 +571,47 @@ namespace {
               "replay: another envelope at the floor is accepted");
         Check(d::AcceptEnvelope(std::nullopt, 5000, id1, 1100, next) == d::ReplayRefusal::None && next.floor == 1100,
               "replay: a created_at ahead of the clock raises the floor only to now");
+        {
+            // DEL-1 (amended section 5.3): an envelope dated before one
+            // already accepted is refused, even above the floor. The
+            // pipeline seals E_old (1200) then E_new (1300) with a clock
+            // ahead of the host's; E_old is held back, E_new accepted at
+            // now = 1100, so the floor stops at 1100.
+            std::array<uint8_t, d::kEnvelopeIdLen> id_old{};
+            id_old.fill(0x0D);
+            std::array<uint8_t, d::kEnvelopeIdLen> id_new{};
+            id_new.fill(0x0E);
+            std::array<uint8_t, d::kEnvelopeIdLen> id3{};
+            id3.fill(3);
+            d::ReplayState b;
+            Check(d::AcceptEnvelope(std::nullopt, 1300, id_new, 1100, b) == d::ReplayRefusal::None && b.floor == 1100,
+                  "replay: E_new, dated ahead of the clock, is accepted; the floor stops at now");
+            Check(d::AcceptEnvelope(b, 1200, id_old, 1100, next) == d::ReplayRefusal::BeforeANewerOne,
+                  "replay: E_old, above the floor but older than E_new, is BeforeANewerOne (no rollback)");
+            Check(d::AcceptEnvelope(b, 1299, id_old, 1250, next) == d::ReplayRefusal::BeforeANewerOne,
+                  "replay: one second older than E_new is still BeforeANewerOne");
+            Check(d::AcceptEnvelope(b, 1000, id_old, 1100, next) == d::ReplayRefusal::BeforeTheFloor,
+                  "replay: older than the floor is still BeforeTheFloor");
+            Check(d::AcceptEnvelope(b, 1300, id3, 1100, next) == d::ReplayRefusal::None,
+                  "replay: dated with E_new (equal times) is accepted");
+            Check(d::AcceptEnvelope(b, 1301, id3, 1100, next) == d::ReplayRefusal::None,
+                  "replay: dated after E_new is accepted");
+            Check(d::AcceptEnvelope(b, 1300, id_new, 1400, next) == d::ReplayRefusal::AlreadyAccepted,
+                  "replay: E_new itself again is AlreadyAccepted");
+
+            // A correctly dated envelope after a fast one: refused until the
+            // host's clock reaches the fast one's created_at, then accepted.
+            bool refused_until = true;
+            for (const uint64_t at : {1100ULL, 1150ULL, 1299ULL}) {
+                refused_until = d::AcceptEnvelope(b, at, id3, at, next) == d::ReplayRefusal::BeforeANewerOne && refused_until;
+            }
+            Check(refused_until, "replay: a correctly dated envelope is refused until the clock passes the fast one");
+            d::ReplayState after;
+            Check(d::AcceptEnvelope(b, 1300, id3, 1300, after) == d::ReplayRefusal::None && after.floor == 1300,
+                  "replay: once the clock reaches it, a correctly dated envelope is accepted");
+            Check(d::AcceptEnvelope(after, 1301, id1, 1301, next) == d::ReplayRefusal::None,
+                  "replay: and so are those after it");
+        }
         d::ReplayState full;
         for (size_t i = 0; i < d::kMaxStateEntries; ++i) {
             d::StateEntry e;
@@ -781,6 +822,39 @@ namespace {
             const int got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
             Check(got == HKDFGUARD_ERR_FILE_MALFORMED, "a replay floor far ahead of the clock is FILE_MALFORMED" + Code(got));
             DeleteFileW((fx.dir + L"\\state\\a.state").c_str());
+            TakeEvents();
+        }
+
+        // DEL-1: a state that has accepted an envelope newer than this one,
+        // the floor still below this one, refuses it as REPLAYED, and the
+        // message names the time deliveries resume.
+        {
+            const v::Valid &vec = v::kValid[0];
+            const std::wstring state_path = fx.dir + L"\\state\\" + Wide(vec.service) + L".state";
+            const std::optional<std::vector<uint8_t>> saved = ReadBytes(state_path);
+            const uint64_t newest = vec.created_at + 100;
+            d::ReplayState newer;
+            newer.floor = vec.created_at - 10;
+            d::StateEntry entry;
+            entry.created_at = newest;
+            entry.envelope_id.fill(0x5A);
+            newer.entries.push_back(entry);
+            WriteBytes(state_path, d::SerializeState(newer));
+            const std::vector<uint8_t> envelope = Hex(vec.envelope_hex);
+            int got = HKDFGUARD_OK;
+            std::string message;
+            try {
+                d::WrapFromEnvelope(vec.service, envelope, payload);
+            } catch (const hkdfguard::HkdfGuardError &e) {
+                got = e.code();
+                message = e.what();
+            }
+            Check(got == HKDFGUARD_ERR_ENVELOPE_REPLAYED, "an envelope older than one accepted, above the floor, is REPLAYED" + Code(got));
+            const auto has = [&message](const std::string &part) { return message.find(part) != std::string::npos; };
+            Check(has("before an envelope already accepted for this service, created at " + std::to_string(newest)) &&
+                      has("once this host's clock reaches " + std::to_string(newest)),
+                  "the refusal names the newer envelope's time, when deliveries resume");
+            if (saved) WriteBytes(state_path, *saved);
             TakeEvents();
         }
 

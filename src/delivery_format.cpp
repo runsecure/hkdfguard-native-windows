@@ -385,6 +385,11 @@ namespace hkdfguard::delivery {
             if (created_at < state->floor) {
                 return ReplayRefusal::BeforeTheFloor;
             }
+            for (const StateEntry &e : state->entries) {
+                if (created_at < e.created_at) {
+                    return ReplayRefusal::BeforeANewerOne;
+                }
+            }
             floor = state->floor;
             entries = state->entries;
         }

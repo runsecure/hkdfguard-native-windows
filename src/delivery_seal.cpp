@@ -6,6 +6,7 @@
 #include "hkdf_errors.h"
 #include "reveal_staging.h" // Staging, kRevealStagingBytes
 #include "secure_pages.h"
+#include "stack_scrub.h" // WithStackScrubbed
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -28,16 +29,6 @@ namespace hkdfguard::delivery {
                                                 BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
                 Refuse(HKDFGUARD_ERR_CRYPTO_ERROR, "the OS random number generator failed");
             }
-        }
-
-        // As delivery_host.cpp's: wipes the stack CNG used below the caller.
-        __declspec(noinline) void ScrubStack(int depth = 4) {
-            volatile uint8_t region[12 * 1024];
-            SecureZeroMemory(const_cast<uint8_t *>(region), sizeof(region));
-            if (depth > 1) {
-                ScrubStack(depth - 1);
-            }
-            region[0] = 0;
         }
 
         // One call's secrets: the shared secret, K and a signing seed, and
@@ -135,7 +126,7 @@ namespace hkdfguard::delivery {
         }
         const std::array<uint8_t, kFingerprintLen> delivery_key_id = Sha256(request.encapsulation_key);
         std::vector<uint8_t> envelope;
-        {
+        WithStackScrubbed([&] {
             Secrets secrets;
             std::array<uint8_t, kKemCiphertextLen> kem_ciphertext{};
             Encapsulate(request.encapsulation_key, secrets.shared_secret(), kem_ciphertext);
@@ -151,8 +142,7 @@ namespace hkdfguard::delivery {
             Encrypt(secrets.key(), nonce, dek, aad, secrets.staging(), ciphertext, tag);
             envelope.insert(envelope.end(), ciphertext.begin(), ciphertext.end());
             envelope.insert(envelope.end(), tag.begin(), tag.end());
-        }
-        ScrubStack();
+        });
         std::string why;
         if (!ParseUnsignedEnvelope(envelope, why).has_value()) {
             Refuse(HKDFGUARD_ERR_INTERNAL_ERROR, "the sealed envelope does not parse: " + why);
@@ -165,7 +155,7 @@ namespace hkdfguard::delivery {
         const Envelope parsed = ParseUnsignedOrRefuse(unsigned_envelope);
         std::vector<uint8_t> envelope(unsigned_envelope.begin(), unsigned_envelope.end());
         std::array<uint8_t, kSignatureLen> signature{};
-        {
+        WithStackScrubbed([&] {
             Secrets secrets;
             std::array<uint8_t, kSignerPubkeyLen> pubkey{};
             SignerPubkeyFromSeed(seed, secrets.staging(), pubkey);
@@ -174,8 +164,7 @@ namespace hkdfguard::delivery {
                        "the signing key is not the one whose public key the envelope names as its signer");
             }
             Sign(seed, BuildMessage(unsigned_envelope), secrets.staging(), signature);
-        }
-        ScrubStack();
+        });
         envelope.insert(envelope.end(), signature.begin(), signature.end());
         return envelope;
     }
@@ -211,20 +200,18 @@ namespace hkdfguard::delivery {
 
     void MakeSignerKey(std::span<uint8_t, kSignerSeedLen> seed_out, std::span<uint8_t, kSignerPubkeyLen> pubkey_out) {
         Random(seed_out);
-        {
+        WithStackScrubbed([&] {
             Secrets secrets;
             SignerPubkeyFromSeed(seed_out, secrets.staging(), pubkey_out);
-        }
-        ScrubStack();
+        });
     }
 
     std::array<uint8_t, kSignerPubkeyLen> SignerPubkeyOf(std::span<const uint8_t, kSignerSeedLen> seed) {
         std::array<uint8_t, kSignerPubkeyLen> pubkey{};
-        {
+        WithStackScrubbed([&] {
             Secrets secrets;
             SignerPubkeyFromSeed(seed, secrets.staging(), pubkey);
-        }
-        ScrubStack();
+        });
         return pubkey;
     }
 

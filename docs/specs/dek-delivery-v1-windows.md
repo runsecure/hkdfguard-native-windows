@@ -94,7 +94,11 @@ Linux's `[delivery]` table becomes values under `HKLM\Software\Policies\HkdfGuar
   table lists.
 - CNG runs on the caller's stack. After each call that handled a seed, shared secret,
   `K`, DEK or signing key, the stack below the caller's frame is overwritten (spec
-  §7.2's wiped stack). This applies to the pipeline commands too.
+  §7.2's wiped stack), whether the call succeeded or failed. This applies to the pipeline
+  commands too. A failure is caught, the stack is overwritten once its catch block has
+  ended, and the error is then rethrown (`src/stack_scrub.h`). A destructor would run too
+  early: on x64 MSVC, unwinding runs below the throwing frames, which are released only
+  after the catch.
 - `delivery-key create` and `rotate` hold the new seed in the same kind of mapping.
 
 ### 4.1 The sealed seed

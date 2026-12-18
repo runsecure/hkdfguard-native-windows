@@ -1386,7 +1386,10 @@ every one of these conditions:
 - it was signed with ML-DSA-87 by a signer pinned under
   `HKLM\Software\Policies\HkdfGuard\PinnedSigners\<service>`;
 - it is inside its validity window;
-- it is newer than every envelope already accepted for the service.
+- it has not been accepted before, and it was not created before any envelope already
+  accepted for the service (envelopes sealed in the same second may arrive in either
+  order). An envelope held back and dated between the replay floor and a newer one already
+  accepted is refused too, so it cannot put the older DEK back (spec §5.3).
 
 All of that is checked before any secret is touched: no KEK, seed or provider is used
 until the signature and the replay state pass (spec §7.1 steps 0 to 7). The DEK is
