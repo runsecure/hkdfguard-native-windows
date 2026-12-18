@@ -622,7 +622,111 @@ namespace hkdfguard {
     // contract. Throws HkdfGuardError on every failure; the caller zeroes
     // `out`.
     void ReadWrappedKeyFile(const char *path, uint8_t *out, FILE_ID_INFO *file_id) {
-        std::wstring wide_path = PathToWide(path);
+        ReadWrappedKeyFile(PathToWide(path), out, file_id);
+    }
+
+    bool IsRelativeKeyFilePath(std::string_view path) noexcept {
+        const auto sep = [](char c) { return c == '\\' || c == '/'; };
+        if (path.size() >= 2 && sep(path[0]) && sep(path[1])) {
+            return false; // \\server\share, \\?\..., \\.\...
+        }
+        const bool letter = path.size() >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'));
+        return !(letter && path[1] == ':' && sep(path[2])); // not X:\...
+    }
+
+    RelativeKeyFilePath ResolveRelativeKeyFilePath(const std::wstring &relative) {
+        // One handle on the working directory: its identity and its name
+        // both come from it, so a directory change racing this call cannot
+        // pair one directory's identity with another's name. Opened without
+        // following a reparse point, with no access beyond its attributes,
+        // and shared every way, so nothing anyone else does is blocked.
+        const HANDLE dir = CreateFileW(L".", FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                       nullptr);
+        if (dir == INVALID_HANDLE_VALUE) {
+            throw HkdfGuardError(FileOpenErrorCode(GetLastError()), "opening the working directory failed");
+        }
+        RelativeKeyFilePath result;
+        std::wstring dir_path;
+        try {
+            FILE_ID_INFO id{};
+            if (!GetFileInformationByHandleEx(dir, FileIdInfo, &id, sizeof(id))) {
+                throw HkdfGuardError(HKDFGUARD_ERR_FILE_IO, "reading the working directory's identity failed");
+            }
+            static_assert(sizeof(id.VolumeSerialNumber) + sizeof(id.FileId) == sizeof(result.directory));
+            std::memcpy(result.directory.data(), &id.VolumeSerialNumber, sizeof(id.VolumeSerialNumber));
+            std::memcpy(result.directory.data() + sizeof(id.VolumeSerialNumber), &id.FileId, sizeof(id.FileId));
+
+            // The name the directory was opened by, links not resolved
+            // further: the walk in ReadWrappedKeyFile judges every folder in
+            // it, as it would have judged the same path spelled in full.
+            DWORD needed = GetFinalPathNameByHandleW(dir, nullptr, 0, FILE_NAME_OPENED | VOLUME_NAME_DOS);
+            for (int attempt = 0; needed != 0 && attempt < 2; ++attempt) {
+                dir_path.assign(needed, L'\0');
+                const DWORD written =
+                    GetFinalPathNameByHandleW(dir, dir_path.data(), needed, FILE_NAME_OPENED | VOLUME_NAME_DOS);
+                if (written != 0 && written < needed) {
+                    dir_path.resize(written);
+                    needed = 0;
+                    break;
+                }
+                needed = written;
+            }
+            if (needed != 0 || dir_path.empty()) {
+                throw HkdfGuardError(HKDFGUARD_ERR_FILE_IO, "reading the working directory's path failed");
+            }
+        } catch (...) {
+            CloseHandle(dir);
+            throw;
+        }
+        CloseHandle(dir);
+        dir_path = StripExtendedPrefix(std::move(dir_path));
+        while (dir_path.size() > 3 && (dir_path.back() == L'\\' || dir_path.back() == L'/')) {
+            dir_path.pop_back(); // "C:\" keeps its separator; "C:\keys\" loses it
+        }
+
+        // Combined with the text as GetFullPathName would have combined it
+        // with the same directory, so a relative path names what it always
+        // named. Only a directory on a drive letter can anchor a rooted or
+        // drive-relative path; anywhere else (a share), the read refuses the
+        // result as not on a local drive.
+        const auto sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+        const bool on_drive = dir_path.size() >= 2 && dir_path[1] == L':';
+        std::wstring combined;
+        if (!relative.empty() && sep(relative[0])) {
+            // "\keys\app.key": the root of the directory's drive.
+            if (!on_drive) {
+                throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED, "path is not on a local drive");
+            }
+            combined = dir_path.substr(0, 2) + relative;
+        } else if (relative.size() >= 2 && relative[1] == L':') {
+            // "X:keys\app.key": relative to drive X's own directory, which
+            // is the working directory only when X is its drive. Another
+            // drive's directory has no identity to key a session on (spec
+            // 5.1), so it is refused rather than read.
+            if (!on_drive || CompareStringOrdinal(dir_path.c_str(), 1, relative.c_str(), 1, TRUE) != CSTR_EQUAL) {
+                throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT,
+                                     "a drive-relative path must name the working directory's drive");
+            }
+            combined = dir_path;
+            if (relative.size() > 2) {
+                if (!sep(combined.back())) {
+                    combined += L'\\';
+                }
+                combined.append(relative, 2);
+            }
+        } else {
+            combined = dir_path;
+            if (!sep(combined.back())) {
+                combined += L'\\';
+            }
+            combined += relative;
+        }
+        result.full = ExpectedFullPath(combined); // ".." and "." collapsed; nothing else read
+        return result;
+    }
+
+    void ReadWrappedKeyFile(const std::wstring &wide_path, uint8_t *out, FILE_ID_INFO *file_id) {
         std::wstring expected = StripExtendedPrefix(ExpectedFullPath(wide_path));
         RequireLocalDrivePath(expected);
 

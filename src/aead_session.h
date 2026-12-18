@@ -32,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -60,12 +61,15 @@ namespace hkdfguard::aead {
 
     // The lookup key of a session, as views: the caller identity's bytes,
     // the normalized service, and the key: the path exactly as passed, or
-    // the payload's bytes (compared byte for byte).
+    // the payload's bytes (compared byte for byte) - and for a relative
+    // path, the identity of the working directory it was relative to (spec
+    // 5.1; key_file.h RelativeKeyFilePath), empty otherwise.
     struct SessionKeyView {
         std::span<const uint8_t> identity;
         std::string_view service;
         std::string_view path;
         SessionKind kind = SessionKind::KeyFile;
+        std::span<const uint8_t> directory;
     };
 
     struct Session : std::enable_shared_from_this<Session> {
@@ -81,14 +85,22 @@ namespace hkdfguard::aead {
         std::vector<uint8_t> identity;
         std::string service; // normalized
         std::string path;    // the key file's path exactly as passed, or the payload's bytes
-        std::wstring path_wide; // a key file's path, for its refusal records; empty for a payload
+        std::wstring path_wide; // a key file's path as passed, for its records; empty for a payload
+        std::vector<uint8_t> directory; // a relative path's working directory identity; else empty
+        std::wstring read_path; // the key file read at open and every refresh: path_wide, resolved
         SessionSource source;   // the session's key, as its audit records name it
         std::array<uint8_t, kTotalLen> payload{};
         FILE_ID_INFO file_id{}; // a key file's; zero for a payload
         uint64_t dek_created_at = 0; // from the payload, authenticated at open
         OwnedHandle token; // the opener's, duplicated for impersonation
         std::array<uint8_t, 32> commitment{};
-        Budget *budgets[kAlgorithmCount] = {};
+        // Each algorithm's budget index (of the DEK, of K_chacha), and the
+        // budget itself once this session has encrypted with it: taken at
+        // the first encryption (SessionBudget in aead.cpp), given back when
+        // the session is destroyed - not when it ends, since a call already
+        // inside it may still be counting (spec 8).
+        BudgetIndex budget_index[kAlgorithmCount] = {};
+        std::atomic<Budget *> budgets[kAlgorithmCount] = {};
 
         // ---- The keys, under `lock`.
         SRWLOCK lock = SRWLOCK_INIT;
@@ -108,7 +120,8 @@ namespace hkdfguard::aead {
         std::atomic<uint32_t> max_failures{3};
         std::atomic<uint32_t> idle_seconds{900};
         // The DEK's age deadlines on the wall clock (spec 17.4), from the
-        // policy read at open and by each successful refresh.
+        // policy read at open and by every refresh attempt that read it,
+        // whatever the attempt's outcome.
         std::atomic<uint64_t> encrypt_deadline{kNoDeadline};
         std::atomic<uint64_t> use_deadline{kNoDeadline};
 
@@ -144,6 +157,7 @@ namespace hkdfguard::aead {
         AuditOp op = AuditOp::Encrypt;
         SessionKeyView key;
         const char *path = nullptr; // a key file's NUL-terminated path (== key.path); null for a payload
+        const std::wstring *read_path = nullptr; // a relative key file's resolved path; else null
     };
 
     // Opens a session (spec 5.2 step 3 and 16.4, after the policy read and
@@ -183,5 +197,10 @@ namespace hkdfguard::aead {
     // (opens and refreshes), since the process started.
     uint64_t TestKeyFileReads() noexcept;
     uint64_t TestReveals() noexcept;
+
+    // Runs `hook` inside OpenSession, just after the refresher is started
+    // and before the cache publishes the session: a slow open, for the
+    // refresher to meet. An empty function removes it.
+    void SetTestOpenHook(std::function<void(Session &)> hook);
 #endif
 } // namespace hkdfguard::aead

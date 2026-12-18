@@ -2,9 +2,11 @@
 
 #include <windows.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace hkdfguard_nofollow {
     struct FolderChain; // no_follow_open.h
@@ -29,6 +31,35 @@ namespace hkdfguard {
     // payload was read through, so an encrypt/decrypt session can tell when
     // a different file is at the path. Not secret.
     void ReadWrappedKeyFile(const char *path, uint8_t *out, FILE_ID_INFO *file_id = nullptr);
+
+    // The same, for a path already in UTF-16: an encrypt/decrypt session's
+    // resolved path (ResolveRelativeKeyFilePath), read at its open and at
+    // every refresh.
+    void ReadWrappedKeyFile(const std::wstring &path, uint8_t *out, FILE_ID_INFO *file_id = nullptr);
+
+    // Whether `path` (UTF-8, already checked by CheckKeyFilePath) depends on
+    // the working directory: anything but "X:\..." and "\\..." (either
+    // separator). Reads nothing.
+    bool IsRelativeKeyFilePath(std::string_view path) noexcept;
+
+    // A relative key-file path as an encrypt/decrypt session keys and reads
+    // it (docs/specs/aead-sessions-v1.md 5.1, aead-sessions-v1-windows.md
+    // 6.2): the working directory's identity - its volume serial number
+    // then its 128-bit file ID, from one handle opened on "." without
+    // following a reparse point - and the path resolved against that same
+    // handle's name, once, so a later directory change cannot redirect it.
+    struct RelativeKeyFilePath {
+        std::array<uint8_t, 24> directory{};
+        std::wstring full;
+    };
+
+    // Resolves `relative` (UTF-16, IsRelativeKeyFilePath true). A rooted
+    // path ("\keys\app.key") takes the directory's drive; a
+    // drive-relative one ("X:keys\app.key") must name the directory's own
+    // drive, or INVALID_ARGUMENT. Throws HkdfGuardError: FILE_NOT_FOUND,
+    // FILE_ACCESS_DENIED or FILE_IO if the directory can't be opened or
+    // read, FILE_UNTRUSTED for a rooted path from a directory on no drive.
+    RelativeKeyFilePath ResolveRelativeKeyFilePath(const std::wstring &relative);
 
     // Which object in a key file's path a security descriptor belongs to:
     // the file itself, a folder between the drive root and the file (its

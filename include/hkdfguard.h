@@ -784,7 +784,12 @@ HKDFGUARD_API int hkdfguard_harden_process_with_flags(unsigned int flags);
  * session, user SID, integrity level, and whether it is restricted or an
  * AppContainer -- the thread's impersonation token if it has one, else
  * the process token), the service and the path exactly as passed: two
- * spellings of one file are two sessions, so use one spelling. A call
+ * spellings of one file are two sessions, so use one spelling. A relative
+ * path is also identified by the current directory (its volume and file
+ * ID) and resolved against it once: after SetCurrentDirectory the same
+ * spelling opens another session, and an open session keeps reading the
+ * file it was opened on. A drive-relative path ("Q:app.key") must name
+ * the current directory's drive, or HKDFGUARD_ERR_INVALID_ARGUMENT. A call
  * made while impersonating another client never uses another identity's
  * session: it opens its own, with every check made for it. The refresher
  * impersonates the token that opened the session, so a revoked KEK grant

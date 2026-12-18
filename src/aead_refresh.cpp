@@ -127,8 +127,21 @@ namespace hkdfguard::aead {
 
         VOID CALLBACK EndCallback(PTP_CALLBACK_INSTANCE /*instance*/, PVOID context) {
             const std::unique_ptr<WorkContext> work(static_cast<WorkContext *>(context));
-            if (SessionCache::Remove(*work->session)) {
+            Session &s = *work->session;
+            if (SessionCache::Remove(s)) {
                 RetireSession(work->session);
+            } else {
+                // Not in the cache as this session: still being opened (a
+                // slow open found idle before the cache published it), or
+                // already replaced. Unless it has ended, it keeps its
+                // refresher: the request is cleared and the timer rearmed,
+                // so a later tick decides again (a published session that
+                // is still idle is ended then).
+                const std::scoped_lock lock(s.sched);
+                if (!s.ended) {
+                    s.end_requested = false;
+                    RearmLocked(s, NowMs());
+                }
             }
             g_outstanding.fetch_sub(1);
         }
@@ -240,7 +253,8 @@ namespace hkdfguard::aead {
             bool file_changed = false; // a key file's bytes or identity changed: end (spec 5.4 step 2.3)
             bool expired = false;      // the DEK is past PayloadMaxAgeSeconds: end (spec 17.4)
             bool mismatch = false;     // the reveal produced another DEK (spec 5.6)
-            DekDeadlines deadlines;    // from the policy just read, installed on success
+            bool policy_read = false;  // the age policy was read: `deadlines` holds its verdict
+            DekDeadlines deadlines;    // from the policy just read, stored whatever the attempt's outcome
         };
 
         // Spec 5.4 step 3: what an attempt that has returned does with its
@@ -286,10 +300,16 @@ namespace hkdfguard::aead {
                     failures_before = s.failures;
                     s.failures = 0;
                     s.last_reveal.store(s.attempt_start);
-                    s.encrypt_deadline.store(outcome.deadlines.encrypt);
-                    s.use_deadline.store(outcome.deadlines.use);
                 } else {
                     suspension = CountFailureLocked(s, mismatch ? kDekMismatchName : AuditCodeName(code));
+                }
+                // The deadlines of the policy this attempt read, whether or
+                // not the key file or the provider answered (spec 17.4): a
+                // tightened limit applies to the next call even while
+                // refreshes fail.
+                if (!discard && outcome.policy_read) {
+                    s.encrypt_deadline.store(outcome.deadlines.encrypt);
+                    s.use_deadline.store(outcome.deadlines.use);
                 }
                 // Whatever is left in staging - an abandoned or failed
                 // attempt's keys, or the old active keys after a swap
@@ -348,29 +368,14 @@ namespace hkdfguard::aead {
                         throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "payload age policy invalid");
                     }
 
-                    // 2. The key file, with every hkdfguard_open_file check -
-                    // or, for a wrapped-key session, the stored payload: no
-                    // file, and no change to detect (spec 16.5).
-                    std::array<uint8_t, kTotalLen> payload = s.payload;
-                    if (s.kind == SessionKind::KeyFile) {
-                        FILE_ID_INFO file_id{};
-                        try {
-                            NoteKeyFileRead();
-                            ReadWrappedKeyFile(s.path.c_str(), payload.data(), &file_id);
-                        } catch (const HkdfGuardError &e) {
-                            LogSessionKeyFileRefused(AuditOp::SessionRefresh, s.path_wide, e.code());
-                            throw;
-                        }
-                        // 3. Changed: end the session, reveal nothing.
-                        outcome.file_changed =
-                            payload != s.payload || std::memcmp(&file_id, &s.file_id, sizeof(file_id)) != 0;
-                    }
-
-                    // The DEK's age under the policy just read (spec 17.4):
-                    // past PayloadMaxAgeSeconds, or dated ahead while a limit
-                    // is set, ends the session rather than counting a
-                    // failure. The payload is the one authenticated at open.
-                    if (!outcome.file_changed && age->any()) {
+                    // The DEK's age under the policy just read (spec 17.4),
+                    // decided before the key file or the provider is reached,
+                    // so it holds whether or not they answer. Past
+                    // PayloadMaxAgeSeconds, or dated ahead while a limit is
+                    // set, ends the session rather than counting a failure.
+                    // The payload is the one authenticated at open.
+                    outcome.policy_read = true;
+                    if (age->any()) {
                         const uint64_t wall = WallClockNow();
                         outcome.deadlines = ComputeDeadlines(*age, s.dek_created_at);
                         const bool future = s.dek_created_at > wall + kFutureToleranceSeconds;
@@ -382,9 +387,33 @@ namespace hkdfguard::aead {
                         }
                     }
 
+                    // 2. The key file, with every hkdfguard_open_file check -
+                    // or, for a wrapped-key session, the stored payload: no
+                    // file, and no change to detect (spec 16.5). Not read for
+                    // a session the age limit ends.
+                    std::array<uint8_t, kTotalLen> payload = s.payload;
+                    if (s.kind == SessionKind::KeyFile && !outcome.expired) {
+                        FILE_ID_INFO file_id{};
+                        try {
+                            NoteKeyFileRead();
+                            ReadWrappedKeyFile(s.read_path, payload.data(), &file_id);
+                        } catch (const HkdfGuardError &e) {
+                            LogSessionKeyFileRefused(AuditOp::SessionRefresh, s.path_wide, e.code());
+                            throw;
+                        }
+                        // 3. Changed: end the session, reveal nothing.
+                        outcome.file_changed =
+                            payload != s.payload || std::memcmp(&file_id, &s.file_id, sizeof(file_id)) != 0;
+                    }
+
                     if (!outcome.file_changed && !outcome.expired) {
                         // 4. The reveal, into staging (spec 7.4).
                         Staging work(staging.scratch());
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+                        if (injection == RefreshInjection::FailReveal) {
+                            throw HkdfGuardError(g_injection_code.load(), "injected provider failure");
+                        }
+#endif
                         NoteReveal();
                         (void)UnwrapCore(s.service, payload, work, staging.dek());
                         work.Wipe();
@@ -499,6 +528,10 @@ namespace hkdfguard::aead {
         for (const std::shared_ptr<Session> &session : SessionCache::Snapshot()) {
             Tick(*session);
         }
+    }
+
+    void TestRefreshTickOne(Session &session) {
+        Tick(session);
     }
 
     void TestWaitForRefreshIdle() noexcept {

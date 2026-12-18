@@ -23,8 +23,22 @@ namespace hkdfguard::aead {
             std::string service;
             std::string path; // or the payload's bytes
             SessionKind kind = SessionKind::KeyFile;
+            std::vector<uint8_t> directory;
 
-            [[nodiscard]] SessionKeyView view() const noexcept { return {identity, service, path, kind}; }
+            StoredKey() = default;
+            StoredKey(std::vector<uint8_t> identity_in, std::string service_in, std::string path_in, SessionKind kind_in,
+                      std::vector<uint8_t> directory_in)
+                : identity(std::move(identity_in)), service(std::move(service_in)), path(std::move(path_in)),
+                  kind(kind_in), directory(std::move(directory_in)) {}
+            // Not secret, but a payload's bytes: wiped when the entry goes
+            // (spec 16.4 step 7).
+            ~StoredKey() { SecureZeroMemory(path.data(), path.size()); }
+            StoredKey(const StoredKey &) = default;
+            StoredKey &operator=(const StoredKey &) = default;
+            StoredKey(StoredKey &&) noexcept = default;
+            StoredKey &operator=(StoredKey &&) noexcept = default;
+
+            [[nodiscard]] SessionKeyView view() const noexcept { return {identity, service, path, kind, directory}; }
         };
 
         // Each part preceded by its length, so no two keys hash the same way
@@ -62,6 +76,7 @@ namespace hkdfguard::aead {
                 Mix(h, k.identity);
                 Mix(h, std::span(reinterpret_cast<const uint8_t *>(k.service.data()), k.service.size()));
                 Mix(h, std::span(reinterpret_cast<const uint8_t *>(k.path.data()), k.path.size()));
+                Mix(h, k.directory);
                 return static_cast<size_t>(h);
             }
 
@@ -74,7 +89,9 @@ namespace hkdfguard::aead {
             static bool Same(const SessionKeyView &a, const SessionKeyView &b) noexcept {
                 return a.kind == b.kind && a.service == b.service && a.path == b.path &&
                        a.identity.size() == b.identity.size() &&
-                       std::equal(a.identity.begin(), a.identity.end(), b.identity.begin());
+                       std::equal(a.identity.begin(), a.identity.end(), b.identity.begin()) &&
+                       a.directory.size() == b.directory.size() &&
+                       std::equal(a.directory.begin(), a.directory.end(), b.directory.begin());
             }
 
             bool operator()(const StoredKey &a, const StoredKey &b) const noexcept { return Same(a.view(), b.view()); }
@@ -187,7 +204,7 @@ namespace hkdfguard::aead {
             auto mine = std::make_shared<Opening>();
             bool raced = false;
             bool full = false;
-            {
+            try {
                 const ExclusiveGuard guard(g_lock);
                 if (Map().contains(request.key)) {
                     raced = true; // another call got here first: use or wait for its entry
@@ -214,10 +231,18 @@ namespace hkdfguard::aead {
                         StoredKey key{{request.key.identity.begin(), request.key.identity.end()},
                                       std::string(request.key.service),
                                       std::string(request.key.path),
-                                      request.key.kind};
+                                      request.key.kind,
+                                      {request.key.directory.begin(), request.key.directory.end()}};
                         Map().emplace(std::move(key), Entry{nullptr, mine});
                     }
                 }
+            } catch (...) {
+                // Out of memory: the sessions already evicted are out of the
+                // map, and are retired all the same.
+                for (const std::shared_ptr<Session> &session : evicted) {
+                    RetireSession(session);
+                }
+                throw;
             }
             for (const std::shared_ptr<Session> &session : evicted) {
                 RetireSession(session);
@@ -274,7 +299,7 @@ namespace hkdfguard::aead {
         try {
             SessionMap &map = Map();
             const ExclusiveGuard guard(g_lock);
-            const SessionKeyView key{session.identity, session.service, session.path, session.kind};
+            const SessionKeyView key{session.identity, session.service, session.path, session.kind, session.directory};
             const auto it = map.find(key);
             if (it == map.end() || it->second.session.get() != &session) {
                 return false;

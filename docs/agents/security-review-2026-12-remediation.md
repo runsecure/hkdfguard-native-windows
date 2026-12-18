@@ -415,6 +415,14 @@ change how the session cache key is built, so do them together.
   - a count at or above the threshold (use the budget test override): the entry is kept;
   - two sessions on one DEK: the entry survives until both end.
 - **Done when:** the size stays bounded in a loop over 10,000 distinct DEKs.
+- **Status (2026-12-18):** done; the elevated `aead_sessions` run passes.
+  - `BudgetFor` is replaced by `BudgetIndexOf` (computed at open),
+    `AcquireBudget` / `ReleaseBudget` (holder count under the registry lock), and
+    `SessionBudget` in `aead.cpp` (taken at the first encryption).
+  - A session gives its budgets back in `~Session`, not when it ends. A call already
+    inside an ended session may still be counting.
+  - Tests: `BudgetRegistryChecks`, which covers all four cases plus the 10,000-DEK loop.
+    Seams: `SetTestBudgetKeepThreshold` and `TestBudgetEntries`.
 
 ### AEAD-2 · Low to Medium · Verified: relative key-file paths are cached without the working directory
 
@@ -447,6 +455,20 @@ change how the session cache key is built, so do them together.
     Linux does the same.
 - **Done when:** the confirm test passes, and a refresh after a directory change reads
   the file the session was opened on.
+- **Status (2026-12-18):** done, together with AEAD-5; the elevated
+  `aead_sessions` run passes.
+  - `key_file.cpp`:
+    - `IsRelativeKeyFilePath` decides; `ResolveRelativeKeyFilePath` makes one handle on
+      `.` and takes both the identity and the directory's name from it.
+    - A new `ReadWrappedKeyFile(std::wstring)` overload reads the resolved path.
+  - Cache key: `SessionKeyView::directory`.
+  - Each session stores `read_path`, which its open and every refresh read.
+  - One behaviour is new and has no Linux counterpart, because Linux has no drives. A
+    drive-relative path to another drive (`Q:app.key` when the working directory is on
+    `C:`) fails with `INVALID_ARGUMENT`. That directory has no handle to key a session
+    on. Note it in the PR.
+  - Tests: `RelativePathChecks`: the confirm scenario, a refresh while in the other
+    directory, and resolver unit cases.
 
 ### AEAD-3 · Low · Verified: age deadlines are updated only by a successful refresh, and an unreadable key file skips the max-age check
 
@@ -476,6 +498,13 @@ change how the session cache key is built, so do them together.
   5. Assert encrypt is refused with the code §17.4 names.
 - **Done when:** that test passes, and the same test with the provider failing instead
   of the key file also passes.
+- **Status (2026-12-18):** done; the elevated `aead_sessions` run passes.
+  - `AttemptOutcome::policy_read`.
+  - The age verdict is now made before the key file is read, which is skipped once the
+    DEK has expired.
+  - `FinishAttempt` stores deadlines in every branch except discard.
+  - Tests: `AgeOnFailedRefreshChecks`, for both a key file renamed away and
+    `RefreshInjection::FailReveal`.
 
 ### AEAD-4 · Low · Verified in code, trigger needs a slow open: a session can permanently stop refreshing
 
@@ -499,6 +528,11 @@ change how the session cache key is built, so do them together.
 - **Test:** add a test seam that delays `OpenSession`. With `SessionIdleSeconds = 1` and
   a 2-second delay, assert the refresh counter (`g_test_reveals`) still advances after
   the refresh period.
+- **Status (2026-12-18):** done, with both fixes; the elevated `aead_sessions` run
+  passes.
+  - Seams: `SetTestOpenHook` and `TestRefreshTickOne`.
+  - Test: `SlowOpenChecks`. It requires the same session to keep revealing, so an idle
+    reopen cannot pass it.
 
 ### AEAD-5 · Low · Reported: payload and path are re-read from caller memory, which can permanently poison a cache entry
 
@@ -519,6 +553,14 @@ change how the session cache key is built, so do them together.
     view from that copy.
   - Publish and erase using the iterator or the `StoredKey` saved at insertion, never a
     new lookup over caller memory.
+- **Status (2026-12-18):** done, with AEAD-2.
+  - `UsableSession` copies the key once.
+  - Every view is built from that copy: the lookup, the stored key, the open, the
+    session's fields, and the publish lookup. So the publish lookup no longer reads
+    caller memory.
+  - A path found to contain a NUL after its length was taken fails with
+    `INVALID_ARGUMENT`.
+  - No test: a racing writer is not reproducible deterministically.
 
 ### AEAD info items
 
@@ -528,6 +570,18 @@ change how the session cache key is built, so do them together.
 | AEAD-7 | `src/aead.cpp:317`; `aead_cache.cpp` `StoredKey` | `Session::path` (a second full copy of a wrapped-key session's payload) and the cache's `StoredKey::path` are freed without being wiped (§16.4 step 7). They are not secret. *Reported.* | Wipe both when the session ends. |
 | AEAD-8 | `src/aead.cpp:528-529`, `:636-637`; `aead_cache.cpp:199` | `std::optional<SharedUse> use` is declared before `session`, so on an exception the owning pointer is released before the lock. Safe today. On the out-of-memory path at `aead_cache.cpp:199`, sessions already evicted are dropped without being retired. *Reported.* | Swap the two declarations; retire evicted sessions on that path. |
 | AEAD-9 | `src/wrap_core.cpp:78-103`, `src/aes_gcm.cpp:148` | On re-wrap, the new payload's wrapping key and its CNG key object are not in protected pages. The spec does not require it; `hkdfguard_wrap_dek` has the same exposure. *Reported.* | Optional: route through staging. |
+
+**Status of the info items (2026-12-18):**
+- **AEAD-6:** done.
+  - `OutOverlapsInput` runs first in both cores, the payload included, with negative
+    lengths taken as 0.
+  - Tests: four cases in the overlap block, and one wrapped case.
+- **AEAD-7:** done. `~Session` wipes `path`, and `StoredKey`'s destructor wipes its own.
+- **AEAD-8:** done.
+  - `session` is declared before `use` in both cores.
+  - `UsableSession` releases the lock before its own throw.
+  - `FindOrOpen` retires evicted sessions when the insert throws.
+- **AEAD-9:** not done. It is optional.
 
 ---
 

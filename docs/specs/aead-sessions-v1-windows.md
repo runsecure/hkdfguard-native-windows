@@ -205,26 +205,45 @@ For a key-file path that is not absolute, the Windows identity of the working di
 That identity is part of the session's cache key. The path is resolved against that
 directory once, and the session's opens and refreshes read the file it names.
 
+- **Which paths are relative:** every path except `X:\...` and `\\...` (either separator).
+- **Resolution:** the name comes from the same handle as the identity
+  (`GetFinalPathNameByHandleW`, `FILE_NAME_OPENED`). So a directory change racing the call
+  cannot pair one directory's identity with another's name. The relative text is then
+  combined with that name the way `GetFullPathNameW` would combine it:
+  - a rooted path (`\keys\app.key`) takes the directory's drive;
+  - a drive-relative path (`X:keys\app.key`) is accepted only when `X` is the working
+    directory's drive. Another drive's directory has no identity to key on, so such a path
+    fails with `INVALID_ARGUMENT`.
+- The resolved path then gets every `hkdfguard_open_file` check, as an absolute path
+  would.
+
 An absolute path makes no directory query.
 
-*Status:* not yet implemented. Today the cache key is the path as spelled
-(remediation AEAD-2, §10).
+*Status:* implemented (remediation AEAD-2 with AEAD-5, §10). The caller's path or payload
+is copied once per call, and the lookup, the open and the publish all use that copy.
 
 ### 6.3 Encryption budget (spec §8, §16.9)
 
-The registry and its keep threshold (2^16) are as spec §8 describes. The test seam that
-lowers the threshold uses the existing `SetTestBudgetLimits` mechanism.
+The registry and its keep threshold (2^16) are as spec §8 describes.
+- A session takes its entry at its first encryption with an algorithm, and gives it back
+  when the session object is destroyed. That happens after it ends and after the last
+  call inside it has returned.
+- An entry that no session holds is removed if its count is below the threshold.
+- Test seams: `SetTestBudgetKeepThreshold` lowers the threshold, and `TestBudgetEntries`
+  counts the entries.
 
-*Status:* not yet implemented. Today entries are created when a session opens and are
-never removed (remediation AEAD-1, §10).
+*Status:* implemented (remediation AEAD-1, §10).
 
 ### 6.4 Age limits on open sessions (spec §17.4)
 
-*Status:* not yet implemented.
-- **Target:** deadlines are stored after every refresh attempt that read the policy,
-  whatever its outcome, and a DEK past `PayloadMaxAgeSeconds` ends the session even when
-  the key file or provider failed.
-- **Today:** deadlines are stored only on a successful refresh (remediation AEAD-3, §10).
+- Deadlines are stored after every refresh attempt that read the policy, whatever its
+  outcome.
+- The age verdict comes before the key file is read, so a DEK past
+  `PayloadMaxAgeSeconds` ends the session even when the key file or provider fails.
+- A session's idle clock starts when it is published, not when its open began. A slow
+  open therefore cannot be ended as idle by its own first refresh (remediation AEAD-4).
+
+*Status:* implemented (remediation AEAD-3, §10).
 
 ---
 
@@ -323,14 +342,14 @@ Still to do (spec §17.6 as amended; §10):
 
 | Spec section | Amendment | Windows status | Remediation ID |
 |---|---|---|---|
-| §5.1 | Relative paths keyed by working-directory identity | To do | AEAD-2 (with AEAD-5) |
-| §8, §16.9 | Budget entries created at first encryption, dropped below 2^16 | To do | AEAD-1 |
+| §5.1 | Relative paths keyed by working-directory identity | Done | AEAD-2 (with AEAD-5) |
+| §8, §16.9 | Budget entries created at first encryption, dropped below 2^16 | Done | AEAD-1 |
 | §17.1 | `dek_created_at` read only from authenticated bytes | To do (the field and its binding are implemented) | ABI-1 |
-| §17.4 | Age deadlines from every policy read; max age ends a failing session | To do | AEAD-3 |
+| §17.4 | Age deadlines from every policy read; max age ends a failing session | Done | AEAD-3 |
 | §17.6 | `rewrap --fingerprint`, no-op refusal, 1016 after replacement, failure event | To do | Linux F1, F9 (not in the Windows brief) |
 | §17.6 | Mode rule | Windows equivalent in §8 item 5; exact-shape check to do | CLI-5 |
 | §17.7 | `old_provider` and Warning severity in 1016; the lower-provider warning (§7) | To do | Linux F7 (not in the Windows brief) |
-| `dek-delivery-v1.md` §5.3 | Refuse an envelope older than the newest accepted | To do | DEL-1 |
+| `dek-delivery-v1.md` §5.3 | Refuse an envelope older than the newest accepted | Done | DEL-1 |
 
 Update the status column, and the matching "Status" notes above, in the same change as
 the code.

@@ -42,6 +42,8 @@ namespace hkdfguard::aead {
     void SetTestManualRefresher(bool manual) noexcept;
     // Runs one timer tick for every open session, on this thread.
     void TestRefreshTick();
+    // Runs one timer tick for `session` alone, cached or not.
+    void TestRefreshTickOne(Session &session);
     // Waits until no attempt or end work item is queued or running.
     void TestWaitForRefreshIdle() noexcept;
 
@@ -50,6 +52,7 @@ namespace hkdfguard::aead {
         Fail,          // every attempt fails with the given code, before the policy read
         Hang,          // every attempt sleeps hang_ms first
         SubstituteDek, // every attempt's revealed DEK has a bit flipped
+        FailReveal,    // every attempt fails with the given code at the reveal, after the policy and key file
     };
     void SetTestRefreshInjection(RefreshInjection kind, int32_t code = 0, uint32_t hang_ms = 0) noexcept;
 #endif

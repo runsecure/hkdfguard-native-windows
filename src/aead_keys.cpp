@@ -18,6 +18,7 @@ namespace hkdfguard::aead {
     namespace {
         constexpr uint64_t kBudgetLimit = uint64_t{1} << 31;
         constexpr uint64_t kBudgetWarning = uint64_t{1} << 28;
+        constexpr uint64_t kBudgetKeepThreshold = uint64_t{1} << 16;
 
         // Both keys, in one protected allocation. Created at most once
         // and never released: they live as long as the process, and
@@ -37,7 +38,7 @@ namespace hkdfguard::aead {
 
         std::mutex g_budget_lock;
 
-        using BudgetMap = std::map<std::array<uint8_t, 32>, std::unique_ptr<Budget>>;
+        using BudgetMap = std::map<BudgetIndex, std::unique_ptr<Budget>>;
 
         // Leaked with the process: never destroyed at DLL detach. Made on
         // first use, under g_budget_lock.
@@ -49,6 +50,7 @@ namespace hkdfguard::aead {
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
         std::atomic<uint64_t> g_test_warning{0};
         std::atomic<uint64_t> g_test_limit{0};
+        std::atomic<uint64_t> g_test_keep{0};
 #endif
 
         ProcessKeys &Keys() {
@@ -90,20 +92,35 @@ namespace hkdfguard::aead {
         HmacSha256(staging, Keys().process_key(), dek, out);
     }
 
-    Budget &BudgetFor(Staging &staging, std::span<const uint8_t, kKeyLen> key) {
-        std::array<uint8_t, 32> index{};
-        {
-            const Staging::Scope scope(staging);
-            const std::span<uint8_t, 32> mac = staging.Take<32>();
-            HmacSha256(staging, Keys().budget_key(), key, mac);
-            std::ranges::copy(mac, index.begin()); // public: an opaque index, not a key
-        }
+    BudgetIndex BudgetIndexOf(Staging &staging, std::span<const uint8_t, kKeyLen> key) {
+        BudgetIndex index{};
+        const Staging::Scope scope(staging);
+        const std::span<uint8_t, 32> mac = staging.Take<32>();
+        HmacSha256(staging, Keys().budget_key(), key, mac);
+        std::ranges::copy(mac, index.begin()); // public: an opaque index, not a key
+        return index;
+    }
+
+    Budget &AcquireBudget(const BudgetIndex &index) {
         const std::scoped_lock guard(g_budget_lock);
         std::unique_ptr<Budget> &slot = Budgets()[index];
         if (!slot) {
             slot = std::make_unique<Budget>();
         }
+        ++slot->holders;
         return *slot;
+    }
+
+    void ReleaseBudget(const BudgetIndex &index) noexcept {
+        const std::scoped_lock guard(g_budget_lock);
+        BudgetMap &budgets = Budgets();
+        const auto it = budgets.find(index);
+        if (it == budgets.end() || it->second->holders == 0) {
+            return; // unreachable: every release matches an acquire
+        }
+        if (--it->second->holders == 0 && it->second->count.load() < BudgetKeepThreshold()) {
+            budgets.erase(it);
+        }
     }
 
     uint64_t BudgetLimit() noexcept {
@@ -124,6 +141,15 @@ namespace hkdfguard::aead {
         return kBudgetWarning;
     }
 
+    uint64_t BudgetKeepThreshold() noexcept {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        if (const uint64_t keep = g_test_keep.load(); keep != 0) {
+            return keep;
+        }
+#endif
+        return kBudgetKeepThreshold;
+    }
+
     BudgetResult ConsumeBudget(Budget &budget) noexcept {
         const uint64_t limit = BudgetLimit();
         const uint64_t now = budget.count.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -138,6 +164,15 @@ namespace hkdfguard::aead {
     void SetTestBudgetLimits(uint64_t warning, uint64_t limit) noexcept {
         g_test_warning.store(warning);
         g_test_limit.store(limit);
+    }
+
+    void SetTestBudgetKeepThreshold(uint64_t keep) noexcept {
+        g_test_keep.store(keep);
+    }
+
+    size_t TestBudgetEntries() noexcept {
+        const std::scoped_lock guard(g_budget_lock);
+        return Budgets().size();
     }
 #endif
 } // namespace hkdfguard::aead

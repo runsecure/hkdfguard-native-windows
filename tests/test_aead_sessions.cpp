@@ -35,6 +35,7 @@
 #include "event_log.h" // SetTestEventCapture, TestCapturedEvents
 #include "hkdf_errors.h"
 #include "kek_v2.h" // DeleteV2Kek
+#include "key_file.h" // IsRelativeKeyFilePath, ResolveRelativeKeyFilePath
 #include "policy.h"
 #include "secure_pages.h" // SetTestVirtualLockFault, kMemProt*
 #include "wire_format.h"
@@ -530,6 +531,15 @@ void ArgumentChecks() {
         const int adjacent = enc(0, 200, nullptr, 0, 200, 8);
         Check(adjacent == HKDFGUARD_ERR_FILE_NOT_FOUND,
               "overlap: encrypt, `plaintext` just after `out` is no overlap" + Code(adjacent));
+        // A second argument error with the overlap (remediation AEAD-6):
+        // still nothing written, so the plaintext `out` shares survives.
+        std::ranges::fill(buf, uint8_t{0xA5}); // the call above zeroed its `out`, as it should
+        Check(enc(0, 200, nullptr, -1, 0, 8) == HKDFGUARD_ERR_INVALID_ARGUMENT && intact(),
+              "overlap: encrypt, `out` == `plaintext` with a negative aad_len: nothing written");
+        Check(enc(0, 200, nullptr, 5, 100, 8) == HKDFGUARD_ERR_INVALID_ARGUMENT && intact(),
+              "overlap: encrypt, `out` over `plaintext` with a NULL aad of length 5: nothing written");
+        Check(enc(0, 200, buf.data() + 150, 20, 500, -1) == HKDFGUARD_ERR_INVALID_ARGUMENT && intact(),
+              "overlap: encrypt, `aad` inside `out` with a negative plaintext_len: nothing written");
 
         std::ranges::fill(buf, uint8_t{0xA5});
         std::memcpy(buf.data(), v.value, static_cast<size_t>(v_len));
@@ -546,6 +556,8 @@ void ArgumentChecks() {
               "overlap: decrypt, `out` inside `value`: INVALID_ARGUMENT, nothing written");
         Check(dec(300, 64, buf.data() + 360, 9, 0) == HKDFGUARD_ERR_INVALID_ARGUMENT && buf == before,
               "overlap: decrypt, `aad` overlapping `out`: INVALID_ARGUMENT, nothing written");
+        Check(dec(0, v_len, nullptr, -1, 0) == HKDFGUARD_ERR_INVALID_ARGUMENT && buf == before,
+              "overlap: decrypt, `out` == `value` with a negative aad_len: nothing written");
     }
 
     // Algorithms: refused before the key file, on both functions.
@@ -1384,6 +1396,10 @@ void BudgetChecks(const Fixture& f) {
     const std::string b = f.OtherSpelling(L"budget.key");
     const std::vector<uint8_t> pt = Bytes(kSecretPlaintext);
     aead::SetTestBudgetLimits(4, 8);
+    // Every count here is kept across the idle eviction below: spec 8 drops
+    // a count only below the keep threshold, lowered through its seam
+    // (BudgetRegistryChecks covers a count below it being dropped).
+    aead::SetTestBudgetKeepThreshold(1);
     TakeEvents();
 
     std::vector<int> codes;
@@ -1425,7 +1441,7 @@ void BudgetChecks(const Fixture& f) {
 
     Flush();
     Check(EncryptVia(false, kService, a, 1, {}, pt).rc == HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED,
-          "budget: an idle eviction and reopen does not reset the count");
+          "budget: an idle eviction and reopen does not reset a count at or above the keep threshold");
     for (int i = 0; i < 7; ++i) {
         (void)EncryptVia(false, kService, a, 2, {}, pt);
     }
@@ -1436,6 +1452,7 @@ void BudgetChecks(const Fixture& f) {
               Field(WithId(events, 2010)[0].text, L"algorithm") == L"chachapoly",
           "budget: ChaCha's own 1011 and 2010");
     aead::SetTestBudgetLimits(0, 0);
+    aead::SetTestBudgetKeepThreshold(0);
 }
 
 void RefreshChecks(const Fixture& f) {
@@ -1915,6 +1932,13 @@ void WrappedArgumentChecks() {
                   HKDFGUARD_ERR_INVALID_ARGUMENT &&
               shared == shared_before,
           "wrapped: `out` overlapping the payload is INVALID_ARGUMENT with nothing written");
+    len = 200;
+    Check(aead::EncryptWrappedImpl(kArgService, shared.data(), static_cast<int>(payload.size()), 1, nullptr, -1,
+                                   pt.data(), static_cast<int>(pt.size()),
+                                   reinterpret_cast<char*>(shared.data()) + 64, &len) ==
+                  HKDFGUARD_ERR_INVALID_ARGUMENT &&
+              shared == shared_before,
+          "wrapped: `out` overlapping the payload with a negative aad_len: nothing written (AEAD-6)");
 
     // A size probe opens no session and reaches no provider.
     const uint64_t reveals = aead::TestReveals();
@@ -2101,7 +2125,8 @@ void WrappedSessionChecks(const Fixture& f) {
     auto s1 = FindPayloadSession(payload);
     auto s2 = FindPayloadSession(second);
     auto sf = FindSession(f.Path(L"main.key"));
-    Check(s1 && s2 && s1 != s2 && s1->budgets[0] == s2->budgets[0] && sf && sf->budgets[0] == s1->budgets[0],
+    Check(s1 && s2 && s1 != s2 && s1->budgets[0].load() != nullptr && s1->budgets[0].load() == s2->budgets[0].load() &&
+              sf && sf->budgets[0].load() == s1->budgets[0].load(),
           "wrapped: two payloads of one DEK, and its key file, are separate sessions sharing one budget");
 
     // Refresh re-reveals the stored payload, reading no file.
@@ -2151,6 +2176,286 @@ void WrappedSessionChecks(const Fixture& f) {
     Check(aead::WrappedKeyReleaseImpl(kService, second.data(), static_cast<int>(second.size())) == HKDFGUARD_OK &&
               EncryptWrapped(kService, third, 1, pt).rc == HKDFGUARD_OK,
           "limits: a release frees a place");
+    SetPolicy(BasePolicy());
+    Flush();
+}
+
+// AEAD-1 (spec 8 and 16.9): a budget entry exists from a session's first
+// encryption, and goes with the last session holding it unless its count
+// has reached the keep threshold.
+void BudgetRegistryChecks(const Fixture& f) {
+    Flush();
+    SetPolicy(BasePolicy());
+    const std::vector<uint8_t> pt = Bytes(kSecretPlaintext);
+    // A well-formed value under main.key's DEK: any other DEK's session
+    // opens, reveals and fails its tag on it.
+    const Sealed foreign = EncryptVia(false, kService, f.Path(L"main.key"), 1, {}, pt);
+    Flush();
+    const size_t base = aead::TestBudgetEntries();
+    const auto release = [](const std::vector<uint8_t>& payload) {
+        return aead::WrappedKeyReleaseImpl(kService, payload.data(), static_cast<int>(payload.size()));
+    };
+
+    {
+        const std::vector<uint8_t> p = Fixture::Wrap(kService, RandomDek());
+        std::vector<uint8_t> opened;
+        const int rc = DecryptWrapped(kService, p, 1, foreign.value, opened);
+        Check(foreign.rc == HKDFGUARD_OK && rc == HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED && FindPayloadSession(p) != nullptr &&
+                  aead::TestBudgetEntries() == base,
+              "budget registry: a session that only decrypts creates no entry" + Code(rc));
+        Check(release(p) == HKDFGUARD_OK && aead::TestBudgetEntries() == base,
+              "budget registry: and leaves none when released");
+    }
+    {
+        const std::vector<uint8_t> p = Fixture::Wrap(kService, RandomDek());
+        Check(EncryptWrapped(kService, p, HKDFGUARD_AEAD_AES_256_GCM, pt).rc == HKDFGUARD_OK &&
+                  aead::TestBudgetEntries() == base + 1,
+              "budget registry: the first AES-256-GCM encryption creates one entry");
+        Check(EncryptWrapped(kService, p, HKDFGUARD_AEAD_CHACHA20_POLY1305, pt).rc == HKDFGUARD_OK &&
+                  aead::TestBudgetEntries() == base + 2,
+              "budget registry: ChaCha20-Poly1305's first encryption, its own");
+        Check(release(p) == HKDFGUARD_OK && aead::TestBudgetEntries() == base,
+              "budget registry: released below the keep threshold, both entries are removed");
+    }
+    {
+        const std::vector<uint8_t> dek = RandomDek();
+        const std::vector<uint8_t> p1 = Fixture::Wrap(kService, dek);
+        const std::vector<uint8_t> p2 = Fixture::Wrap(kService, dek);
+        Check(EncryptWrapped(kService, p1, 1, pt).rc == HKDFGUARD_OK &&
+                  EncryptWrapped(kService, p2, 1, pt).rc == HKDFGUARD_OK && aead::TestBudgetEntries() == base + 1,
+              "budget registry: two sessions of one DEK share one entry");
+        Check(release(p1) == HKDFGUARD_OK && aead::TestBudgetEntries() == base + 1,
+              "budget registry: it survives while the other session holds it");
+        Check(release(p2) == HKDFGUARD_OK && aead::TestBudgetEntries() == base,
+              "budget registry: and goes with the last one");
+    }
+    {
+        aead::SetTestBudgetKeepThreshold(3);
+        aead::SetTestBudgetLimits(0, 5);
+        const std::vector<uint8_t> p = Fixture::Wrap(kService, RandomDek());
+        bool ok = true;
+        for (int i = 0; i < 3; ++i) ok = EncryptWrapped(kService, p, 1, pt).rc == HKDFGUARD_OK && ok;
+        Check(ok && release(p) == HKDFGUARD_OK && aead::TestBudgetEntries() == base + 1,
+              "budget registry: an entry whose count reached the keep threshold stays after release");
+        const int fourth = EncryptWrapped(kService, p, 1, pt).rc;
+        const int fifth = EncryptWrapped(kService, p, 1, pt).rc;
+        const int sixth = EncryptWrapped(kService, p, 1, pt).rc;
+        Check(fourth == HKDFGUARD_OK && fifth == HKDFGUARD_OK && sixth == HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED,
+              "budget registry: and the reopened session continues its count to the limit" + Code(sixth));
+        Check(release(p) == HKDFGUARD_OK && aead::TestBudgetEntries() == base + 1,
+              "budget registry: kept for the life of the process");
+        aead::SetTestBudgetLimits(0, 0);
+        aead::SetTestBudgetKeepThreshold(0);
+    }
+    {
+        const size_t kept = aead::TestBudgetEntries();
+        constexpr int kDistinctDeks = 10'000;
+        size_t most = kept;
+        int failed = 0;
+        std::vector<uint8_t> dek(HKDFGUARD_DEK_LEN);
+        for (int i = 0; i < kDistinctDeks; ++i) {
+            FillRandom(dek.data(), dek.size()); // not kept in g_secrets: 10,000 would slow the audit sweep
+            const std::vector<uint8_t> p = Fixture::Wrap(kService, dek);
+            if (EncryptWrapped(kService, p, 1, pt).rc != HKDFGUARD_OK || release(p) != HKDFGUARD_OK) ++failed;
+            most = (std::max)(most, aead::TestBudgetEntries());
+            if (i % 500 == 0) (void)TakeEvents();
+        }
+        SecureZeroMemory(dek.data(), dek.size());
+        (void)TakeEvents();
+        Check(failed == 0 && most <= kept + 1 && aead::TestBudgetEntries() == kept,
+              "budget registry: 10,000 distinct DEKs, each encrypted and released, leave the registry as it was "
+              "(at most " + std::to_string(most - kept) + " over, " + std::to_string(failed) + " failed)");
+    }
+}
+
+// AEAD-2 (spec 5.1): a relative path is also keyed on the working
+// directory, and a session reads the file it was opened on, wherever the
+// process has moved since.
+void RelativePathChecks(const Fixture& f) {
+    Flush();
+    SetPolicy(BasePolicy());
+    const std::vector<uint8_t> pt = Bytes(kSecretPlaintext);
+    bool made = true;
+    for (const wchar_t* d : {L"cwdA", L"cwdA\\keys", L"cwdB", L"cwdB\\keys"}) {
+        made = CreateDirectoryW(f.File(d).c_str(), nullptr) != FALSE && made;
+    }
+    Check(made && f.Write(L"cwdA\\keys\\app.key", RandomDek()) && f.Write(L"cwdB\\keys\\app.key", RandomDek()),
+          "relative: test setup: keys\\app.key under two folders, each its own DEK");
+    std::wstring saved(MAX_PATH, L'\0');
+    saved.resize(GetCurrentDirectoryW(MAX_PATH, saved.data()));
+    const std::string rel = "keys\\app.key";
+    const uint64_t period = uint64_t{BasePolicy().refresh_seconds} * 1000 + 1000;
+
+    SetCurrentDirectoryW(f.File(L"cwdA").c_str());
+    const Sealed in_a = EncryptVia(false, kService, rel, 1, {}, pt);
+    const std::shared_ptr<aead::Session> session_a = FindSession(rel);
+    SetCurrentDirectoryW(f.File(L"cwdB").c_str());
+    const Sealed in_b = EncryptVia(false, kService, rel, 1, {}, pt);
+    SetCurrentDirectoryW(saved.c_str());
+    Check(in_a.rc == HKDFGUARD_OK && in_b.rc == HKDFGUARD_OK &&
+              DecryptVia(false, kService, f.Path(L"cwdB\\keys\\app.key"), 1, {}, in_b.value).rc == HKDFGUARD_OK,
+          "relative: after a directory change, the same spelling uses the new directory's key file" + Code(in_b.rc));
+    Check(DecryptVia(false, kService, f.Path(L"cwdA\\keys\\app.key"), 1, {}, in_a.value).rc == HKDFGUARD_OK,
+          "relative: and the first directory's value is under its own key file");
+
+    // A refresh run while the process is in the other directory.
+    SetCurrentDirectoryW(f.File(L"cwdB").c_str());
+    Tick(period);
+    SetCurrentDirectoryW(saved.c_str());
+    Check(session_a && session_a->state != aead::SessionState::Ended,
+          "relative: a refresh after a directory change reads the file the session was opened on, and keeps it");
+    Flush();
+
+    // Which spellings are relative, and how one resolves.
+    bool kinds = true;
+    for (const char* absolute : {"C:\\k.key", "c:/k.key", "\\\\srv\\share\\k.key", "//srv/share/k.key",
+                                 "\\\\?\\C:\\k.key", "\\/x"}) {
+        kinds = !hkdfguard::IsRelativeKeyFilePath(absolute) && kinds;
+    }
+    for (const char* relative : {"k.key", "keys\\k.key", "..\\k.key", "\\keys\\k.key", "/k.key", "C:k.key", "C:"}) {
+        kinds = hkdfguard::IsRelativeKeyFilePath(relative) && kinds;
+    }
+    Check(kinds, "relative: \"X:\\\" and \"\\\\\" spellings are absolute; everything else is relative");
+
+    const auto same = [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+    };
+    SetCurrentDirectoryW(f.File(L"cwdA").c_str());
+    const hkdfguard::RelativeKeyFilePath a = hkdfguard::ResolveRelativeKeyFilePath(L"keys\\app.key");
+    const hkdfguard::RelativeKeyFilePath up = hkdfguard::ResolveRelativeKeyFilePath(L"..\\cwdB\\keys\\app.key");
+    const std::wstring dir = f.File(L"cwdA");
+    const hkdfguard::RelativeKeyFilePath same_drive =
+        hkdfguard::ResolveRelativeKeyFilePath(dir.substr(0, 2) + L"keys\\app.key");
+    const hkdfguard::RelativeKeyFilePath rooted = hkdfguard::ResolveRelativeKeyFilePath(L"\\hg-rooted\\app.key");
+    int other_drive = HKDFGUARD_OK;
+    try {
+        (void)hkdfguard::ResolveRelativeKeyFilePath(std::wstring(towupper(dir[0]) == L'Q' ? L"R" : L"Q") + L":app.key");
+    } catch (const hkdfguard::HkdfGuardError& e) {
+        other_drive = e.code();
+    }
+    SetCurrentDirectoryW(f.File(L"cwdB").c_str());
+    const hkdfguard::RelativeKeyFilePath b = hkdfguard::ResolveRelativeKeyFilePath(L"keys\\app.key");
+    SetCurrentDirectoryW(saved.c_str());
+    Check(same(a.full, f.File(L"cwdA\\keys\\app.key")) && same(b.full, f.File(L"cwdB\\keys\\app.key")),
+          "relative: a relative path resolves against the working directory");
+    Check(a.directory != b.directory && a.directory != std::array<uint8_t, 24>{},
+          "relative: two working directories have two identities");
+    Check(same(up.full, f.File(L"cwdB\\keys\\app.key")), "relative: \"..\" is collapsed");
+    Check(same(same_drive.full, a.full) && same_drive.directory == a.directory,
+          "relative: \"X:rest\" on the working directory's drive is relative to it");
+    Check(same(rooted.full, dir.substr(0, 2) + L"\\hg-rooted\\app.key"),
+          "relative: a rooted path takes the working directory's drive");
+    Check(other_drive == HKDFGUARD_ERR_INVALID_ARGUMENT,
+          "relative: \"X:rest\" on another drive is refused as INVALID_ARGUMENT" + Code(other_drive));
+}
+
+// AEAD-3 (spec 17.4): a refresh that read the policy stores the age
+// deadlines whatever else happened, and a DEK past an age limit is acted on
+// whether or not the key file or the provider answered.
+void AgeOnFailedRefreshChecks(const Fixture& f) {
+    Flush();
+    hkdfguard::TestResetAgeLimitNotes();
+    SessionPolicy p = BasePolicy();
+    p.max_refresh_failures = 0; // fail-open: failed refreshes never expire the session
+    p.allow_fail_open = true;
+    SetPolicy(p);
+    const uint64_t period = uint64_t{p.refresh_seconds} * 1000 + 1000;
+    const std::vector<uint8_t> pt = Bytes(kSecretPlaintext);
+    const std::vector<uint8_t> payload = Fixture::Wrap(kService, f.dek);
+    const uint64_t created = DekCreatedAtOf(payload);
+    hkdfguard::PayloadAgePolicy tight;
+    tight.encrypt_max_age_seconds = 60; // the DEK is 100 seconds old below
+    tight.max_age_seconds = 1000;
+    hkdfguard::PayloadAgePolicy tighter;
+    tighter.encrypt_max_age_seconds = 60; // the policy minimum (kPayloadAgeMin)
+    tighter.max_age_seconds = 90;
+    const std::wstring file = f.File(L"agefail.key");
+    const std::wstring gone = f.File(L"agefail.gone");
+    const std::string path = f.Path(L"agefail.key");
+
+    const auto open = [&](const char* what) {
+        Flush();
+        hkdfguard::SetTestPayloadAgePolicyOverride(hkdfguard::PayloadAgePolicy{});
+        hkdfguard::SetTestWallClock(created + 100);
+        const Sealed s = EncryptVia(false, kService, path, 1, {}, pt);
+        Check(s.rc == HKDFGUARD_OK, std::string("age on a failing refresh: test setup: ") + what + Code(s.rc));
+        return s;
+    };
+
+    // The key file renamed away.
+    Check(WriteBytes(file, payload), "age on a failing refresh: test setup: agefail.key");
+    Sealed sealed = open("a session with no age limit");
+    Check(MoveFileW(file.c_str(), gone.c_str()) != FALSE, "age on a failing refresh: test setup: the key file renamed away");
+    hkdfguard::SetTestPayloadAgePolicyOverride(tight);
+    Tick(period);
+    int rc = EncryptVia(false, kService, path, 1, {}, pt).rc;
+    Check(rc == HKDFGUARD_ERR_KEY_ROTATION_REQUIRED,
+          "age on a failing refresh: key file unreadable, a tightened encrypt limit the DEK exceeds refuses encrypt" +
+              Code(rc));
+    rc = DecryptVia(false, kService, path, 1, {}, sealed.value).rc;
+    Check(rc == HKDFGUARD_OK, "age on a failing refresh: decrypt, under the max, still works" + Code(rc));
+    std::shared_ptr<aead::Session> before = FindSession(path);
+    hkdfguard::SetTestPayloadAgePolicyOverride(tighter);
+    Tick(period);
+    Check(before && before->state == aead::SessionState::Ended && FindSession(path) == nullptr,
+          "age on a failing refresh: key file unreadable, a DEK past the max ends the session");
+    Check(MoveFileW(gone.c_str(), file.c_str()) != FALSE, "age on a failing refresh: test setup: the key file back");
+
+    // The provider failing.
+    sealed = open("a session with no age limit, again");
+    aead::SetTestRefreshInjection(aead::RefreshInjection::FailReveal, HKDFGUARD_ERR_PROVIDER_ERROR);
+    hkdfguard::SetTestPayloadAgePolicyOverride(tight);
+    Tick(period);
+    rc = EncryptVia(false, kService, path, 1, {}, pt).rc;
+    Check(rc == HKDFGUARD_ERR_KEY_ROTATION_REQUIRED,
+          "age on a failing refresh: provider failing, a tightened encrypt limit refuses encrypt" + Code(rc));
+    before = FindSession(path);
+    hkdfguard::SetTestPayloadAgePolicyOverride(tighter);
+    Tick(period);
+    Check(before && before->state == aead::SessionState::Ended && FindSession(path) == nullptr,
+          "age on a failing refresh: provider failing, a DEK past the max ends the session");
+    aead::SetTestRefreshInjection(aead::RefreshInjection::None);
+
+    hkdfguard::SetTestWallClock(std::nullopt);
+    hkdfguard::SetTestPayloadAgePolicyOverride(std::nullopt);
+    SetPolicy(BasePolicy());
+    Flush();
+}
+
+// AEAD-4: an open slow enough for the session to be idle before the cache
+// publishes it must not leave the session without a refresher.
+void SlowOpenChecks(const Fixture& f) {
+    Flush();
+    SessionPolicy p = BasePolicy();
+    p.idle_seconds = 1;
+    p.refresh_seconds = 2;
+    SetPolicy(p);
+    const std::vector<uint8_t> pt = Bytes(kSecretPlaintext);
+    const std::string path = f.Path(L"main.key");
+    bool hooked = false;
+    aead::SetTestOpenHook([&](aead::Session& s) {
+        hooked = true;
+        aead::AdvanceTestClock(2000); // the open took 2 seconds: idle before it is published
+        aead::TestRefreshTickOne(s);
+        aead::TestWaitForRefreshIdle();
+    });
+    const int rc = EncryptVia(false, kService, path, 1, {}, pt).rc;
+    aead::SetTestOpenHook({});
+    const std::shared_ptr<aead::Session> session = FindSession(path);
+    Check(hooked && rc == HKDFGUARD_OK && session != nullptr, "slow open: test setup: the session opens" + Code(rc));
+    // In use every half second - never idle - until the refresh is due.
+    const uint64_t reveals = aead::TestReveals();
+    bool used = true;
+    for (int i = 0; i < 6; ++i) {
+        aead::AdvanceTestClock(500);
+        used = EncryptVia(false, kService, path, 1, {}, pt).rc == HKDFGUARD_OK && used;
+    }
+    Check(used && FindSession(path) == session && aead::TestReveals() == reveals,
+          "slow open: test setup: the session stays in use, never reopened");
+    aead::TestRefreshTick();
+    aead::TestWaitForRefreshIdle();
+    Check(aead::TestReveals() > reveals && FindSession(path) == session,
+          "slow open: a session that was idle before it was published is still refreshed");
     SetPolicy(BasePolicy());
     Flush();
 }
@@ -2315,6 +2620,10 @@ void ElevatedChecks() {
     Guarded("revocation", [&] { RevocationChecks(f); });
     Guarded("memory protection", [&] { MemoryProtectionChecks(f); });
     Guarded("wrapped-key sessions", [&] { WrappedSessionChecks(f); });
+    Guarded("budget registry", [&] { BudgetRegistryChecks(f); });
+    Guarded("relative paths", [&] { RelativePathChecks(f); });
+    Guarded("age on a failing refresh", [&] { AgeOnFailedRefreshChecks(f); });
+    Guarded("slow open", [&] { SlowOpenChecks(f); });
     Guarded("DEK age limits", [&] { AgeLimitChecks(f); });
     Guarded("rewrap", [&] { RewrapChecks(f); });
     Guarded("concurrency", [&] {
