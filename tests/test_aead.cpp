@@ -40,6 +40,7 @@
 #include <windows.h>
 #include <wincrypt.h> // CryptBinaryToStringA
 
+#include <algorithm>
 #include <array>
 #include <climits>
 #include <cstdint>
@@ -200,6 +201,24 @@ void StagingChecks() {
         Check(wiped && buffer[0] == 0x11, "staging: a scope wipes what it took, and only that");
         auto d = staging.Take(32);
         Check(d.data() == buffer + 32, "staging: a scope gives its room back");
+    }
+    // Wipe() inside a live scope (remediation ABI-5): the scope's end has
+    // nothing left to give back, and must neither underflow nor move the
+    // top back up past what Wipe() released.
+    {
+        alignas(16) uint8_t wiped_buffer[256] = {};
+        hkdfguard::Staging staging{std::span<uint8_t>(wiped_buffer)};
+        (void)staging.Take(64);
+        {
+            const hkdfguard::Staging::Scope scope(staging);
+            std::memset(staging.Take(32).data(), 0x33, 32);
+            staging.Wipe();
+        }
+        const auto next = staging.Take(16);
+        bool zero = true;
+        for (uint8_t v : wiped_buffer) zero = zero && v == 0;
+        Check(next.data() == wiped_buffer && zero,
+              "staging: Wipe() inside a scope, then the scope's end: everything zero, the room starts over");
     }
     bool all_zero = true;
     for (uint8_t v : buffer) all_zero = all_zero && v == 0;
@@ -388,6 +407,66 @@ void KeyedRevealChecks(uint8_t version, DWORD key_storage_policy, uint8_t provid
 
     std::set<std::string> probed;
     CompareBoth(label, corpus, dek, probed);
+
+    // ABI-1: the caller's buffer is read once. Another thread rewriting
+    // dek_created_at after the KEK opens changes nothing: the reveal
+    // succeeds, and returns the authenticated time and bytes...
+    uint64_t genuine_time = 0;
+    std::memcpy(&genuine_time, payload.data() + kDekCreatedAtOffset, kDekCreatedAtLen);
+    const auto core = [&](std::vector<uint8_t>& bytes, RevealedPayload& revealed) {
+        SecurePages pages = SecurePages::Allocate(2 * kRevealStagingBytes, true);
+        const std::span<uint8_t, HKDFGUARD_DEK_LEN> out(pages.bytes().data(), HKDFGUARD_DEK_LEN);
+        Staging staging{pages.bytes().subspan(64)};
+        return CodeOf([&] { revealed = UnwrapCore(NormalizeService(service), bytes, staging, out); });
+    };
+    {
+        std::vector<uint8_t> racing = payload;
+        SetTestUnwrapAfterKekOpenHook([&] {
+            for (size_t i = 0; i < kDekCreatedAtLen; ++i) racing[kDekCreatedAtOffset + i] ^= 0xFF;
+        });
+        RevealedPayload revealed;
+        const int rc = core(racing, revealed);
+        SetTestUnwrapAfterKekOpenHook({});
+        Check(rc == HKDFGUARD_OK && revealed.dek_created_at == genuine_time &&
+                  std::equal(revealed.bytes.begin(), revealed.bytes.end(), payload.begin()),
+              label + ": the caller's dek_created_at rewritten after the KEK opens: the reveal returns the "
+                      "authenticated time and bytes (" + std::to_string(rc) + ")");
+    }
+    // ...and a forged time presented first, the genuine bytes put back
+    // after the KEK opens, never authenticates.
+    {
+        std::vector<uint8_t> racing = payload;
+        for (size_t i = 0; i < kDekCreatedAtLen; ++i) racing[kDekCreatedAtOffset + i] ^= 0xFF;
+        SetTestUnwrapAfterKekOpenHook([&] {
+            std::copy_n(payload.begin() + kDekCreatedAtOffset, kDekCreatedAtLen, racing.begin() + kDekCreatedAtOffset);
+        });
+        RevealedPayload revealed;
+        const int rc = core(racing, revealed);
+        SetTestUnwrapAfterKekOpenHook({});
+        Check(rc == HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED,
+              label + ": a forged dek_created_at put back to the genuine one after the KEK opens is "
+                      "PAYLOAD_AUTH_FAILED, never the forged time (" + std::to_string(rc) + ")");
+    }
+
+    // ABI-2: `out` overlapping `wrapped` is refused, `out` zeroed - over
+    // the whole payload, and over its fingerprint alone.
+    {
+        std::vector<uint8_t> shared = payload;
+        int out_len = static_cast<int>(shared.size());
+        const int whole = hkdfguard_unwrap_dek(service, shared.data(), static_cast<int>(payload.size()),
+                                               shared.data(), &out_len);
+        const bool whole_zero = std::all_of(shared.begin(), shared.end(), [](uint8_t v) { return v == 0; });
+        shared = payload;
+        out_len = HKDFGUARD_DEK_LEN;
+        const int tail = hkdfguard_unwrap_dek(service, shared.data(), static_cast<int>(payload.size()),
+                                              shared.data() + kFingerprintOffset, &out_len);
+        const bool tail_zero = std::all_of(shared.begin() + kFingerprintOffset, shared.end(),
+                                           [](uint8_t v) { return v == 0; });
+        Check(whole == HKDFGUARD_ERR_INVALID_ARGUMENT && whole_zero && tail == HKDFGUARD_ERR_INVALID_ARGUMENT &&
+                  tail_zero,
+              label + ": unwrap with `out` == `wrapped`, or `out` at its fingerprint, is INVALID_ARGUMENT, `out` "
+                      "zeroed (" + std::to_string(whole) + ", " + std::to_string(tail) + ")");
+    }
     const std::vector<std::string> expected_secrets =
         version == kFormatVersion2
             ? std::vector<std::string>{"DEK", "K_wrap", "AES-GCM key object"}

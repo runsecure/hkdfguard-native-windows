@@ -425,9 +425,14 @@ use) are still granted by *name*, now restricted to local groups.
   tag. AES-GCM doesn't commit to its key, but here a payload's context
   selects its own key: no context can be swapped and still find a key the
   tag accepts. The service is bound through the key alone, so a wrong
-  service fails at the tag. Unwrap builds the authenticated bytes once,
-  from the header exactly as received, and DeriveWrappingKey reads the salt
-  from that same copy. The `Nonce` is not authenticated bytes - it is
+  service fails at the tag. Unwrap copies the caller's payload once, before
+  parsing it (`UnwrapCore`, `src/reveal_core.cpp`). The version and routing
+  fields, the header, the authenticated bytes, the wrapping key's inputs and
+  the returned `dek_created_at` and fingerprint all come from that copy. A
+  thread rewriting the caller's buffer during the call therefore cannot pair
+  one payload's fields with another's tag. Re-wrap and the audit records
+  likewise use the copy. **Verified** (remediation ABI-1) by a test seam
+  that rewrites the caller's buffer after the KEK opens. The `Nonce` is not authenticated bytes - it is
   generated inside the encrypt call, after they are fixed - and needs no
   coverage: GCM authenticates it inherently. **Verified** in three ways:
   - The golden-payload test (section 29 of `tests/test_roundtrip.cpp`)

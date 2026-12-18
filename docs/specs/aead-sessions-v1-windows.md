@@ -119,11 +119,11 @@ The library uses `dek_created_at` only from a payload whose tag has verified. It
 
 No export returns it (spec §14, open question 5).
 
-Spec §17.1 requires the value to be read from the authenticated bytes. Today the unwrap
-core parses it from the caller's buffer before copying the bytes it authenticates, so a
-second thread writing that buffer during the call could change the value the library
-uses. Remediation ABI-1 makes the library copy the 140 bytes once, then parse,
-authenticate and read only from that copy (§10).
+Spec §17.1 requires the value to be read from the authenticated bytes.
+- The unwrap core (`UnwrapCore`) copies the 140 bytes once, before parsing them.
+- It parses, authenticates and reads only from that copy.
+- It returns the copy with the value, so the age check, re-wrap and the audit records
+  use the bytes that authenticated, never the caller's buffer (remediation ABI-1, §10).
 
 ### 3.3 What it proves
 
@@ -344,7 +344,7 @@ Still to do (spec §17.6 as amended; §10):
 |---|---|---|---|
 | §5.1 | Relative paths keyed by working-directory identity | Done | AEAD-2 (with AEAD-5) |
 | §8, §16.9 | Budget entries created at first encryption, dropped below 2^16 | Done | AEAD-1 |
-| §17.1 | `dek_created_at` read only from authenticated bytes | To do (the field and its binding are implemented) | ABI-1 |
+| §17.1 | `dek_created_at` read only from authenticated bytes | Done | ABI-1 |
 | §17.4 | Age deadlines from every policy read; max age ends a failing session | Done | AEAD-3 |
 | §17.6 | `rewrap --fingerprint`, no-op refusal, 1016 after replacement, failure event | To do | Linux F1, F9 (not in the Windows brief) |
 | §17.6 | Mode rule | Windows equivalent in §8 item 5; exact-shape check to do | CLI-5 |

@@ -8,7 +8,9 @@
 #include "../include/hkdfguard.h" // HKDFGUARD_DEK_LEN
 #include "wire_format.h"          // ParsedWrappedDek
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 
@@ -21,6 +23,20 @@ namespace hkdfguard {
     // operation takes its path from this, and nothing else: there is no
     // fallback from one version to the other.
     uint8_t RequirePayloadVersion();
+
+    // What UnwrapCore authenticated: its own copy of the payload, taken
+    // once before anything was parsed, and the fields decoded from that
+    // copy - never from the caller's buffer, which another thread may be
+    // writing (remediation ABI-1). Owns everything; no pointer into the
+    // caller's memory. Public: no secret here.
+    struct RevealedPayload {
+        std::array<uint8_t, kTotalLen> bytes{};
+        uint8_t version = 0;
+        uint8_t provider_type = 0;
+        uint32_t key_id = 0;
+        uint64_t dek_created_at = 0; // authenticated: the tag covered these bytes
+        std::array<uint8_t, kFingerprintLen> fingerprint{}; // the opened KEK's, which the payload's matched
+    };
 
     // Recovers the DEK from `payload` into `out_dek`, for the already
     // normalized `normalized_service` (service_name.h). In order: parses
@@ -36,11 +52,22 @@ namespace hkdfguard {
     // decrypted straight into `out_dek`, which may hold unauthenticated
     // bytes after a throw: the caller wipes it.
     //
-    // Returns the parsed payload, whose fields point into `payload`, for
-    // the caller's audit record. Throws HkdfGuardError on any failure.
-    ParsedWrappedDek UnwrapCore(
+    // `payload` is read once: a payload of kTotalLen bytes is copied
+    // before it is parsed, and every later step - the version check, the
+    // KEK's routing fields, the fingerprint, the AAD, the wrapping key and
+    // the decryption - uses the copy. Returns that copy and its fields, for
+    // the caller's age check and audit record. Throws HkdfGuardError on any
+    // failure.
+    RevealedPayload UnwrapCore(
         const std::string &normalized_service,
         std::span<const uint8_t> payload,
         Staging &staging,
         std::span<uint8_t, HKDFGUARD_DEK_LEN> out_dek);
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test seam: called by UnwrapCore just after the KEK opens, before its
+    // fingerprint is compared - where a thread writing the caller's buffer
+    // would have done the most harm. An empty function removes it.
+    void SetTestUnwrapAfterKekOpenHook(std::function<void()> hook);
+#endif
 } // namespace hkdfguard

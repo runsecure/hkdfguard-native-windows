@@ -426,8 +426,13 @@ HKDFGUARD_API int hkdfguard_wrap_dek(
  *               provider is reached. Left unchanged on every other failure.
  *
  * Returns HKDFGUARD_OK on success, or a negative HKDFGUARD_ERR_* code -
- * HKDFGUARD_ERR_INVALID_ARGUMENT for a null `wrapped` or `out_len`, or a
- * negative `wrapped_len`.
+ * HKDFGUARD_ERR_INVALID_ARGUMENT for a null `wrapped` or `out_len`, a
+ * negative `wrapped_len`, or an `out` that overlaps a 140-byte `wrapped`
+ * (checked after the capacity; any other `wrapped_len` is
+ * HKDFGUARD_ERR_PAYLOAD_MALFORMED instead). `out` is zeroed like on every
+ * other failure, so an overlapping part of `wrapped` is zeroed too.
+ * `wrapped` is read once, into the library's own copy, before it is
+ * parsed.
  * HKDFGUARD_ERR_PAYLOAD_MALFORMED means a structurally invalid payload
  * (wrong length, nonzero reserved bytes, unknown provider type or KeyId).
  * The salt has no structure: a changed salt yields a different wrapping

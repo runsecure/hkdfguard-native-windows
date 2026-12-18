@@ -83,8 +83,13 @@ namespace hkdfguard {
         public:
             explicit Scope(Staging &staging) noexcept : staging_(staging), mark_(staging.top_) {}
             ~Scope() {
-                SecureZero(staging_.memory_.data() + mark_, staging_.top_ - mark_);
-                staging_.top_ = mark_;
+                // A Wipe() inside the scope already zeroed everything and
+                // moved the top below the mark: nothing is left to give
+                // back, and subtracting would underflow (remediation ABI-5).
+                if (staging_.top_ > mark_) {
+                    SecureZero(staging_.memory_.data() + mark_, staging_.top_ - mark_);
+                    staging_.top_ = mark_;
+                }
             }
             Scope(const Scope &) = delete;
             Scope &operator=(const Scope &) = delete;

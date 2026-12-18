@@ -615,6 +615,21 @@ change how the session cache key is built, so do them together.
 - **Test:** add a test seam invoked after the KEK opens that rewrites bytes 40..47 of the
   caller's buffer. Assert that the returned `dek_created_at` equals the value in the
   authenticated payload, or that the call fails.
+- **Status (2026-12-18):** done; the elevated `aead`, `aead_sessions` and `roundtrip` runs pass.
+  - `UnwrapCore` returns a new `RevealedPayload`: its own copy of the 140 bytes, and
+    the version, provider, key ID, `dek_created_at` and fingerprint taken from it.
+    It holds no pointer into caller memory. `ParsedWrappedDek` now points only into
+    that copy.
+  - Using the copy: the session open, `hkdfguard_unwrap_dek` (age check and event 1003)
+    and `RewrapCore` (age check, old fingerprint, event 1016). The false comment in
+    `rewrap.cpp` is gone.
+  - SecurityAssumptions §10 and companion spec §3.2 are updated.
+  - Seam: `SetTestUnwrapAfterKekOpenHook`.
+  - Tests: two in `KeyedRevealChecks` (`tests/test_aead.cpp`), run for each version and
+    provider:
+    - a time rewritten after the KEK opens still returns the authenticated time and
+      bytes;
+    - a forged time put back to the genuine one fails `PAYLOAD_AUTH_FAILED`.
 
 ### ABI-2 · Low · Verified: `hkdfguard_unwrap_dek` allows `out` to overlap `wrapped`, and its audit reads caller memory after the DEK is written
 
@@ -629,6 +644,18 @@ change how the session cache key is built, so do them together.
   - Log `expected_fingerprint`, and a payload hash taken from ABI-1's private copy.
 - **Test:** `out == wrapped` and `out == wrapped + 108` both return `INVALID_ARGUMENT`,
   with `out` zeroed.
+- **Status (2026-12-18):** done; the elevated `aead`, `aead_sessions` and `roundtrip` runs pass.
+  - The check applies only when `wrapped_len` is 140. Any other length is
+    `PAYLOAD_MALFORMED` from the length alone, so a lying length (INT32_MAX) still
+    gets that code rather than `INVALID_ARGUMENT`.
+  - The overlap check comes after the capacity and `out` checks, so a size probe is
+    unchanged. `out` is zeroed, as for every other unwrap failure.
+  - Event 1003 logs the opened KEK's fingerprint and the copy's hash.
+  - The `hkdfguard.h` contract is updated.
+  - **Linux parity:** Linux has no overlap check. It copies the payload first, so an
+    overlapping call there succeeds. Windows refuses it as the brief asks. Note the
+    difference in the PR, or raise it for Linux.
+  - Tests: in `KeyedRevealChecks`, both cases.
 
 ### ABI info items
 
@@ -637,6 +664,17 @@ change how the session cache key is built, so do them together.
 | ABI-3 | `src/hkdfguard.cpp:479-486` | The `loggable = L"(unprintable path)"` assignment inside a catch handler can throw `bad_alloc` out of the `extern "C"` function. *Verified.* | Put the logging block in its own `try { } catch (...) { }`. |
 | ABI-4 | `src/ecdh_hkdf.cpp:82-100` | The 64-byte copy is bounded by the provider-reported `cb`, not by the buffer's actual size. *Reported.* | Also check `blob.size()`. |
 | ABI-5 | `src/reveal_staging.h:69-73`, `:85-88` | Calling `Wipe()` inside a live `Scope` would make `~Scope` underflow its length. No current call site does this. *Reported.* | Clamp in `~Scope`. |
+
+**Status of the info items (2026-12-18):**
+- **ABI-3:** done.
+  - The plaintext-key logging block has its own `try`/`catch (...)`.
+  - No test: it needs an allocation failure inside a catch handler.
+- **ABI-4:** done.
+  - `cb > blob.size()` is refused before the header is read.
+  - No test: it needs a misbehaving provider.
+- **ABI-5:** done.
+  - `~Scope` gives back only when the top is above its mark.
+  - Test: the staging checks in `tests/test_aead.cpp`, which crashed before the fix.
 
 ---
 

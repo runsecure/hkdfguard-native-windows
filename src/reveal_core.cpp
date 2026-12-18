@@ -14,6 +14,7 @@
 #include <cstring>   // memcmp
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace hkdfguard {
@@ -28,7 +29,16 @@ namespace hkdfguard {
             }
             return *kek;
         }
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        std::function<void()> g_test_after_kek_open;
+#endif
     } // namespace
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    void SetTestUnwrapAfterKekOpenHook(std::function<void()> hook) {
+        g_test_after_kek_open = std::move(hook);
+    }
+#endif
 
     uint8_t RequirePayloadVersion() {
         switch (LoadPayloadVersionPolicy()) {
@@ -41,7 +51,7 @@ namespace hkdfguard {
         }
     }
 
-    ParsedWrappedDek UnwrapCore(
+    RevealedPayload UnwrapCore(
         const std::string &normalized_service,
         std::span<const uint8_t> payload,
         Staging &staging,
@@ -50,13 +60,25 @@ namespace hkdfguard {
 
         std::wstring service_name = ServiceToWide(normalized_service);
 
-        // Validates the payload's shape/version and hands back pointers into
-        // `payload` for each field (see wire_format.h/.cpp) - throws
+        // The caller's bytes, read once (remediation ABI-1): every field
+        // below - the routing fields that pick the KEK, the header the
+        // wrapping key and the AAD are built from, dek_created_at - comes
+        // from this copy, so the bytes that authenticate are the bytes
+        // whose fields are returned. A payload of any other length is
+        // refused by the parse, as before, with nothing copied. A span too
+        // long for an int is clamped, which is still the wrong length.
+        RevealedPayload revealed;
+        if (payload.size() != kTotalLen) {
+            (void)ParseWrappedDek(payload.data(), static_cast<int32_t>((std::min<size_t>)(payload.size(), INT32_MAX)));
+            throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "payload is not kTotalLen bytes"); // the parse threw
+        }
+        std::memcpy(revealed.bytes.data(), payload.data(), kTotalLen);
+
+        // Validates the copy's shape/version and hands back pointers into
+        // it for each field (see wire_format.h/.cpp) - throws
         // HKDFGUARD_ERR_PAYLOAD_MALFORMED on anything that doesn't look like
-        // a genuine payload of either version. A span too long for an int is
-        // clamped, which is still the wrong length, so still malformed.
-        ParsedWrappedDek parsed = ParseWrappedDek(
-            payload.data(), static_cast<int32_t>((std::min<size_t>)(payload.size(), INT32_MAX)));
+        // a genuine payload of either version.
+        const ParsedWrappedDek parsed = ParseWrappedDek(revealed.bytes.data(), static_cast<int32_t>(kTotalLen));
 
         // The one version this host accepts (ClassicalMode), checked before
         // any key is opened: a payload of the other version is refused
@@ -77,6 +99,11 @@ namespace hkdfguard {
         } else {
             v1_kek.emplace(OpenKekForUnwrap(service_name, parsed.provider_type, parsed.key_id));
         }
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        if (g_test_after_kek_open) {
+            g_test_after_kek_open();
+        }
+#endif
 
         // Is that actually the KEK this payload was wrapped under? Compared
         // before deriving the wrapping key so a payload for a different or
@@ -126,8 +153,8 @@ namespace hkdfguard {
         // - with CNG's AES key object in staging too. The AAD must match
         // what AesGcmEncrypt used at wrap time, and the key binds the
         // normalized service name, as in wrap. ParsedWrappedDek holds raw
-        // pointers into the received payload; the fixed extents restate the
-        // sizes ParseWrappedDek checked.
+        // pointers into the copy; the fixed extents restate the sizes
+        // ParseWrappedDek checked.
         AesGcmDecrypt(
             wrapping_key,
             std::span<const uint8_t, kNonceLen>(parsed.nonce, kNonceLen),
@@ -136,6 +163,12 @@ namespace hkdfguard {
             std::span<const uint8_t, kTagLen>(parsed.tag, kTagLen),
             out_dek,
             staging);
-        return parsed;
+
+        revealed.version = parsed.version;
+        revealed.provider_type = parsed.provider_type;
+        revealed.key_id = parsed.key_id;
+        revealed.dek_created_at = parsed.dek_created_at;
+        std::memcpy(revealed.fingerprint.data(), expected_fingerprint, kFingerprintLen);
+        return revealed;
     } // wrapping_key is wiped here, after the AES key object.
 } // namespace hkdfguard

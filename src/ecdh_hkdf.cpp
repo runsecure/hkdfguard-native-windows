@@ -91,9 +91,12 @@ namespace hkdfguard {
             // Require a P-256 ECDH key (the P-256 magic, not the generic magic
             // another 256-bit curve would export with, and 32-byte
             // coordinates) and enough bytes written (`cb`) for the header plus
-            // X || Y before trusting the layout. kek_store.cpp's VerifyCurve
-            // applies the same rule when the KEK is opened.
-            if (header->dwMagic != BCRYPT_ECDH_PUBLIC_P256_MAGIC || header->cbKey != 32 ||
+            // X || Y before trusting the layout - and `cb` no larger than the
+            // buffer actually is, whatever the provider reports (remediation
+            // ABI-4). kek_store.cpp's VerifyCurve applies the same rule when
+            // the KEK is opened.
+            if (cb > blob.size() || blob.size() < sizeof(BCRYPT_ECCKEY_BLOB) + kPublicPointLen ||
+                header->dwMagic != BCRYPT_ECDH_PUBLIC_P256_MAGIC || header->cbKey != 32 ||
                 cb < sizeof(BCRYPT_ECCKEY_BLOB) + kPublicPointLen) {
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "unexpected ECC public key blob format");
             }

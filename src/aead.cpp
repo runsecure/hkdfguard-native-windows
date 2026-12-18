@@ -492,11 +492,11 @@ namespace hkdfguard::aead {
         // Steps 5-6: reveal into region 0's staging area, then K_chacha,
         // the commitment and the budgets, all in the slab.
         KeyRegion &region = s->slab.region(0);
-        ParsedWrappedDek parsed{};
+        RevealedPayload revealed;
         {
             Staging work(region.scratch());
             NoteReveal();
-            parsed = UnwrapCore(s->service, s->payload, work, region.dek());
+            revealed = UnwrapCore(s->service, s->payload, work, region.dek());
             work.Wipe();
             DeriveKChacha(work, region.dek(), region.k_chacha());
             Commitment(work, region.dek(), s->commitment);
@@ -506,7 +506,7 @@ namespace hkdfguard::aead {
 
         // Spec 17.4: an expired (or future-dated) DEK is never cached. The
         // slab is wiped and freed with `s` when this throws.
-        s->dek_created_at = parsed.dek_created_at; // authenticated by the reveal
+        s->dek_created_at = revealed.dek_created_at; // authenticated by the reveal
         EnforceMaxAge(*age, s->dek_created_at, WallClockNow(),
                       AgeSubject{op, s->service, s->payload.data(), s->payload.size(), s->source.fields});
         const DekDeadlines deadlines = ComputeDeadlines(*age, s->dek_created_at);
@@ -532,7 +532,7 @@ namespace hkdfguard::aead {
             g_test_open_hook(*s);
         }
 #endif
-        LogSessionOpened(op, s->service, s->source, parsed.provider_type, parsed.version, parsed.fingerprint,
+        LogSessionOpened(op, s->service, s->source, revealed.provider_type, revealed.version, revealed.fingerprint.data(),
                          s->payload.data(), s->payload.size(), s->dek_created_at, policy.refresh_seconds,
                          policy.max_refresh_failures, policy.idle_seconds, protection);
         return s;

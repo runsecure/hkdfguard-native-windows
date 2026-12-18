@@ -368,6 +368,21 @@ extern "C" HKDFGUARD_API int hkdfguard_unwrap_dek(
         if (out == nullptr) {
             return fail(HKDFGUARD_ERR_INVALID_ARGUMENT); // a declared capacity with nowhere to write
         }
+        // `out` may not overlap `wrapped` (remediation ABI-2): the DEK would
+        // be written over the payload it came from. Refused before anything
+        // is parsed, with `out` zeroed like every other failure. Windows
+        // only: Linux copies the payload and lets such a call succeed.
+        // Only a payload of the one valid length is compared: any other
+        // length is PAYLOAD_MALFORMED from the length alone, before `out`
+        // is written, and a lying length (INT32_MAX) must not turn that
+        // into INVALID_ARGUMENT by spanning some unrelated `out`.
+        if (wrapped_len == HKDFGUARD_WRAPPED_MAX_LEN) {
+            const auto po = reinterpret_cast<uintptr_t>(out);
+            const auto pw = reinterpret_cast<uintptr_t>(wrapped);
+            if (po < pw + static_cast<size_t>(wrapped_len) && pw < po + static_cast<size_t>(capacity)) {
+                return fail(HKDFGUARD_ERR_INVALID_ARGUMENT);
+            }
+        }
 
         // Everything after the argument checks - parse, the version rule,
         // the KEK and its fingerprint, the wrapping key, the decryption - is
@@ -383,10 +398,13 @@ extern "C" HKDFGUARD_API int hkdfguard_unwrap_dek(
             return Audit(AuditOp::Unwrap, service, fail(HKDFGUARD_ERR_POLICY_INVALID));
         }
 
-        ParsedWrappedDek parsed{};
+        // The payload as UnwrapCore read and authenticated it: the age check
+        // and the audit use its copy, never `wrapped` again (remediation
+        // ABI-1, ABI-2).
+        RevealedPayload revealed;
         {
             StackStaging<kRevealStagingBytes> staging;
-            parsed = UnwrapCore(
+            revealed = UnwrapCore(
                 normalized_service, std::span(wrapped, static_cast<size_t>(wrapped_len)), staging.get(),
                 std::span<uint8_t, HKDFGUARD_DEK_LEN>(out, HKDFGUARD_DEK_LEN));
         } // staging is wiped here.
@@ -396,23 +414,24 @@ extern "C" HKDFGUARD_API int hkdfguard_unwrap_dek(
         // while a limit is set, the DEK is refused and `out` zeroed (by
         // `fail`, below). The encrypt limit can't apply here: the library
         // doesn't know what the caller does with the DEK.
-        EnforceMaxAge(*age, parsed.dek_created_at, WallClockNow(),
-                      AgeSubject{AuditOp::Unwrap, normalized_service, wrapped, static_cast<size_t>(wrapped_len), {}});
+        EnforceMaxAge(*age, revealed.dek_created_at, WallClockNow(),
+                      AgeSubject{AuditOp::Unwrap, normalized_service, revealed.bytes.data(), revealed.bytes.size(), {}});
 
         // `out` holds the only copy of the recovered plaintext DEK.
         *out_len = HKDFGUARD_DEK_LEN;
 
         // Audit: who unwrapped, for which service, under which KEK, and a hash
         // of the exact payload presented - matching the hash its wrap event
-        // recorded. Hashes the caller's (public) payload buffer, never `out`.
+        // recorded. Hashes the copy that authenticated, never `out` or the
+        // caller's buffer, and names the opened KEK's fingerprint.
         // An administrator can turn this one event off via the
         // AuditUnwrapSuccess policy value (see policy.h), e.g. for a caller
         // that legitimately unwraps often. Unwrap *failures* are logged
         // regardless, in the catch blocks below.
         if (LoadAuditUnwrapSuccess()) {
             LogDekOperation(
-                AuditOp::Unwrap, normalized_service, parsed.provider_type, parsed.version, parsed.fingerprint,
-                wrapped, static_cast<size_t>(wrapped_len));
+                AuditOp::Unwrap, normalized_service, revealed.provider_type, revealed.version,
+                revealed.fingerprint.data(), revealed.bytes.data(), revealed.bytes.size());
         }
         return HKDFGUARD_OK;
     } catch (const HkdfGuardError &e) {
@@ -477,13 +496,20 @@ extern "C" HKDFGUARD_API int hkdfguard_open_file(
         // Zero first, log second, as hkdfguard_unwrap_dek does.
         const int32_t code = fail(e.code());
         if (code == HKDFGUARD_ERR_FILE_PLAINTEXT_KEY) {
-            std::wstring loggable;
+            // Its own try: building either string can throw bad_alloc, and
+            // nothing may leave this extern "C" function (remediation
+            // ABI-3). An event that can't be built is not written; the
+            // code is still returned.
             try {
-                loggable = KeyFilePathToWide(path); // already succeeded once to get this far
+                std::wstring loggable;
+                try {
+                    loggable = KeyFilePathToWide(path); // already succeeded once to get this far
+                } catch (const HkdfGuardError &) {
+                    loggable = L"(unprintable path)";
+                }
+                LogPlaintextKeyFile(loggable);
             } catch (...) {
-                loggable = L"(unprintable path)";
             }
-            LogPlaintextKeyFile(loggable);
         }
         return code;
     } catch (...) {

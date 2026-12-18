@@ -40,25 +40,29 @@ namespace hkdfguard {
         const std::span<uint8_t> memory = pages.bytes();
         const std::span<uint8_t, HKDFGUARD_DEK_LEN> dek(memory.data(), HKDFGUARD_DEK_LEN);
         RewrapResult result;
-        uint64_t dek_created_at = 0;
+        // The payload as UnwrapCore read and authenticated it: its own copy,
+        // so dek_created_at, the old fingerprint and the hash in the event
+        // all describe the bytes that passed the tag check, whatever the
+        // caller's buffer holds by now (remediation ABI-1).
+        RevealedPayload revealed;
         {
             Staging staging(memory.subspan(HKDFGUARD_DEK_LEN, kRevealStagingBytes));
-            const ParsedWrappedDek parsed = UnwrapCore(normalized_service, payload, staging, dek);
-            dek_created_at = parsed.dek_created_at; // authenticated: read only after the tag check
-            std::memcpy(result.old_fingerprint, parsed.fingerprint, kFingerprintLen);
+            revealed = UnwrapCore(normalized_service, payload, staging, dek);
+            std::memcpy(result.old_fingerprint, revealed.fingerprint.data(), kFingerprintLen);
         } // the staging is wiped here
+        const uint64_t dek_created_at = revealed.dek_created_at;
 
         // 7. The age: PayloadMaxAgeSeconds and the future-date rule. The
         // encrypt limit doesn't apply: re-wrapping isn't encrypting.
         EnforceMaxAge(*age, dek_created_at, WallClockNow(),
-                      AgeSubject{AuditOp::Rewrap, normalized_service, payload.data(), payload.size(), {}});
+                      AgeSubject{AuditOp::Rewrap, normalized_service, revealed.bytes.data(), revealed.bytes.size(), {}});
 
         // 8. The wrap, under the current KEK, with the original's time.
         result.wrapped = WrapPayload(RequirePayloadVersion(), normalized_service,
                                      std::span<const uint8_t, HKDFGUARD_DEK_LEN>(dek), dek_created_at, out);
         pages.Release(); // 9. the DEK is wiped before anything else happens
 
-        LogDekRewrapped(normalized_service, payload.data(), payload.size(), out.data(), out.size(),
+        LogDekRewrapped(normalized_service, revealed.bytes.data(), revealed.bytes.size(), out.data(), out.size(),
                         result.old_fingerprint, result.wrapped.fingerprint, result.wrapped.provider_type,
                         dek_created_at, key_file);
         return result;
