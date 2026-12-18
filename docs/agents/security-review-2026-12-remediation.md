@@ -1,0 +1,775 @@
+# Remediation brief: December 2026 security review of hkdfguard-native-windows
+
+This brief is for the engineer or agent fixing the findings on a real Windows machine.
+It assumes you have this repository checked out (branch `feature/NativeDecrypt` or
+later). It does not assume you saw the review.
+
+The review was a **source-only audit run on Linux**: nothing was built or run. Every
+statement about Windows runtime behaviour below is reasoned from the code and API
+knowledge. Some findings are marked as needing confirmation on Windows; confirm those
+before fixing, and downgrade or close them if Windows behaves differently.
+
+**Headline.** No way was found for an unprivileged local user to recover a DEK, forge a
+payload, or get a substituted key file accepted. There is:
+
+- one probable privilege escalation, in the installer (INST-1);
+- two medium findings where the code lags the spec amendments of 2026-12-18 (DEL-1,
+  AEAD-1);
+- a set of low and info items.
+
+## Ground rules
+
+- **Specs.** `docs/specs/aead-sessions-v1.md` and `docs/specs/dek-delivery-v1.md` are
+  byte-identical copies of the Linux repository's files. Never edit them here.
+  - The working tree has **uncommitted amendments** to both, dated 2026-12-18 ("December
+    2026 security review"). Those amendments are the target behaviour for DEL-1,
+    AEAD-1, AEAD-2 and AEAD-3. Commit them before or with the code that implements them.
+  - `docs/specs/dek-delivery-v1-windows.md` is Windows-owned and may be edited.
+  - Never edit the test vectors to make a test pass.
+- **Linux parity.** Where a fix changes an error code, check order or message,
+  check how `hkdfguard-native-linux` behaves and match it, or say why not in the PR.
+  Several comments in `src/hkdfguard.cpp` promise identical codes on both platforms.
+- **Machine.** Use a disposable Hyper-V VM with a checkpoint for anything that installs
+  the MSI, creates machine keys, creates groups or changes ACLs.
+  `scripts/hardware-tests/Enable-HyperVTpm.ps1` gives the VM a vTPM. KEK-1 needs a TPM;
+  KEK-3 and KEY-2 need a domain-joined machine.
+- **Test accounts.** Create these on the VM (standard users, never administrators):
+
+  | Account | Membership | Plays |
+  |---|---|---|
+  | `hgdeploy` | `HkdfGuardDeployers` | a deployer |
+  | `hgapp` | `HkdfGuardUsers` | an application runner |
+  | `hgnested` | reaches `HkdfGuardDeployers` only through a nested group | KEY-1's attacker |
+
+- **Build and test** (elevated shell, as the README describes):
+  - `scripts\Build-Test-Verify.ps1`: configure, build, `ctest`, end-to-end check.
+  - `ctest --test-dir build -C Debug --output-on-failure`
+  - `scripts\Build-Analysis.ps1`: clang-tidy and AddressSanitizer.
+  - `scripts\Build-Msi.ps1`: the MSI and its content gate.
+  - `tests\test_cli*.ps1` and `tests\test_roles.ps1`: CLI and role tests.
+- **Every fix ships with a test** that fails before the fix and passes after, unless the
+  finding says a test is impractical.
+- **Status labels used below:**
+  - *Verified*: the defect was confirmed by reading the code twice, independently.
+  - *Reported*: one reviewer found it; re-read the code before acting.
+  - *Confirm on Windows*: the defect depends on runtime behaviour that has not been observed.
+
+## Groups and resolution order
+
+| Order | Group | Highest severity | Why here |
+|---|---|---|---|
+| 1 | **INST**: Installer and release pipeline | High | The only privilege escalation. The MSI gate is already stale, so release packaging is blocked until this group is done anyway. |
+| 2 | **DEL**: Delivery replay and secret hygiene | Medium | A DEK rollback (integrity). Small, self-contained, and the spec text is already written. |
+| 3 | **AEAD**: Session spec amendments and lifecycle | Medium | Unbounded memory growth and wrong-key use. Larger change; the spec amendment describes the target. |
+| 4 | **ABI**: Caller buffers at the core C ABI | Low | One "copy the input once" refactor. It changes `UnwrapCore`'s return type, which AEAD code consumes, so do it after AEAD to avoid editing the same call sites twice. |
+| 5 | **KEK**: KEK lifecycle and key-ACL verification | Low | Correctness and availability of provisioning. Independent of the groups above. |
+| 6 | **KEY**: Key-file trust model | Low | Needs owner decisions first (listed below). Raise them at the start of the work so answers are ready by the time you get here. |
+| 7 | **CLI**: CLI robustness | Low | Operator-side robustness; no attacker gain except CLI-2. |
+| 8 | **BLD**: Build hardening and repo hygiene | Low | Defence in depth. BLD-3 takes five minutes and can be done at any time. |
+| 9 | **DOC**: Documentation corrections | Info | Last, because several depend on how earlier groups and decisions land. |
+
+Groups 5, 7 and 8 do not depend on each other or on groups 1 to 4, and can be
+worked in parallel by separate people.
+
+### Owner decisions needed
+
+Ask these before starting group 6. They are not engineering calls.
+
+1. **KEY-1.** Should nested deployer membership be refused outright, or should group SIDs
+   stop counting as trusted writers on key files?
+2. **KEY-2.** Keep the stricter level-1 membership lookup, which contacts the domain
+   controller, and correct the document? Or switch to level 0 as documented?
+3. **KEY-5.** Refuse key files on removable and optical drives?
+4. **KEK-8.** Restrict the creation-time `PreferTpm` fallback to an allow-list of
+   "no TPM" statuses?
+5. **INST-1.** Use the minimal fix now and the durable fix later, or go straight to the
+   durable one?
+
+---
+
+## Group 1: INST, Installer and release pipeline
+
+### INST-1 · High · Verified in code, confirm on Windows: deployer can redirect the installer's SYSTEM `icacls` through a junction
+
+- **Where:** `installer/hkdfguard-native-windows.wxs:174-187` (sequenced at `:192`). The
+  same commands are printed for administrators by `src/delivery_store.cpp:84-90`
+  (`HowToCreate`).
+- **Defect:**
+  - On every install, upgrade and repair, a deferred, non-impersonated (LocalSystem)
+    custom action runs
+    `icacls "[HkdfGuardRootDir]Delivery\state" /grant:r HkdfGuardDeployers:(OI)(CI)M` by path.
+  - That ACE has no `(IO)`, so it also gives deployers Modify on the `state` folder
+    itself. With that, a deployer can empty the folder (its files inherit Modify) and turn
+    it into a mount point in place with `FSCTL_SET_REPARSE_POINT`, which needs no privilege.
+  - `if not exist ...\state` is then satisfied through the junction, and `icacls`
+    without `/L` follows it.
+  - The library refuses a reparse-point `state` (`delivery_store.cpp:449`), so the
+    junction sits dormant until the next upgrade or repair.
+- **Impact:**
+  - A deployer, who by the admin guide is not a local administrator, points `state` at
+    `C:\Program Files\HkdfGuard\v1`.
+  - The next upgrade or repair grants them Modify on the install directory.
+  - They replace `HkdfGuard.dll` and get code execution in every service that loads it,
+    and in the administrator's elevated `provision`. That compromises every KEK.
+  - This contradicts the installer's own stated guarantee at `wxs:20-26`.
+- **Confirm on Windows** (VM, checkpoint first):
+  1. Build and install the MSI. Run
+     `icacls "C:\Program Files\HkdfGuard\Delivery\state"` and confirm that
+     `HkdfGuardDeployers` has `(OI)(CI)(M)` with no `(IO)`.
+  2. Create `hgdeploy` and run `runas /user:hgdeploy powershell`.
+  3. As `hgdeploy`, empty `state` if it has files, then convert it in place to a mount
+     point targeting `C:\Program Files\HkdfGuard\v1`.
+     - `mklink /J` will not work: it needs create rights in `Delivery`.
+     - Use a tool that calls `DeviceIoControl(FSCTL_SET_REPARSE_POINT)` with
+       `IO_REPARSE_TAG_MOUNT_POINT` on the existing directory. Either
+       `CreateMountPoint.exe` from Google Project Zero's symboliclink-testing-tools, or a
+       short C#/P/Invoke snippet.
+     - Whether this step succeeds as `hgdeploy` is itself part of the confirmation.
+  4. As administrator, run `msiexec /fa <path-to.msi> /qn` (repair).
+  5. Run `icacls "C:\Program Files\HkdfGuard\v1"`. Then, as `hgdeploy`, try
+     `copy nul "C:\Program Files\HkdfGuard\v1\probe.txt"`.
+  - If the grant appears there, the finding is confirmed as High. If step 3 or step 4
+    does not behave as described, record what happened, downgrade the finding, and still
+    apply the minimal fix as defence in depth.
+- **Fix, minimal (ship first):** add `/L` to the `icacls` call on `state`, so it acts on
+  the link object rather than its target. Change both the `.wxs` and `HowToCreate`.
+- **Fix, durable:**
+  - Stop operating by path, as SYSTEM, on an object a deployer can write.
+  - Recommended approach: have the custom action run a dedicated, argument-free
+    subcommand of the installed `hkdfguard.exe`. That subcommand reuses
+    `no_follow_open.h` to:
+    - open `Delivery` and `state` by handle with `FILE_FLAG_OPEN_REPARSE_POINT`;
+    - fail the install with a clear message if `state` is a reparse point;
+    - set a complete, protected security descriptor with `SetSecurityInfo` on each handle.
+  - The subcommand runs as SYSTEM. It must take no input a user controls: no arguments,
+    environment variables or files outside Program Files.
+  - Also stop granting deployers rights on the `state` folder object itself. Give them
+    inherit-only rights for children, plus only the folder rights they need to create
+    files. Check whether `FILE_ADD_FILE` alone is enough to set a reparse point on the
+    folder; if it is, keep an administrator-owned sentinel file in `state`, since NTFS
+    refuses a mount point on a non-empty directory.
+  - An existing install may already carry a junction. The durable fix must detect it
+    and fail loudly rather than repair through it. Document how to clean it up.
+- **Test:** an installer test (or `tests/test_roles.ps1` extension) that runs the
+  step-3 conversion as `hgdeploy`, repairs, and asserts that `v1`'s ACL is unchanged and
+  the repair either fails or leaves the junction untouched.
+- **Done when:** the repro no longer changes any ACL outside `Delivery`, and INST-2's gate
+  pins the new command.
+
+### INST-2 · Low · Verified: the MSI content gate is stale and does not cover the delivery custom action
+
+- **Where:** `scripts/Build-Msi.ps1:283-287` (type assertion) and `:302-308`
+  ("runs exactly the four expected custom actions").
+- **Defect:** commit e4695b7 added `SetCreateHkdfGuardDeliveryDirs` and
+  `CreateHkdfGuardDeliveryDirs` to the `.wxs`, which now has six custom-action rows. The
+  gate still expects four. It should now fail the build, which fails closed, but the new
+  SYSTEM action has never passed review by the gate.
+- **Confirm on Windows:** run `scripts\Build-Msi.ps1`. It should fail at "runs exactly
+  the four expected custom actions".
+- **Fix:**
+  - Add the two rows with their exact `Type` and command, after INST-1 has changed the
+    command.
+  - Add `CreateHkdfGuardDeliveryDirs` to the deferred, non-impersonated, checked
+    type-assertion loop.
+  - Update the message text.
+  - Do not paste whatever the MSI currently contains into the expected list without
+    reviewing it against INST-1.
+- **Done when:** `Build-Msi.ps1` passes with the INST-1 command pinned.
+
+### INST-3 · Info · Reported: a repair does not fully reset the Delivery ACLs
+
+- **Where:** `wxs:176`; `docs/admin-guide.md:127` ("A repair resets these permissions").
+- **Defect:** `icacls /inheritance:r /grant:r` replaces only the named principals' ACEs.
+  Other explicit ACEs, and the owner, survive a repair. `scripts/Build-Test-Verify.ps1`
+  avoids `icacls` for this reason.
+- **Fix:** INST-1's durable fix, which sets the whole descriptor, resolves this.
+  Otherwise correct the admin-guide sentence (DOC-4).
+
+### REL-1 · Low · Reported: WiX runs unverified inside the signing job, and the MSI is signed before its contents are checked
+
+- **Where:** `.github/workflows/release.yml:127-132` (`azure/login`) and `:191-201`;
+  `scripts/Build-Msi.ps1:159-161` (tool restore), `:179-182` (sign), `:184` onwards
+  (verify); `dotnet-tools.json`.
+- **Defect:**
+  - `wix` and `WixToolset.Util.wixext` are pinned by version only, with no hash.
+  - They execute after the OIDC login, in a job holding `id-token: write` and
+    `attestations: write`.
+  - The MSI is signed with the production identity before the content gate runs.
+  - nuget.org versions are immutable, which is why this is only low.
+- **Fix:**
+  - Move the verification step (5) before signing (step 4) in `Build-Msi.ps1`.
+  - Hash-pin both packages, as is already done for `Microsoft.ArtifactSigning.Client`.
+  - Better still, split the work into three jobs: build and verify the MSI with no
+    credentials, then sign the binaries and the MSI in jobs that run no third-party tools.
+- **Done when:** no third-party build tool runs in a job that holds signing credentials,
+  and nothing is signed before the gate passes.
+
+---
+
+## Group 2: DEL, Delivery replay and secret hygiene
+
+### DEL-1 · Medium · Verified: the replay check does not implement amended §5.3, so an older envelope can roll back a newer DEK
+
+- **Where:** `src/delivery_format.cpp:374-403` (`AcceptEnvelope`), called from
+  `src/delivery_host.cpp:296-330` (`CheckReplay`). Also the comment at
+  `src/delivery_format.h:246-250` and the test at `tests/test_delivery.cpp:572`.
+- **Defect:**
+  - Amended §5.3 adds a third rule: refuse an envelope whose `created_at` is earlier
+    than the latest `created_at` in `entries` (equal is allowed). The code checks only
+    the envelope ID and the floor.
+  - SecurityAssumptions §19 already claims the stronger rule ("newer than every envelope
+    already accepted").
+- **Scenario** (sender's clock ahead of the host's, within the skew S, default 300 s):
+  1. The pipeline seals E_old (DEK1, `created_at` = 1200), then E_new (DEK2,
+     `created_at` = 1300).
+  2. E_old is withheld in the delivery channel.
+  3. The host, at now = 1100, accepts E_new. The floor becomes min(1300, 1100) = 1100.
+  4. E_old is then presented: 1200 ≥ 1100 and its ID is unknown, so it is accepted and
+     `wrap --force` restores the retired DEK1.
+  - Attacker: anyone who can hold back and reorder envelopes in the delivery channel.
+    They do not need to be a deployer.
+- **Confirm on Windows:** write the new unit test first in `tests/test_delivery.cpp`,
+  using the existing clock seam, with exactly the sequence above. It must fail on the
+  current code.
+- **Fix:**
+  - In `AcceptEnvelope`, refuse when `created_at < max(entries[].created_at)`. Add a new
+    `ReplayRefusal` value, mapped to `ENVELOPE_REPLAYED`.
+  - In `CheckReplay`, give the message the amended spec requires: it names the time
+    deliveries resume, which is the newest accepted `created_at`.
+  - Update the header comment and the test at `:572`.
+  - Add every replay case the amended §12.3 test list names:
+    - an envelope dated above the floor but before a fast-clock envelope accepted
+      earlier;
+    - a correctly dated envelope that is refused until the clock passes the newer one,
+      then accepted.
+  - Match Linux's reason text.
+- **Done when:** the scenario test passes, the §12.3 replay tests exist and pass, and
+  `tests\test_cli_delivery.ps1` still passes.
+
+### DEL-2 · Low · Verified: the stack scrub is skipped on every failure path
+
+- **Where:** `src/delivery_host.cpp:689` (`ScrubStack()` after the secrets block,
+  `:646-688`), also `:195`; `src/delivery_seal.cpp:155, 178, 218, 227`.
+- **Defect:**
+  - `ScrubStack()` is a plain statement after the block, so any exception inside the
+    block bypasses it. That includes `ENVELOPE_AUTH_FAILED`, the seed-mismatch
+    `FILE_MALFORMED`, and a `WrapPayload` failure after the DEK was decrypted.
+  - Residue CNG left on the stack then remains until the process exits. This
+    contradicts the Windows spec §4: the stack is overwritten "after each call that
+    handled a seed, shared secret, K, DEK or signing key".
+- **Fix:** run the scrub from a scope guard (a small RAII type whose destructor calls
+  `ScrubStack()`), placed so that it runs after the `SecretMapping` is destroyed. Apply
+  it at every listed call site.
+- **Test:** impractical to observe directly. Review, then run the delivery tests and the
+  delivery fuzz target.
+
+### DEL-3 · Note · Verified: commit af68002 changed the `.dk` format in place
+
+- **Where:** `src/delivery_format.h:195-198`, `src/delivery_format.cpp:297-300`.
+- **Detail:** the wrapped seed grew from 164 to 172 bytes, so earlier `.dk` files are
+  refused as `FILE_MALFORMED`. No release tag contains af68002 (latest is v0.9.2), so
+  only development and test `.dk` files are affected.
+- **Action:** none in code. Before the release that includes delivery, make sure no test
+  host keeps an old `.dk` file, and mention the change in the release notes if a preview
+  build ever shipped one.
+
+---
+
+## Group 3: AEAD, Session spec amendments and lifecycle
+
+Read the amended `docs/specs/aead-sessions-v1.md` §5.1, §8, §16.9 and §17.4 (see
+`git diff`) before starting; they are the target behaviour. AEAD-2 and AEAD-5 both
+change how the session cache key is built, so do them together.
+
+### AEAD-1 · Medium · Verified: budget registry entries are created at every open and never removed
+
+- **Where:** `src/aead_keys.cpp:93-107` (`BudgetFor`), called from
+  `src/aead.cpp:439-440`. The stale contract is in `src/aead_keys.h:32-34`.
+- **Defect:**
+  - Every successful reveal creates two `Budget` entries per distinct DEK. That
+    includes decrypt-only sessions, and opens that then fail `EnforceMaxAge`.
+  - Nothing ever erases from `Budgets()`.
+  - Amended §8 and §16.9: an entry is created at a session's first encryption, and
+    removed at session end if no live session holds it and its count is below the keep
+    threshold given in §8.
+- **Impact:** a service that uses one wrapped DEK per object or tenant, as ADR-0005
+  intends, grows memory for the life of the process; any key-use principal can drive
+  this deliberately. Nonce safety is not affected.
+- **Confirm on Windows:**
+  1. Add a test-only accessor for `Budgets().size()` behind
+     `HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE`.
+  2. In `tests/test_aead_sessions.cpp`, open and release N distinct wrapped payloads
+     with decrypt only, and assert the size stays 0. It will not, on current code.
+- **Fix:**
+  - Create the entry lazily in the encrypt path, under `g_budget_lock`.
+  - Keep a holder count per entry. Sessions currently hold a raw `Budget*`, so
+    holding and releasing an entry must be reference-counted under the registry lock.
+  - At session end, erase the entry when it has no holders and its count is below the
+    keep threshold.
+  - Update `aead_keys.h`.
+- **Tests:**
+  - decrypt-only: no entry is created;
+  - encrypt then release: the entry is removed;
+  - a count at or above the threshold (use the budget test override): the entry is kept;
+  - two sessions on one DEK: the entry survives until both end.
+- **Done when:** the size stays bounded in a loop over 10,000 distinct DEKs.
+
+### AEAD-2 · Low to Medium · Verified: relative key-file paths are cached without the working directory
+
+- **Where:** `src/aead_cache.cpp:74-78` (key equality), `src/aead.cpp:205` and `:359`,
+  `src/key_file.cpp:100-112` (each read resolves against the current directory),
+  `src/aead_refresh.cpp:359`.
+- **Defect:**
+  - Amended §5.1 says a relative path also keys on the working directory's identity,
+    and must "find another session, never the DEK of the file it named before".
+  - The cache key has no directory component.
+- **Impact:**
+  - A process opens `keys\app.key` in directory A, then `SetCurrentDirectory(B)` runs.
+    That call is process-wide and can come from any thread or library.
+  - Calls naming `keys\app.key` keep using A's session until the next refresh notices
+    the different file: up to R (default 60 s). If that session's refresher is not
+    running (see AEAD-4), the window has no bound.
+  - Data meant for B's key is sealed under A's.
+- **Confirm on Windows:**
+  1. Wrap two different DEKs into `A\keys\app.key` and `B\keys\app.key`.
+  2. Set the current directory to A and encrypt; set it to B and encrypt again.
+  3. Decrypt the second value using the absolute path to B's file. Today this fails the
+     tag check; after the fix it must succeed.
+- **Fix:**
+  - For a non-absolute path, add the working directory's identity to the lookup key:
+    volume serial number plus `FILE_ID_INFO` from a handle opened on `.`.
+  - Resolve the path once and use the resolved form for the open and for every later
+    refresh, so that a directory change between building the key and reading the file
+    cannot split them.
+  - Refusing relative paths instead would break the shared contract, so do that only if
+    Linux does the same.
+- **Done when:** the confirm test passes, and a refresh after a directory change reads
+  the file the session was opened on.
+
+### AEAD-3 · Low · Verified: age deadlines are updated only by a successful refresh, and an unreadable key file skips the max-age check
+
+- **Where:** `src/aead_refresh.cpp:275-290` (deadlines are stored only in the install
+  branch) and `:355-383` (the age check comes after the key-file read);
+  `src/aead_session.h:110-113`.
+- **Defect:** amended §17.4 has two requirements the code misses.
+  - Deadlines must be stored after every refresh attempt that read the policy,
+    whatever the attempt's outcome.
+  - A DEK found past `max_age_seconds` must end the session whether or not the provider
+    answered. Today `ReadWrappedKeyFile` throws at `:359` before the age block runs.
+- **Impact:** a fail-open session (`SessionMaxRefreshFailures = 0`) whose key file or KEK
+  is unavailable keeps encrypting with a DEK the administrator has just placed over a
+  tightened encrypt-age limit.
+- **Fix:**
+  - Compute `outcome.deadlines` and `outcome.expired` immediately after
+    `LoadPayloadAgePolicy` succeeds, before the key-file read, and record that the
+    policy was read.
+  - In `FinishAttempt`, store the deadlines in every non-discard branch when the policy
+    was read.
+  - Update `aead_session.h:110`.
+- **Test:** using the clock seam:
+  1. Open a key-file session.
+  2. Rename the key file away.
+  3. Set an encrypt-age limit the DEK exceeds.
+  4. Advance past the refresh period.
+  5. Assert encrypt is refused with the code §17.4 names.
+- **Done when:** that test passes, and the same test with the provider failing instead
+  of the key file also passes.
+
+### AEAD-4 · Low · Verified in code, trigger needs a slow open: a session can permanently stop refreshing
+
+- **Where:** `src/aead_refresh.cpp:128-134` (`EndCallback`) and `:186-196` (`Tick`);
+  `src/aead.cpp:353` and `:461-463`.
+- **Defect:**
+  - `last_used` is set to the time the open began, and the timer is armed before the
+    cache publishes the session.
+  - If the open takes longer than `SessionIdleSeconds`, `Tick` sets `end_requested` and
+    queues `EndCallback`.
+  - `SessionCache::Remove` returns false while the entry is still the opening
+    placeholder. When that happens, nothing clears `end_requested`, and every later
+    `Tick` returns at once without re-arming the timer.
+- **Impact:** the session is never refreshed again: no key-file change detection and no
+  policy re-read. With F = 0 and continuous use, it serves the cached DEK forever.
+- **Fix:**
+  - Set `last_used = NowMs()` immediately before `StartRefresher`, or arm the timer only
+    after the session is published.
+  - In `EndCallback`, when `Remove` fails and the session has not ended, clear
+    `end_requested` under `sched` and re-arm the timer.
+- **Test:** add a test seam that delays `OpenSession`. With `SessionIdleSeconds = 1` and
+  a 2-second delay, assert the refresh counter (`g_test_reveals`) still advances after
+  the refresh period.
+
+### AEAD-5 · Low · Reported: payload and path are re-read from caller memory, which can permanently poison a cache entry
+
+- **Where:** `src/aead.cpp:205`, `:359-365`, `:392-398`; `src/aead_cache.cpp:214-218`,
+  `:249-256`, `:161-168`.
+- **Defect:**
+  - The cache's stored key, the session's `path` and `payload`, and the publish-time
+    lookup each read the caller's buffer separately.
+  - If another thread changes the buffer during an open, the publish lookup misses. The
+    `{session = null, opening = mine}` entry then stays forever and counts against the
+    session limit.
+  - For key-file paths, `ReadWrappedKeyFile(request.path)` re-runs `strnlen` on caller
+    memory.
+- **Impact:** availability within one caller identity. No privilege is gained.
+- **Fix:**
+  - Copy the payload (at most 140 bytes) or the path once into a local buffer at the top
+    of the encrypt and decrypt cores, including the wrapped variants, and build every
+    view from that copy.
+  - Publish and erase using the iterator or the `StoredKey` saved at insertion, never a
+    new lookup over caller memory.
+
+### AEAD info items
+
+| ID | Where | Item | Fix |
+|---|---|---|---|
+| AEAD-6 | `src/aead.cpp:490-500`, `:597-607` | With two caller errors at once (for example a negative `aad_len` plus `out` overlapping `plaintext`), `fail` zeroes `out` before the overlap check runs, wiping the caller's plaintext. §4.3 says inputs are never modified. *Verified.* | Do the overlap checks first, treating negative lengths as 0. |
+| AEAD-7 | `src/aead.cpp:317`; `aead_cache.cpp` `StoredKey` | `Session::path` (a second full copy of a wrapped-key session's payload) and the cache's `StoredKey::path` are freed without being wiped (§16.4 step 7). They are not secret. *Reported.* | Wipe both when the session ends. |
+| AEAD-8 | `src/aead.cpp:528-529`, `:636-637`; `aead_cache.cpp:199` | `std::optional<SharedUse> use` is declared before `session`, so on an exception the owning pointer is released before the lock. Safe today. On the out-of-memory path at `aead_cache.cpp:199`, sessions already evicted are dropped without being retired. *Reported.* | Swap the two declarations; retire evicted sessions on that path. |
+| AEAD-9 | `src/wrap_core.cpp:78-103`, `src/aes_gcm.cpp:148` | On re-wrap, the new payload's wrapping key and its CNG key object are not in protected pages. The spec does not require it; `hkdfguard_wrap_dek` has the same exposure. *Reported.* | Optional: route through staging. |
+
+---
+
+## Group 4: ABI, Caller buffers at the core C ABI
+
+### ABI-1 · Low · Verified: `UnwrapCore` returns fields decoded from the caller's buffer, not the ones that were authenticated
+
+- **Where:** `src/reveal_core.cpp:58-139`; consumers at `src/rewrap.cpp:46-48` and
+  `src/hkdfguard.cpp:386-415`. Also check the AEAD call sites.
+- **Defect:**
+  - `ParseWrappedDek` decodes `dek_created_at`, the version and the provider from the
+    caller's buffer and keeps pointers into it.
+  - The authenticated bytes are copied later, at `:107`.
+  - Version 2 derives the wrapping key from a third read of the header, at `:118`.
+  - The returned fields come from the first read, so a thread that writes the buffer
+    during the call can present an expired genuine payload with a fresh
+    `dek_created_at`.
+    - The tag still verifies, over the genuine bytes.
+    - The age check passes.
+    - `hkdfguard_rewrap_dek` then stamps the forged time into a new, authenticated
+      payload.
+  - The comment at `src/rewrap.cpp:47` ("authenticated: read only after the tag check")
+    is false. The code also contradicts SecurityAssumptions §2 and §10.
+- **Fix:**
+  - At the top of `UnwrapCore`, after the length check, copy the 140 bytes into a local
+    array, and parse, compare, build the AAD, derive and decrypt from that copy only.
+  - `ParsedWrappedDek` must stop holding pointers into caller memory: give it owned
+    arrays, or have the caller pass the copy buffer and keep it alive.
+  - For version 2, pass the header bytes from `authenticated`.
+  - Fix the comment at `rewrap.cpp:47`.
+- **Test:** add a test seam invoked after the KEK opens that rewrites bytes 40..47 of the
+  caller's buffer. Assert that the returned `dek_created_at` equals the value in the
+  authenticated payload, or that the call fails.
+
+### ABI-2 · Low · Verified: `hkdfguard_unwrap_dek` allows `out` to overlap `wrapped`, and its audit reads caller memory after the DEK is written
+
+- **Where:** `src/hkdfguard.cpp:326-417` (no overlap check; compare rewrap at
+  `:665-670`) and `:412-415` (`LogDekOperation(..., parsed.fingerprint, wrapped, ...)`).
+- **Defect:** if `out` overlaps `wrapped[108..140)`, decryption still succeeds, and event
+  1003 records the plaintext DEK, in hex, as the "KEK fingerprint". If `out == wrapped`,
+  the logged payload hash no longer matches the one in the wrap event.
+- **Fix:**
+  - Reject overlap with `HKDFGUARD_ERR_INVALID_ARGUMENT`, as rewrap does, and document
+    it in `include/hkdfguard.h`. Check Linux for parity of check order and code.
+  - Log `expected_fingerprint`, and a payload hash taken from ABI-1's private copy.
+- **Test:** `out == wrapped` and `out == wrapped + 108` both return `INVALID_ARGUMENT`,
+  with `out` zeroed.
+
+### ABI info items
+
+| ID | Where | Item | Fix |
+|---|---|---|---|
+| ABI-3 | `src/hkdfguard.cpp:479-486` | The `loggable = L"(unprintable path)"` assignment inside a catch handler can throw `bad_alloc` out of the `extern "C"` function. *Verified.* | Put the logging block in its own `try { } catch (...) { }`. |
+| ABI-4 | `src/ecdh_hkdf.cpp:82-100` | The 64-byte copy is bounded by the provider-reported `cb`, not by the buffer's actual size. *Reported.* | Also check `blob.size()`. |
+| ABI-5 | `src/reveal_staging.h:69-73`, `:85-88` | Calling `Wipe()` inside a live `Scope` would make `~Scope` underflow its length. No current call site does this. *Reported.* | Clamp in `~Scope`. |
+
+---
+
+## Group 5: KEK, KEK lifecycle and key-ACL verification
+
+### KEK-1 · Low · Verified: under `PreferTpm`, version 2 can create a software KEK beside an existing TPM KEK
+
+- **Where:** `src/kek_v2.cpp:375-380` (the `verify` lambda calls
+  `OpenKek(service, provider_type)`, which re-opens the provider), the `NTE_EXISTS`
+  paths at `:410-413` and `:458-461`, and the fallback at `:627-643`.
+- **Defect:**
+  - A transient Platform Crypto Provider or TBS failure on that second open throws
+    `V2TpmUnusable` for a key that already exists.
+  - `CreateV2Kek` then creates a software KEK, logging only event 1001.
+  - From then on, `OpenV2KekForWrap` (`:667-676`) silently wraps under the software KEK
+    whenever the provider open fails. That is the "split service" SecurityAssumptions §7
+    says cannot happen.
+  - The comment at `:633-639` is false. Version 1 does not have this bug: it reuses a
+    single provider handle.
+  - An unprivileged user has no known way to trigger it.
+- **Fix:** compute the fingerprint on the provider and key handles already open (build
+  the `V2Kek` from them). Failing that, catch `V2TpmUnusable` inside `verify` and
+  `verify_existing` and rethrow it as `HkdfGuardError(PROVIDER_ERROR)` once a key is
+  known to exist. Fix the comment.
+- **Test** (vTPM VM):
+  1. Add a seam that fails only the Nth provider open; the existing
+     `g_test_tpm_unusable` fails every open.
+  2. Provision a TPM KEK.
+  3. Call create again with the second open failing.
+  4. Assert an error is returned, and that `NCryptOpenKey` on the Software KSP for
+     `hkdfguardwin_<svc>_v1_kdf` (machine key flag) returns `NTE_BAD_KEYSET`.
+
+### KEK-2 · Low · Verified, easy to confirm on Windows: `create_kek` on an existing version 2 KEK enforces current policy
+
+- **Where:** `src/kek_v2.cpp:377` (`VerifyKeyAcl(key, groups)` for an existing key),
+  compared with version 1 at `src/kek_store.cpp:664-671` (`VerifyExistingKeyAcl` only)
+  and the contract in `include/hkdfguard.h:311-322`.
+- **Defect:** after an administrator adds a `KeyUseGroups` entry, or creates
+  `HkdfGuardAdmins`, every later `hkdfguard_create_kek` for an existing service fails
+  with `PROVIDER_ERROR` and event 2005. Applications that call it at startup stop
+  starting. It fails closed.
+- **Confirm on Windows** (elevated, VM):
+  1. `hkdfguard.exe provision` a test service.
+  2. Run `net localgroup HgExtra /add`, and add `HgExtra` to
+     `HKLM\Software\Policies\HkdfGuard\KeyUseGroups`.
+  3. Provision again. Today this fails.
+- **Fix:** for an existing key, run `VerifyExistingKeyAcl` only, as version 1 does. Keep
+  `VerifyKeyAcl` for a freshly created key.
+- **Test:** add the confirm steps to `tests/test_v2_kek.cpp` or `tests/test_roles.ps1`.
+
+### KEK-3 · Low · Verified (list); impact needs a domain-joined machine: S-1-18-1 and S-1-18-2 are missing from the over-broad SID list
+
+- **Where:** `src/key_acl.cpp:69-103` (`kOverBroadSids`, `kOverBroadSidStrings`).
+- **Defect:**
+  - S-1-18-1 ("Authentication authority asserted identity") is in every
+    domain-authenticated token.
+  - S-1-18-2 ("Service asserted identity") is in every S4U token.
+  - A KEK DACL that grants either one passes the every-use check.
+- **Confirm on Windows** (domain-joined):
+  1. Run `whoami /groups` as a domain user and note the two SIDs.
+  2. Run
+     `([Security.Principal.SecurityIdentifier]'S-1-18-1').Translate([Security.Principal.NTAccount])`
+     to see what domain name Windows reports for it.
+  3. Put that name in `KeyUseGroups` and provision. If it is accepted, the finding is
+     worse than a detection gap.
+- **Fix:**
+  - Add `WinAuthenticationAuthorityAssertedSid` and `WinAuthenticationServiceAssertedSid`.
+  - Consider adding S-1-5-65-1 (`WinThisOrganizationCertificateSid`), and extending the
+    domain RID shape test beyond 513 to cover 514 and 515.
+  - Longer term, consider an allow-list shape for the existing-key check: any allow ACE
+    that is not SYSTEM, Administrators or a host-local group is suspicious.
+- **Test:** unit-test `IsOverBroadSid` for each SID added.
+
+### KEK-4 · Low · Verified: the version 1 export-policy check ignores the archiving flags
+
+- **Where:** `src/kek_store.cpp:452-454`, compared with `src/kek_v2.cpp:199-200`.
+- **Fix:** use version 2's four-flag mask. This only matters for a KEK an administrator
+  planted.
+
+### KEK-5 · Info · Verified (version 2), Reported (version 1): the ACL verification swallows more than "cannot read the DACL"
+
+- **Where:** `src/kek_v2.cpp:209-215`, `src/kek_store.cpp:542-555`
+  (`VerifyAclIfReadable`).
+- **Defect:** every error except `KEK_INVALID` is ignored, including `PROVIDER_ERROR`
+  from SID construction and "unable to parse key ACL". The check then silently does not
+  run.
+- **Confirm on Windows first:** as `hgapp`, a key-use account without `READ_CONTROL` on
+  the key, find out exactly which code an unreadable DACL produces. Narrowing the
+  swallow to the wrong code would break unwrap for every application account.
+- **Fix:** swallow only the code confirmed in that step, presumably
+  `HKDFGUARD_ERR_KEK_ACCESS_DENIED`.
+- **Test:** `tests\test_roles.ps1`: `hgapp` can still unwrap after the change.
+
+### KEK info items (reported)
+
+| ID | Where | Item | Fix |
+|---|---|---|---|
+| KEK-6 | `src/kek_store.cpp:822-873`, `src/kek_v2.cpp:469-489` | The post-finalize handlers catch only `HkdfGuardError`. A `bad_alloc` leaves a just-created, unverified KEK persisted. | Add `catch (...)` with the same delete-then-rethrow. |
+| KEK-7 | `src/key_acl.cpp:410-447`, `:794-837`; `src/kek_store.cpp:845` | A freshly created key's DACL is checked for presence of each SID only, not for masks, extra ACEs or `SE_DACL_PROTECTED`. | After finalize, also run `VerifyExistingKekDacl`, compare masks, and set the protected bit. Dump a new key's `NCRYPT_SECURITY_DESCR_PROPERTY` on Windows (start from `tests/v2_provider_probe.cpp`) to see whether any provider adds ACEs. |
+| KEK-8 | `src/kek_store.cpp:714-736`, `:808-812`; `src/kek_v2.cpp:356-362` | Creation-time `PreferTpm` fallback fires on any create, set-property or finalize error, including a busy TPM, leaving a permanent software KEK. This is documented, so it is an owner decision. | If the owner agrees, fall back only on an allow-list such as `NTE_NOT_SUPPORTED`, `NTE_BAD_ALGID` and the no-device codes. |
+
+---
+
+## Group 6: KEY, Key-file trust model
+
+Start this group only once owner decisions 1 to 3 have been answered.
+
+### KEY-1 · Low · Verified in code, confirm on Windows: deployer-group ACEs trust everyone whose token carries the group, including nested members
+
+- **Where:** `src/key_acl.cpp:931-934` (the group SID is added to the trusted set);
+  `src/key_file.cpp:292-295` (`MayWrite` accepts any ACE naming it); the contract in
+  `src/key_acl.h:127-129`; the folder recipe in `docs/admin-guide.md:340-356`.
+- **Defect:**
+  - The header says a group nested in a deployer group "is not trusted at all". That is
+    true for the owner check only.
+  - A write ACE naming `HkdfGuardDeployers` is granted by Windows to every token that
+    holds the group, including members reached through a nested group.
+  - The admin guide puts exactly such an ACE, `HkdfGuardDeployers:(OI)(CI)M`, on the key
+    folder, and files inherit it.
+- **Confirm on Windows** (VM, standalone; no domain needed, because a well-known group
+  can be nested in a local group):
+  1. Elevated:
+     - Run `net localgroup HkdfGuardDeployers "NT AUTHORITY\INTERACTIVE" /add`. This
+       simulates an administrator nesting a group.
+     - Create `C:\HkdfGuardKeys\myapp` using the admin-guide recipe.
+     - Provision service `myapp` and wrap a key file elsewhere.
+     - `copy` the file into the folder so that it inherits the folder's ACL. It is owned
+       by Administrators.
+  2. Create `hgnested`, a standard user who is not a direct member, and add them to
+     `HkdfGuardUsers` for key use. In `runas /user:hgnested powershell`, confirm that
+     `whoami /groups` lists `HkdfGuardDeployers`.
+  3. As `hgnested`:
+     - Get a payload for a DEK of their choosing under `myapp`'s KEK by calling
+       `hkdfguard_wrap_dek` through P/Invoke; `scripts/Build-Test-Verify.ps1` has the
+       pattern.
+     - Overwrite the key file's contents in place, keeping the owner and DACL. Use the
+       same text encoding the CLI writes; compare with an existing file.
+  4. Elevated, call `hkdfguard_open_file` and then `hkdfguard_unwrap_dek`. If this
+     returns `hgnested`'s DEK, the finding is confirmed.
+  - Key files written by `wrap` carry a protected DACL and are not exposed.
+- **Fix** (owner decision 1):
+  - **(a)** Fail with `HKDFGUARD_ERR_WIN_GROUP_INVALID` when a deployer group has any
+    member that `IsTrustableDeployerMember` rejects, so that token membership equals the
+    trusted set.
+  - **(b)** Stop accepting group SIDs as trusted writers on key *files*: keep them for
+    folder create rights only, and require key files to carry a protected DACL.
+  - **(c)** Documentation only: state that nested members are write-trusted wherever an
+    ACE names the group.
+- **Test:** the confirm steps, added to `tests/test_roles.ps1`.
+
+### KEY-2 · Low · Verified: SecurityAssumptions §16 contradicts the code on how membership is read
+
+- **Where:**
+  - Code: `src/key_acl.cpp:895-900` (level 1; resolving a domain member's type asks its
+    domain controller) and `:923` (an unqualified `LookupAccountNameW` for the fixed
+    group).
+  - Document: `SecurityAssumptions.md` lines 967-970 and 1003-1004 (level 0, "no domain
+    controller is contacted", a nested group "is trusted as a principal").
+- **Impact:** the code is stricter than the document. But every Production
+  `open_file`, and every session refresh, performs LSA lookups. A domain deployer's key
+  files become `FILE_UNTRUSTED` while the domain controller is unreachable.
+- **Confirm on Windows** (domain-joined): make a domain user a direct member of
+  `HkdfGuardDeployers`, have them deploy a key file, cut the machine off from the domain
+  controller, and call `open_file`.
+- **Fix** (owner decision 2):
+  - Correct the document (DOC-3).
+  - Or use level 0 and classify member SIDs structurally.
+  - Either way, look up the fixed group as `<COMPUTERNAME>\HkdfGuardDeployers`, and
+    consider caching the resolved membership.
+
+### KEY-3 · Low · Reported, confirm on Windows: any account that can read the key file can block or hang `open_file`
+
+- **Where:** `src/key_file.cpp:681-683` (opened with `FILE_SHARE_READ`).
+- **Confirm on Windows:**
+  - As `hgapp`, run `$h = [IO.File]::Open('C:\HkdfGuardKeys\myapp\app.key','Open','Read','None')`
+    and keep it open. A service's `open_file` now returns `FILE_IO`.
+  - For the hang, take a batch oplock on the file (for example `SetOpLock.exe` from the
+    same Project Zero tools) and never acknowledge the break.
+- **Fix:**
+  - Document it as denial of service by a reader.
+  - Optionally retry sharing violations briefly, and open with
+    `FILE_COMPLETE_IF_OPLOCKED`, treating a pending break as a refusal.
+  - Every check is anchored to the handle, so this allows no substitution.
+
+### KEY info items
+
+| ID | Where | Item | Fix |
+|---|---|---|---|
+| KEY-4 | `src/key_acl.cpp:857-868` | Any `S-1-5-80-*` member is trusted even when its type is unknown or deleted. That contradicts the comment above it. *Verified.* | Also require `use == SidTypeWellKnownGroup`. |
+| KEY-5 | `src/no_follow_open.h:166-167` | Removable, CD-ROM and RAM-disk drives are accepted. An NTFS volume prepared on another machine satisfies the owner checks, because the SYSTEM and Administrators SIDs are the same everywhere. *Verified.* | Owner decision 3: refuse `DRIVE_REMOVABLE` and `DRIVE_CDROM`, or document. This also affects CLI writes. |
+| KEY-6 | `src/key_file.cpp:168`, `:177` | The folder write-rights mask omits `FILE_WRITE_ATTRIBUTES` and `FILE_WRITE_EA`. An untrusted holder of those could make opens fail; no substitution. *Reported.* | Add both to the mask. Re-run the admin-guide recipe and the role tests first, to make sure no legitimate principal holds them. |
+| KEY-7 | `src/event_log.cpp:540, 616, 766, 772, 826` | The caller-supplied key-file path is logged unescaped. A path containing newlines or quote characters can forge fields in events 2003, 2006 and 1008. `ProcessDescription` (`:301-316`) leaves an empty buffer for module paths over 2,080 characters. *Reported.* | Escape the path as `Quoted()` does; handle the long-path case. |
+| KEY-8 | `src/key_file.cpp:712-713`; `src/hkdfguard.cpp:522`; `src/dek_age.cpp:75` | A trailing backslash, or a redirected drive letter, is reported as "8.3 short name". `ConvertStringSidToSidA` also accepts SDDL aliases such as `BA`. Event 2014 stops after 65,536 distinct payload and limit pairs. *Reported.* | Fix the message; require an `S-` prefix or document the aliases; leave the cap. |
+
+---
+
+## Group 7: CLI, CLI robustness
+
+### CLI-1 · Low · Verified: `wrap --force` destroys the old key file before the new one exists
+
+- **Where:** `tools/hkdfguard_cli.cpp:3705-3709`; `SecureOverwriteAndRemoveIfExists` at
+  `:2258-2342`.
+- **Defect:** the old file is overwritten and deleted, then the new one is created with
+  `FILE_CREATE`. Any failure in between leaves the service with no key file. If another
+  process holds the old file open, its name stays delete-pending and the create fails.
+- **Confirm on Windows:**
+  1. Open the existing key file with
+     `[IO.File]::Open($p,'Open','Read','ReadWrite, Delete')` in another PowerShell and
+     keep it open.
+  2. Run `hkdfguard.exe wrap --force` to the same path. Observe the failure.
+  3. Close the handle from step 1. The file is gone.
+- **Fix:** write a staged file and rename it over the old one, as `rewrap` already does
+  (`RenameThroughHandle(..., replace = true)`, around `:3929-3998`). If scrubbing is
+  still wanted, scrub the displaced file afterwards.
+- **Test:** the confirm steps, added to `tests\test_cli.ps1`. The old file must survive
+  a failed write.
+
+### CLI-2 · Low · Verified: two by-name file operations follow junctions
+
+- **Where:** `tools/hkdfguard_cli.cpp:4743` (`RequireFreeOutput`, `GetFileAttributesExW`)
+  and `:4812` (`RemoveCreatedFile`, `DeleteFileW`).
+- **Impact:**
+  - The probe can follow a planted directory symlink to an SMB share, offering NTLM
+    credentials, before `WriteNewFile`'s walk refuses the link.
+  - The cleanup delete can be redirected to a same-named file elsewhere, and leave the
+    just-written signing seed on disk.
+- **Fix:**
+  - Probe with `WalkToParent` plus `OpenRelative(FILE_OPEN)`, as `ValidateOutputPathIsReal`
+    (`:2196`) does.
+  - Delete through the handle `WriteNewFile` created, which already has `DELETE`, using
+    `SetFileInformationByHandle(FileDispositionInfo)`. Alternatively, write the public
+    key first.
+
+### CLI info items (reported)
+
+| ID | Where | Item | Fix |
+|---|---|---|---|
+| CLI-3 | `tools/hkdfguard_cli.cpp:2300`, `:2317` | `--force` reads the whole existing file into memory and truncates its size to a `DWORD`: at 4 GiB or more, only the remainder is overwritten. | Refuse `--force` when the existing file is larger than a small bound, such as 4 KiB. |
+| CLI-4 | `tools/hkdfguard_cli.cpp:494`, `:588`, `:4653` and similar | "unrecognized argument" echoes the stray value, so a DEK passed positionally lands in stderr and CI logs. | Do not echo arguments that are not flags. |
+| CLI-5 | `tools/hkdfguard_cli.cpp:3806-3849` | `rewrap` turns any single non-owner allow ACE into `FILE_GENERIC_READ`, drops Deny ACEs, and does not re-check the SID with `IsOverBroadSid`. | Require exactly the ACE shape `wrap --group` writes; refuse a file with Deny ACEs. |
+
+---
+
+## Group 8: BLD, Build hardening and repo hygiene
+
+| ID | Severity | Where | Item | Fix and check on Windows |
+|---|---|---|---|---|
+| BLD-1 | Low, *Verified absent* | `CMakeLists.txt:295-309`; `tools/CMakeLists.txt:63-64` | No `/DEPENDENTLOADFLAG`. The DLL's static imports (`ncrypt`, `bcrypt`, `wer`, `netapi32`) resolve through the host's default search order, application directory first. | First list `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs` to see which imports are already protected. Add `/DEPENDENTLOADFLAG:0x800` to the DLL. Verify with `dumpbin /loadconfig HkdfGuard.dll`, and add that check to `scripts/Build-Dist.ps1` beside the PE checks at `:207-222`. |
+| BLD-2 | Info, *Reported* | `tests/test_no_seams.ps1:30-32`; `tests/CMakeLists.txt:203-208` | The seam scan checks only the DLL, against one marker, and only the `build\` tree, never the shipped `build-release-<arch>` binaries. `hkdfguard.exe` compiles many seam-bearing sources. | In `Build-Dist.ps1`, scan both staged binaries with a marker from each seam family. |
+| BLD-3 | Info, *Verified* | `crash-5e14d35084c325e0dad331049c2597b0ecfe52df` (tracked); `.gitignore` | A libFuzzer artifact from `fuzz_cli_decrypt`, byte-identical to the `value-then-unknown` seed. A read-through found no live bug. | Build the fuzz targets per `tests/fuzz/README.md` and replay: `.\fuzz_cli_decrypt.exe <path>\crash-5e14...`. If it is clean, `git rm` it and add `crash-*`, `leak-*`, `timeout-*` and `oom-*` to `.gitignore`. If it crashes, it becomes a finding of its own. |
+| BLD-4 | Info | GitHub settings; `scripts/ArtifactSigning.ps1` | Any `v*.*.*` tag push signs that commit; tag rulesets and required reviewers on the `release` environment are only recommended. `Assert-ArtifactSignature` does not pin the expected signer subject. | Add a tag ruleset and required reviewers; pin the signer subject. Never use a self-hosted runner for `pull_request` workflows. |
+
+---
+
+## Group 9: DOC, Documentation corrections
+
+Do these last. Each states what the text must say once the earlier groups are done.
+Code comments named in earlier findings, such as `rewrap.cpp:47` and
+`kek_v2.cpp:633-639`, are fixed with their code, not here.
+
+| ID | File | Correction |
+|---|---|---|
+| DOC-1 | `include/hkdfguard.h:226-230`, `:253-255`, `:340-344` | *Verified for lines 226-230.* The fingerprint is at payload bytes **108..139**, not 100..131. For version 2, the default, it is a PRF output, not a SHA-256 of a public key. Version 2 returns `KEK_INVALID`, not `PROVIDER_ERROR`, for a KEK that fails its checks. The `hkdfguard_wrap_dek` description should not describe ECDH only. |
+| DOC-2 | `include/hkdfguard.h:293` | Replace the `"MYDOMAIN\KeyUsers"` example: domain groups are rejected. |
+| DOC-3 | `SecurityAssumptions.md` | Four sections: §16 membership lookup, per KEY-2's decision. §18's headline "used only by the caller identity that opened it" must state the identity tuple's limits: deny-only groups, the restricting SIDs, the AppContainer package and capabilities, and the impersonation level are not in it. §2 and §10's "copied once" claims become true after ABI-1; check them. §7's "split service" claim becomes true after KEK-1. |
+| DOC-4 | `docs/admin-guide.md:127`, `:340-356` | "A repair resets these permissions" is true only after INST-1's durable fix. Update the key-folder recipe per KEY-1's decision: deploy key files with `wrap`, which writes a protected DACL, not by copying. |
+| DOC-5 | `docs/specs/dek-delivery-v1-windows.md` §6 | It says an envelope file is read like `--dek-file`: owner and DACL checked, up to 9,047 bytes. The CLI checks neither and reads 9,048 bytes so the parser can reject an over-long file. That is safe, because the signature authenticates the file. Correct the document to match. |
+
+---
+
+## Checked and found sound
+
+Do not spend time re-auditing these unless a fix touches them:
+
+- **Wire format:** exact-length parse, no trailing data, all offsets constant.
+- **Cryptography:** AES-GCM use (fresh salt per payload, fixed 16-byte tag, tag checked
+  before output is kept); the version 1 HKDF and version 2 SP 800-108 framing and label
+  separation; hash-to-curve against RFC 9380.
+- **Version 1 and 2 separation:** the policy version is checked before any key opens.
+- **Service names:** strict charset and bounded read; no key-name collisions.
+- **Registry policy:** HKLM only, 64-bit view, fails closed on wrong types and on
+  access denied.
+- **Process hardening:** ordering and verification are correct.
+- **Key-file path handling:** handle-relative walk with no reparse following, owner and
+  DACL checked on the same handle that is read, alternate data streams, UNC paths, 8.3
+  names and drive redirection all refused.
+- **Delivery:** signature verified before any secret is touched, full header coverage,
+  ML-KEM and ML-DSA parameter sets fixed, parsers bounded.
+- **AEAD:** random nonces with an enforced budget, strict base64, lock ordering.
+- **Secret zeroisation** on normal paths throughout.
+- **CI:** no `pull_request_target`, untrusted values passed only through `env:`, actions
+  pinned to commits, OIDC credentials only in the signing job.
