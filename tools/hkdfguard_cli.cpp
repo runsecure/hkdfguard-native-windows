@@ -2005,9 +2005,12 @@ namespace {
     // is read or a provider is touched, with the fix in the message.
 
     // Rights the library refuses to anyone untrusted, on every folder (the
-    // drive root included) and, below the drive root, also the create rights.
+    // drive root included) and, below the drive root, also the create
+    // rights and the rights to change the folder's attributes. A deployer
+    // group may hold the create rights there, and nothing else.
     constexpr ACCESS_MASK kFolderReplaceRights = FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL;
     constexpr ACCESS_MASK kFolderCreateRights = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | GENERIC_WRITE;
+    constexpr ACCESS_MASK kFolderAttributeRights = FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
 
     // Shared system folders that let every user create entries. Never the
     // thing to fix - the key belongs somewhere else - so the message says so
@@ -2039,7 +2042,7 @@ namespace {
                    "elevated prompt with:\n"
                    "  mkdir C:\\HkdfGuardKeys\\<app>\n"
                    "  icacls C:\\HkdfGuardKeys /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "
-                   "*S-1-5-32-545:(OI)(CI)RX HkdfGuardDeployers:(OI)(CI)M\n"
+                   "*S-1-5-32-545:(OI)(CI)RX HkdfGuardDeployers:(CI)(RX,WD,AD)\n"
                    "  icacls C:\\HkdfGuardKeys /setowner *S-1-5-32-544 /T\n"
                    "(see \"Where to keep key files\" in docs/admin-guide.md)";
         }
@@ -2047,10 +2050,10 @@ namespace {
                (explicitSid.empty() ? std::string()
                                     : "  icacls \"" + folder + "\" /remove:g " + explicitSid + "\n") +
                "  icacls \"" + folder + "\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "
-               "*S-1-5-32-545:(OI)(CI)RX HkdfGuardDeployers:(OI)(CI)M\n"
+               "*S-1-5-32-545:(OI)(CI)RX HkdfGuardDeployers:(CI)(RX,WD,AD)\n"
                "  icacls \"" + folder + "\" /setowner *S-1-5-32-544 /T\n"
                "then check that `icacls \"" + folder + "\"` lists only SYSTEM, Administrators, Users (RX) and "
-               "HkdfGuardDeployers (M), and "
+               "HkdfGuardDeployers (RX,WD,AD), and "
                "that every folder above it passes too (see \"Where to keep key files\" in docs/admin-guide.md)";
     }
 
@@ -2070,9 +2073,23 @@ namespace {
     // traversed that are judged). `path` is --key-file-path as given. Who
     // is trusted is the library's answer, under the machine's security
     // model (hkdfguard_key_file_principal_trusted), not a copy of its rule:
-    // SYSTEM, Administrators and TrustedInstaller always, then the deployer
-    // groups and their members (production) or this account (developer).
+    // SYSTEM, Administrators and TrustedInstaller always, then the direct
+    // members of the deployer groups (production) or this account
+    // (developer). Under production the deployer groups themselves may only
+    // create entries in a folder below the drive root. Removable and
+    // optical media are refused first, as the library refuses them.
     void RequireTrustedKeyFileFolders(const hkdfguard_nofollow::FolderChain &chain, const std::string &path) {
+        bool removable = false;
+        if (!hkdfguard_nofollow::IsRemovableOrOpticalVolume(chain.handles.front().get(), removable)) {
+            throw CliError("--key-file-path " + path + ": the drive's media type could not be read, so "
+                           "hkdfguard_open_file could not vouch for it either");
+        }
+        if (removable) {
+            throw CliError("--key-file-path " + path + ": the drive is removable or optical media, which another "
+                           "machine could have prepared with any owner and permissions, so hkdfguard_open_file "
+                           "refuses key files there (HKDFGUARD_ERR_FILE_UNTRUSTED, -39); keep key files on a fixed "
+                           "drive");
+        }
         int model = HKDFGUARD_SECURITY_MODEL_PRODUCTION;
         int ignored = 0;
         int32_t modelRc = hkdfguard_security_model(&model, &ignored);
@@ -2080,10 +2097,10 @@ namespace {
             throw CliError("could not read the security model: " + DescribeStatus(modelRc));
         }
         const bool developer = model == HKDFGUARD_SECURITY_MODEL_DEVELOPER;
-        const std::string others = developer ? "this account" : "a deployer group (HkdfGuardDeployers or DeployerGroups) "
-                                                                "or a direct member of one";
-        std::vector<std::pair<std::vector<BYTE>, bool>> cache;
-        auto mayOwn = [&](PSID sid) {
+        const std::string others = developer ? "this account" : "a direct member of a deployer group "
+                                                                "(HkdfGuardDeployers or DeployerGroups)";
+        std::vector<std::pair<std::vector<BYTE>, int>> cache;
+        auto trustOf = [&](PSID sid) {
             for (const auto &entry: cache) {
                 if (EqualSid(sid, const_cast<BYTE *>(entry.first.data()))) return entry.second;
             }
@@ -2093,15 +2110,16 @@ namespace {
             }
             const std::string sidString = WideToUtf8(text);
             LocalFree(text);
-            int trusted = 0;
+            int trusted = HKDFGUARD_KEY_FILE_PRINCIPAL_UNTRUSTED;
             int32_t rc = hkdfguard_key_file_principal_trusted(sidString.c_str(), &trusted);
             if (rc != HKDFGUARD_OK) {
                 throw CliError("could not check who may write key files: " + DescribeStatus(rc));
             }
             const auto *bytes = static_cast<const BYTE *>(sid);
-            cache.emplace_back(std::vector<BYTE>(bytes, bytes + GetLengthSid(sid)), trusted != 0);
-            return trusted != 0;
+            cache.emplace_back(std::vector<BYTE>(bytes, bytes + GetLengthSid(sid)), trusted);
+            return trusted;
         };
+        auto mayOwn = [&](PSID sid) { return trustOf(sid) == HKDFGUARD_KEY_FILE_PRINCIPAL_TRUSTED; };
         auto mayWrite = [&](PSID sid) {
             return mayOwn(sid) || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) ||
                    IsWellKnownSid(sid, WinCreatorOwnerSid) || IsWellKnownSid(sid, WinCreatorGroupSid);
@@ -2110,8 +2128,9 @@ namespace {
                 "hkdfguard_open_file would refuse to read a key file there (HKDFGUARD_ERR_FILE_UNTRUSTED, -39): "
                 "every folder from the key file's own up to, but not including, the drive root must let no account "
                 "other than SYSTEM, Administrators, TrustedInstaller or " + others + " create, delete or "
-                "rename entries in it, or change its permissions (" + (developer ? "developer" : "production") +
-                " security model)";
+                "rename entries in it, or change its attributes or permissions" +
+                (developer ? std::string() : std::string(", except that a deployer group may create entries in it")) +
+                " (" + (developer ? "developer" : "production") + " security model)";
 
         for (size_t i = 0; i < chain.handles.size(); ++i) {
             const bool driveRoot = i == 0;
@@ -2154,20 +2173,33 @@ namespace {
                 message.append(" has no DACL, so every account has full access to it; ").append(why).append(fix);
                 throw CliError(std::move(message));
             }
-            const ACCESS_MASK forbidden = driveRoot ? kFolderReplaceRights : (kFolderReplaceRights | kFolderCreateRights);
+            const ACCESS_MASK forbidden =
+                driveRoot ? kFolderReplaceRights : (kFolderReplaceRights | kFolderCreateRights | kFolderAttributeRights);
             const hkdfguard::DaclWalkResult walk =
                 hkdfguard::WalkAllowAces(dacl, [&](PSID sid, ACCESS_MASK mask, BYTE aceFlags) {
                     const ACCESS_MASK granted = mask & forbidden;
                     if (granted == 0 || mayWrite(sid)) {
                         return;
                     }
-                    const bool createOnly = (granted & ~kFolderCreateRights) == 0;
+                    const bool group = trustOf(sid) == HKDFGUARD_KEY_FILE_PRINCIPAL_CREATE_ONLY;
+                    if (group && !driveRoot && (granted & ~kFolderCreateRights) == 0) {
+                        return; // a deployer group creating entries in a key folder
+                    }
+                    // Create rights, perhaps with attribute rights, as
+                    // C:\ProgramData grants Users: named as create rights.
+                    const bool createOnly = (granted & kFolderCreateRights) != 0 &&
+                                            (granted & ~(kFolderCreateRights | kFolderAttributeRights)) == 0;
                     const bool inherited = (aceFlags & INHERITED_ACE) != 0;
                     std::string message = what;
                     message.append(" lets ").append(AccountNameOf(sid))
                         .append(createOnly ? " create files or folders in it"
-                                           : " delete, rename or replace its entries, or change its permissions")
-                        .append(inherited ? " (an inherited permission)" : "").append("; ").append(why)
+                                           : " delete, rename or replace its entries, or change its attributes or "
+                                             "permissions")
+                        .append(inherited ? " (an inherited permission)" : "")
+                        .append(group ? ", but a deployer group may only create entries in a key folder: a group's "
+                                        "rights reach the members of every group nested in it"
+                                      : "")
+                        .append("; ").append(why)
                         .append(driveRoot || inherited ? fix : KeyFolderFix(folder, IcaclsSid(sid)));
                     throw CliError(std::move(message));
                 });

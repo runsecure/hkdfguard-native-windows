@@ -216,7 +216,7 @@ void Principal(In& in) {
                    "key_file_principal_trusted: refused the SID \"%s\"", text.c_str());
         return;
     }
-    FUZZ_CHECK(!out_null && (trusted == 0 || trusted == 1), "key_file_principal_trusted: OK with *out_trusted %d", trusted);
+    FUZZ_CHECK(!out_null && trusted >= 0 && trusted <= 2, "key_file_principal_trusted: OK with *out_trusted %d", trusted);
     FUZZ_CHECK(text.size() < 256, "key_file_principal_trusted: accepted a %zu-byte string", text.size());
     const std::string me = Narrow(TheWorld().me);
     if (text == "S-1-5-18" || text == "S-1-5-32-544" || text == me) {

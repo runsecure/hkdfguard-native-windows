@@ -545,13 +545,26 @@ extern "C" HKDFGUARD_API int hkdfguard_key_file_principal_trusted(
         return HKDFGUARD_ERR_INVALID_ARGUMENT;
     }
     PSID parsed = nullptr;
-    if (strnlen(sid, 256) >= 256 || !ConvertStringSidToSidA(sid, &parsed)) {
+    // Only the "S-1-..." form: ConvertStringSidToSid also takes SDDL
+    // aliases ("BA", "SY"), which name a SID without spelling it.
+    if (strnlen(sid, 256) >= 256 || (sid[0] != 'S' && sid[0] != 's') || sid[1] != '-' ||
+        !ConvertStringSidToSidA(sid, &parsed)) {
         return HKDFGUARD_ERR_INVALID_ARGUMENT;
     }
     // Not audited: it reads policy and changes nothing.
     int32_t rc = HKDFGUARD_OK;
     try {
-        *out_trusted = IsTrustedKeyFilePrincipal(parsed) ? 1 : 0;
+        switch (KeyFilePrincipalTrustOf(parsed)) {
+            case KeyFilePrincipalTrust::Trusted:
+                *out_trusted = HKDFGUARD_KEY_FILE_PRINCIPAL_TRUSTED;
+                break;
+            case KeyFilePrincipalTrust::CreateInFolders:
+                *out_trusted = HKDFGUARD_KEY_FILE_PRINCIPAL_CREATE_ONLY;
+                break;
+            default:
+                *out_trusted = HKDFGUARD_KEY_FILE_PRINCIPAL_UNTRUSTED;
+                break;
+        }
     } catch (const HkdfGuardError &e) {
         rc = e.code();
     } catch (...) {

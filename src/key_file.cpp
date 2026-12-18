@@ -21,7 +21,10 @@
 #include <algorithm> // std::ranges::any_of
 #include <bit>     // std::bit_cast - LARGE_INTEGER to LONGLONG
 #include <cstring>
+#include <chrono>
+#include <optional>
 #include <string>
+#include <thread>  // std::this_thread::sleep_for - the sharing-violation retry
 #include <utility> // std::cmp_*
 #include <vector>
 
@@ -176,9 +179,17 @@ namespace hkdfguard {
         // them, are refused.
         constexpr ACCESS_MASK kFolderCreateRights = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | GENERIC_WRITE;
 
+        // Rights on a folder that change its attributes or extended
+        // attributes. Nothing is substituted through them, but their holder
+        // could make the folder fail to open (read-only, offline, an EA a
+        // filter refuses), so only those trusted with the folder hold them.
+        constexpr ACCESS_MASK kFolderAttributeRights = FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA;
+
         // What a folder between the drive root and the key file - its own
-        // folder included - may grant nobody untrusted.
-        constexpr ACCESS_MASK kFolderRights = kFolderReplaceRights | kFolderCreateRights;
+        // folder included - may grant nobody untrusted. A deployer group may
+        // hold kFolderCreateRights here, and nothing else (see
+        // TrustedPrincipals).
+        constexpr ACCESS_MASK kFolderRights = kFolderReplaceRights | kFolderCreateRights | kFolderAttributeRights;
 
         // What the drive root may grant nobody untrusted: only the replace
         // rights. A default C:\ lets Authenticated Users create folders in
@@ -233,6 +244,13 @@ namespace hkdfguard {
             return {bytes, bytes + GetLengthSid(sid)};
         }
 
+        // Whether `sid` is one of `sids`.
+        bool ContainsSid(const std::vector<std::vector<BYTE>> &sids, PSID sid) {
+            return std::ranges::any_of(sids, [sid](const std::vector<BYTE> &entry) {
+                return EqualSid(sid, const_cast<BYTE *>(entry.data())) != FALSE;
+            });
+        }
+
         // The principals a key file and its folders may be owned by, and
         // the only ones that may hold the write-type rights above. Always
         // SYSTEM, BUILTIN\Administrators and TrustedInstaller
@@ -240,11 +258,19 @@ namespace hkdfguard {
         // owned by the group, not the user). Then, by security model (see
         // SecurityModel in policy.h):
         //
-        //   Production: each deployer group (HkdfGuardDeployers and the
-        //     DeployerGroups policy) and each direct member of one - see
+        //   Production: each direct member of a deployer group
+        //     (HkdfGuardDeployers and the DeployerGroups policy) - see
         //     ResolveDeployerPrincipals. The account this process runs as is
         //     trusted only if it is such a member, so an application runner
-        //     can't persist a key file its own service would accept.
+        //     can't persist a key file its own service would accept. The
+        //     deployer groups themselves are trusted for one thing only:
+        //     creating files and folders in a folder below the drive root
+        //     (kFolderCreateRights). Windows grants a group's ACE to every
+        //     token holding the group, members of a nested group included,
+        //     so a group may never own a key file or a folder above one, nor
+        //     hold any right that could replace, rewrite or re-permission
+        //     them. And a key file must carry a protected DACL, as `wrap`
+        //     writes it, so it inherits nothing from its folder.
         //   Developer: the account this process runs as.
         //
         // OWNER RIGHTS is accepted in an ACE because it means "whoever owns
@@ -260,16 +286,24 @@ namespace hkdfguard {
             //
             // `scope` KekAdmins (the delivery directory, delivery_store.h)
             // trusts only whoever may create KEKs: under Production no
-            // deployer, under Developer this account as well.
+            // deployer, under Developer this account as well. DeliveryState
+            // (the delivery state directory, which deployers write) trusts
+            // the deployer groups fully, as their own members.
             explicit TrustedPrincipals(TrustScope scope = TrustScope::KeyFiles)
                 : model_(LoadSecurityModel()), scope_(scope) {
                 switch (model_) {
                     case SecurityModel::Developer:
-                        extra_.push_back(ProcessTokenSid(TokenUser));
+                        members_.push_back(ProcessTokenSid(TokenUser));
                         break;
                     case SecurityModel::Production:
-                        if (scope_ == TrustScope::KeyFiles) {
-                            extra_ = ResolveDeployerPrincipals(LoadDeployerGroupsPolicy());
+                        if (scope_ != TrustScope::KekAdmins) {
+                            DeployerPrincipals deployers = ResolveDeployerPrincipals(LoadDeployerGroupsPolicy());
+                            members_ = std::move(deployers.members);
+                            if (scope_ == TrustScope::DeliveryState) {
+                                members_.insert(members_.end(), deployers.groups.begin(), deployers.groups.end());
+                            } else {
+                                groups_ = std::move(deployers.groups);
+                            }
                         }
                         break;
                     default:
@@ -284,14 +318,21 @@ namespace hkdfguard {
                     EqualSid(sid, trusted_installer_.get())) {
                     return true;
                 }
-                return std::ranges::any_of(extra_, [sid](const std::vector<BYTE> &extra) {
-                    return EqualSid(sid, const_cast<BYTE *>(extra.data())) != FALSE;
-                });
+                return ContainsSid(members_, sid);
             }
 
             bool MayWrite(PSID sid) const {
                 return MayOwn(sid) || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) ||
                        IsWellKnownSid(sid, WinCreatorOwnerSid) || IsWellKnownSid(sid, WinCreatorGroupSid);
+            }
+
+            // Whether `sid` is a deployer group, trusted only to create
+            // entries in a folder below the drive root.
+            bool IsCreateOnlyGroup(PSID sid) const { return ContainsSid(groups_, sid); }
+
+            // Whether a key file must carry a protected DACL.
+            [[nodiscard]] bool RequiresProtectedFileDacl() const {
+                return model_ == SecurityModel::Production && scope_ == TrustScope::KeyFiles;
             }
 
             // Who, besides SYSTEM, Administrators and TrustedInstaller, is
@@ -300,20 +341,40 @@ namespace hkdfguard {
                 if (model_ == SecurityModel::Developer) {
                     return " or this account";
                 }
-                return scope_ == TrustScope::KeyFiles ? " or a deployer group or its member" : "";
+                switch (scope_) {
+                    case TrustScope::KeyFiles:
+                        return " or a direct member of a deployer group";
+                    case TrustScope::DeliveryState:
+                        return " or a deployer group or its member";
+                    default:
+                        return "";
+                }
             }
 
         private:
             SecurityModel model_;
             TrustScope scope_;
-            std::vector<std::vector<BYTE>> extra_;
+            std::vector<std::vector<BYTE>> members_;
+            std::vector<std::vector<BYTE>> groups_;
             TrustedInstallerSid trusted_installer_;
         };
 
-        // The owner/DACL test itself, on an already-fetched owner and DACL.
-        // `what` names the object for the error message.
-        void CheckOwnerAndDacl(PSID owner, PACL dacl, bool dacl_present, ACCESS_MASK forbidden,
+        ACCESS_MASK ForbiddenRights(KeyFileObject object) {
+            switch (object) {
+                case KeyFileObject::File:
+                    return kFileWriteRights;
+                case KeyFileObject::Folder:
+                    return kFolderRights;
+                default:
+                    return kDriveRootRights;
+            }
+        }
+
+        // The owner/DACL test itself, on an already-fetched owner, DACL and
+        // DACL protection. `what` names the object for the error message.
+        void CheckOwnerAndDacl(PSID owner, PACL dacl, bool dacl_present, bool dacl_protected, KeyFileObject object,
                                const TrustedPrincipals &trusted, const char *what) {
+            const ACCESS_MASK forbidden = ForbiddenRights(object);
             if (owner == nullptr || !trusted.MayOwn(owner)) {
                 throw HkdfGuardError(
                     HKDFGUARD_ERR_FILE_UNTRUSTED,
@@ -324,24 +385,45 @@ namespace hkdfguard {
                 throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED,
                                      (std::string(what) + " has no DACL, so everyone has full access to it").c_str());
             }
+            if (object == KeyFileObject::File && !dacl_protected && trusted.RequiresProtectedFileDacl()) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_FILE_UNTRUSTED,
+                    (std::string(what) + " inherits permissions from its folder; under the production security model "
+                                         "a key file must carry its own protected ACL, as wrap writes it").c_str());
+            }
             const DaclWalkResult walk = WalkAllowAces(dacl, [&](PSID sid, ACCESS_MASK mask, BYTE) {
                 const ACCESS_MASK granted = mask & forbidden;
-                if (granted != 0 && !trusted.MayWrite(sid)) {
-                    // Only create rights - a folder below the drive root
-                    // that, like C:\ProgramData, lets others add entries -
-                    // gets its own message, so the fix (remove those rights)
-                    // is obvious. (On the file itself the same bits are
-                    // write access, reported as such.)
-                    const bool create_only = forbidden == kFolderRights && (granted & ~kFolderCreateRights) == 0;
+                if (granted == 0 || trusted.MayWrite(sid)) {
+                    return;
+                }
+                if (trusted.IsCreateOnlyGroup(sid)) {
+                    if (object == KeyFileObject::Folder && (granted & ~kFolderCreateRights) == 0) {
+                        return; // a deployer group creating entries in a key folder
+                    }
                     throw HkdfGuardError(
                         HKDFGUARD_ERR_FILE_UNTRUSTED,
                         (std::string(what) +
-                         (create_only
-                              ? " lets an account other than SYSTEM, Administrators, TrustedInstaller"
-                              : " grants write, delete or ownership rights to an account other than SYSTEM, "
-                                "Administrators, TrustedInstaller") +
-                         trusted.Others() + (create_only ? " create files or folders in it" : "")).c_str());
+                         (object == KeyFileObject::Folder
+                              ? " grants a deployer group more than the right to create files and folders in it"
+                              : " grants a deployer group write, delete or ownership rights") +
+                         "; a group's rights reach the members of every group nested in it, so a deployer group may "
+                         "only create entries in a key folder").c_str());
                 }
+                // Only create rights, perhaps with attribute rights - a
+                // folder below the drive root that, like C:\ProgramData,
+                // lets others add entries - gets its own message, so the fix
+                // (remove those rights) is obvious. (On the file itself the
+                // same bits are write access, reported as such.)
+                const bool create_only = object == KeyFileObject::Folder && (granted & kFolderCreateRights) != 0 &&
+                                         (granted & ~(kFolderCreateRights | kFolderAttributeRights)) == 0;
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_FILE_UNTRUSTED,
+                    (std::string(what) +
+                     (create_only
+                          ? " lets an account other than SYSTEM, Administrators, TrustedInstaller"
+                          : " grants write, delete or ownership rights to an account other than SYSTEM, "
+                            "Administrators, TrustedInstaller") +
+                     trusted.Others() + (create_only ? " create files or folders in it" : "")).c_str());
             });
             switch (walk) {
                 case DaclWalkResult::Complete:
@@ -356,7 +438,7 @@ namespace hkdfguard {
         }
 
         // CheckOwnerAndDacl on an open handle's live security descriptor.
-        void CheckHandleSecurity(HANDLE handle, ACCESS_MASK forbidden, const TrustedPrincipals &trusted,
+        void CheckHandleSecurity(HANDLE handle, KeyFileObject object, const TrustedPrincipals &trusted,
                                  const char *what) {
             PSID owner = nullptr;
             PACL dacl = nullptr;
@@ -367,9 +449,15 @@ namespace hkdfguard {
                 throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED, (std::string(what) + ": its security could not be read").c_str());
             }
             try {
+                SECURITY_DESCRIPTOR_CONTROL control = 0;
+                DWORD revision = 0;
+                if (!GetSecurityDescriptorControl(sd, &control, &revision)) {
+                    throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED,
+                                         (std::string(what) + ": its security could not be read").c_str());
+                }
                 // GetSecurityInfo reports a missing DACL and a NULL DACL
                 // alike, as dacl == nullptr - both mean unrestricted access.
-                CheckOwnerAndDacl(owner, dacl, true, forbidden, trusted, what);
+                CheckOwnerAndDacl(owner, dacl, true, (control & SE_DACL_PROTECTED) != 0, object, trusted, what);
             } catch (...) {
                 LocalFree(sd);
                 throw;
@@ -412,8 +500,33 @@ namespace hkdfguard {
                 const bool drive_root = i == 0;
                 const std::string what = (drive_root ? "the drive root (" : "a folder in the path (") +
                                          NarrowForMessage(chain.paths[i]) + ")";
-                CheckHandleSecurity(chain.handles[i].get(), drive_root ? kDriveRootRights : kFolderRights, trusted,
-                                    what.c_str());
+                CheckHandleSecurity(chain.handles[i].get(), drive_root ? KeyFileObject::DriveRoot : KeyFileObject::Folder,
+                                    trusted, what.c_str());
+            }
+        }
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        std::optional<bool> g_test_removable_media;
+#endif
+
+        // Refuses a key file on removable or optical media (see
+        // IsRemovableOrOpticalVolume), asked of the walk's handle on the
+        // drive root: an NTFS volume prepared on another machine can carry
+        // any owner and ACL, SYSTEM and Administrators included.
+        void RequireFixedMedia(const hkdfguard_nofollow::FolderChain &chain) {
+            bool removable = false;
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+            if (g_test_removable_media.has_value()) {
+                removable = *g_test_removable_media;
+            } else
+#endif
+            if (!hkdfguard_nofollow::IsRemovableOrOpticalVolume(chain.handles.front().get(), removable)) {
+                throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED, "the drive's media type could not be read");
+            }
+            if (removable) {
+                throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED,
+                                     "the path is on removable or optical media, which another machine could have "
+                                     "prepared with any owner and permissions");
             }
         }
 
@@ -558,44 +671,53 @@ namespace hkdfguard {
         PACL dacl = nullptr;
         BOOL dacl_present = FALSE;
         BOOL dacl_defaulted = FALSE;
+        SECURITY_DESCRIPTOR_CONTROL control = 0;
+        DWORD revision = 0;
         if (!GetSecurityDescriptorOwner(sd, &owner, &owner_defaulted) ||
-            !GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted)) {
+            !GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) ||
+            !GetSecurityDescriptorControl(sd, &control, &revision)) {
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED, "security descriptor could not be read");
         }
         TrustedPrincipals trusted;
-        switch (object) {
-            case KeyFileObject::File:
-                CheckOwnerAndDacl(owner, dacl, dacl_present != FALSE, kFileWriteRights, trusted, "the file");
-                break;
-            case KeyFileObject::Folder:
-                CheckOwnerAndDacl(owner, dacl, dacl_present != FALSE, kFolderRights, trusted, "a folder in the path");
-                break;
-            case KeyFileObject::DriveRoot:
-                CheckOwnerAndDacl(owner, dacl, dacl_present != FALSE, kDriveRootRights, trusted, "the drive root");
-                break;
-        }
+        const char *what = object == KeyFileObject::File     ? "the file"
+                           : object == KeyFileObject::Folder ? "a folder in the path"
+                                                             : "the drive root";
+        CheckOwnerAndDacl(owner, dacl, dacl_present != FALSE, (control & SE_DACL_PROTECTED) != 0, object, trusted,
+                          what);
     }
 
     void CheckObjectTrust(HANDLE handle, KeyFileObject object, TrustScope scope, const std::string &what) {
         const TrustedPrincipals trusted(scope);
-        const ACCESS_MASK forbidden = object == KeyFileObject::File     ? kFileWriteRights
-                                      : object == KeyFileObject::Folder ? kFolderRights
-                                                                        : kDriveRootRights;
-        CheckHandleSecurity(handle, forbidden, trusted, what.c_str());
+        CheckHandleSecurity(handle, object, trusted, what.c_str());
     }
 
     void CheckFolderChainTrust(const hkdfguard_nofollow::FolderChain &chain, TrustScope scope) {
+        RequireFixedMedia(chain);
         const TrustedPrincipals trusted(scope);
         CheckFolderChain(chain, trusted);
+    }
+
+    void CheckKeyFileMedia(const hkdfguard_nofollow::FolderChain &chain) {
+        RequireFixedMedia(chain);
     }
 
     bool IsTrustedPrincipal(PSID sid, TrustScope scope) {
         return TrustedPrincipals(scope).MayOwn(sid);
     }
 
-    bool IsTrustedKeyFilePrincipal(PSID sid) {
-        return TrustedPrincipals().MayOwn(sid);
+    KeyFilePrincipalTrust KeyFilePrincipalTrustOf(PSID sid) {
+        const TrustedPrincipals trusted;
+        if (trusted.MayOwn(sid)) {
+            return KeyFilePrincipalTrust::Trusted;
+        }
+        return trusted.IsCreateOnlyGroup(sid) ? KeyFilePrincipalTrust::CreateInFolders : KeyFilePrincipalTrust::None;
     }
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    void SetTestRemovableMediaOverride(std::optional<bool> removable) {
+        g_test_removable_media = removable;
+    }
+#endif
 
     SecurityModel CallerMayWriteKeyFiles(bool &may_write) {
         TrustedPrincipals trusted;
@@ -771,8 +893,13 @@ namespace hkdfguard {
         // so nothing leaves the machine.
         if (CompareStringOrdinal(FinalPathOfHandle(chain.parent()).c_str(), -1, chain.parentPath().c_str(), -1,
                                  TRUE) != CSTR_EQUAL) {
-            throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED, "path uses an 8.3 short name");
+            throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED,
+                                 "a folder in the path is not named as Windows names it: an 8.3 short name, or a "
+                                 "drive letter that leads somewhere else");
         }
+
+        // Removable and optical media are refused, before the file is opened.
+        RequireFixedMedia(chain);
 
         // The file itself, relative to its folder. FILE_SHARE_READ only:
         // while this handle is open nobody can write the file, and if a
@@ -780,12 +907,33 @@ namespace hkdfguard {
         // instead of reading a half-written payload. FILE_OPEN_REPARSE_POINT
         // (always added by OpenRelative): a symbolic link here opens as the
         // link itself, so the reparse check below sees it.
+        //
+        // Anyone who can read the file can also hold it open without
+        // sharing, or hold an oplock on it, and so deny this open: a denial
+        // of service by a reader, never a substitution, since every check
+        // below is made on this handle. FILE_COMPLETE_IF_OPLOCKED turns an
+        // oplock break the holder never acknowledges into a refusal rather
+        // than a wait that lasts as long as they like, and a sharing
+        // violation is retried briefly, for a backup or scanning tool that
+        // has the file open for a moment.
         hkdfguard_nofollow::Handle file_handle;
         DWORD open_error = 0;
-        if (!hkdfguard_nofollow::OpenRelative(
-                chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, FILE_SEQUENTIAL_ONLY, nullptr,
-                file_handle, open_error)) {
-            throw HkdfGuardError(FileOpenErrorCode(open_error), "opening the file failed");
+        constexpr int kSharingRetries = 3;
+        constexpr auto kSharingRetryDelay = std::chrono::milliseconds(50);
+        for (int attempt = 0;; ++attempt) {
+            if (hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN,
+                                                 FILE_SEQUENTIAL_ONLY | FILE_COMPLETE_IF_OPLOCKED, nullptr,
+                                                 file_handle, open_error)) {
+                break;
+            }
+            if (open_error != ERROR_SHARING_VIOLATION || attempt == kSharingRetries) {
+                throw HkdfGuardError(FileOpenErrorCode(open_error),
+                                     open_error == ERROR_SHARING_VIOLATION
+                                         ? "opening the file failed: another process holds it open without sharing "
+                                           "it, or holds an oplock on it"
+                                         : "opening the file failed");
+            }
+            std::this_thread::sleep_for(kSharingRetryDelay);
         }
         HANDLE file = file_handle.get();
 
@@ -814,7 +962,9 @@ namespace hkdfguard {
         // Case-insensitive, like the file system.
         std::wstring actual = FinalPathOfHandle(file);
         if (CompareStringOrdinal(actual.c_str(), -1, expected.c_str(), -1, TRUE) != CSTR_EQUAL) {
-            throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED, "path uses an 8.3 short name");
+            throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED,
+                                 "the path is not the file's name as Windows names it: an 8.3 short name, a "
+                                 "trailing separator, or a drive letter that leads somewhere else");
         }
 
         // Who could have written what is about to be read. A wrapped DEK is
@@ -836,7 +986,7 @@ namespace hkdfguard {
         if (trusted.model() == SecurityModel::Developer) {
             LogDeveloperModeKeyFile();
         }
-        CheckHandleSecurity(file, kFileWriteRights, trusted, "the file");
+        CheckHandleSecurity(file, KeyFileObject::File, trusted, "the file");
         CheckFolderChain(chain, trusted);
 
         // Decided on the size first. A DEK-sized file is never read at all:

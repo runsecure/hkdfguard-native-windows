@@ -323,7 +323,13 @@ namespace hkdfguard::delivery {
                     Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, "the delivery directory " + shown + " is not a valid path");
             }
         }
-        // key_dir and every folder above it: the KEK administrators' rule.
+        // Not on removable or optical media, then key_dir and every folder
+        // above it: the KEK administrators' rule.
+        try {
+            CheckKeyFileMedia(dir.chain_);
+        } catch (const HkdfGuardError &e) {
+            Fail(e.code(), "the delivery directory " + shown + " can't be trusted: " + e.what());
+        }
         for (size_t i = 0; i < dir.chain_.handles.size(); ++i) {
             const bool root = i == 0;
             CheckObjectTrust(dir.chain_.handles[i].get(), root ? KeyFileObject::DriveRoot : KeyFileObject::Folder,
@@ -453,7 +459,7 @@ namespace hkdfguard::delivery {
             Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, "the replay state directory " + shown +
                                                    " is a symbolic link, junction or other reparse point");
         }
-        CheckObjectTrust(state.handle_.get(), KeyFileObject::Folder, TrustScope::KeyFiles,
+        CheckObjectTrust(state.handle_.get(), KeyFileObject::Folder, TrustScope::DeliveryState,
                          "the replay state directory " + shown +
                              " can't be trusted (it must be writable only by SYSTEM, Administrators and the deployer "
                              "groups): it");
@@ -485,7 +491,7 @@ namespace hkdfguard::delivery {
             Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, what + " is present but can't be opened: " + Win32Text(error));
         }
         RequireRegularFile(file.get(), what);
-        CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::KeyFiles, what + " can't be trusted: it");
+        CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::DeliveryState, what + " can't be trusted: it");
         const std::vector<uint8_t> bytes = ReadBounded(file.get(), kMaxStateFileLen, what);
         std::string why;
         std::optional<ReplayState> parsed = ParseState(bytes, why);
@@ -521,7 +527,7 @@ namespace hkdfguard::delivery {
             Fail(HKDFGUARD_ERR_PROVIDER_ERROR, what + " could not be opened: " + Win32Text(error));
         }
         RequireRegularFile(file.get(), what);
-        CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::KeyFiles, what + " can't be trusted: it");
+        CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::DeliveryState, what + " can't be trusted: it");
         return Acquire(std::move(file), path, "the delivery lock of service \"" + service + "\"");
     }
 

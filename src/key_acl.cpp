@@ -363,7 +363,16 @@ namespace hkdfguard {
             SID_NAME_USE sidType = SidTypeUnknown;
             std::wstring domain;
 
-            if (!TryLookupAccountName(accountName, sid, sidType, domain) ||
+            // Qualified with this machine's name, so the lookup reads only
+            // the local account database: an unqualified name that isn't
+            // found locally is next looked for in the domain, which asks a
+            // domain controller - and waits on it when it's unreachable.
+            const std::wstring computer = LocalComputerName();
+            const std::wstring qualified =
+                computer.empty() || accountName.find(L'\\') != std::wstring::npos
+                    ? accountName
+                    : computer + L"\\" + accountName;
+            if (!TryLookupAccountName(qualified, sid, sidType, domain) ||
                 !IsGroupSidType(sidType) ||
                 !IsHostLocalAccountDomain(domain)) {
                 return std::nullopt;
@@ -865,15 +874,25 @@ namespace hkdfguard {
     }
 
     namespace {
+        // Whether `sid` is one service's own SID (NT SERVICE\x,
+        // S-1-5-80-<...>), which names exactly one service.
+        bool IsServiceSid(PSID sid) {
+            const SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+            const SID_IDENTIFIER_AUTHORITY *authority = GetSidIdentifierAuthority(sid);
+            return std::memcmp(authority, &nt, sizeof(nt)) == 0 && *GetSidSubAuthorityCount(sid) >= 2 &&
+                   *GetSidSubAuthority(sid, 0) == SECURITY_SERVICE_ID_BASE_RID;
+        }
+
         // Whether a direct member of a deployer group may be trusted to have
         // written a key file: a single account, never a group. Trusted: a
-        // user account, and an individual service's own SID (NT SERVICE\x,
-        // S-1-5-80-<...>) - which Windows reports as a well-known group but
-        // which names exactly one service. Never trusted: a nested group of
-        // any kind (local, domain or well-known - Authenticated Users,
-        // Domain Users, ...), whose members would otherwise all become key
-        // file authors, nor anything over-broad, nor a member whose type
-        // couldn't be determined (deleted, unknown, unresolvable).
+        // user account, and an individual service's own SID - which Windows
+        // reports as a well-known group, and which must be reported so: a
+        // service SID whose type is unknown or deleted is not trusted. Never
+        // trusted: a nested group of any kind (local, domain or well-known -
+        // Authenticated Users, Domain Users, ...), whose members would
+        // otherwise all become key file authors, nor anything over-broad,
+        // nor a member whose type couldn't be determined (deleted, unknown,
+        // unresolvable).
         bool IsTrustableDeployerMember(PSID member, SID_NAME_USE use) {
             if (IsOverBroadSid(member)) {
                 return false;
@@ -881,10 +900,7 @@ namespace hkdfguard {
             if (use == SidTypeUser) {
                 return true;
             }
-            const SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
-            const SID_IDENTIFIER_AUTHORITY *authority = GetSidIdentifierAuthority(member);
-            return std::memcmp(authority, &nt, sizeof(nt)) == 0 && *GetSidSubAuthorityCount(member) >= 2 &&
-                   *GetSidSubAuthority(member, 0) == SECURITY_SERVICE_ID_BASE_RID;
+            return use == SidTypeWellKnownGroup && IsServiceSid(member);
         }
 
         // Appends the SID of every direct member of the local group `sid`
@@ -937,7 +953,7 @@ namespace hkdfguard {
         }
     } // namespace
 
-    std::vector<std::vector<BYTE>> ResolveDeployerPrincipals(
+    DeployerPrincipals ResolveDeployerPrincipals(
         const std::vector<std::wstring> &deployerGroups) {
         std::vector<SidBuffer> groups;
         if (auto fixed = TryResolveAccountSid(kHkdfGuardDeployersGroup)) {
@@ -947,10 +963,16 @@ namespace hkdfguard {
             groups.push_back(ResolveKeyUseGroupSid(entry));
         }
 
-        std::vector<SidBuffer> principals;
-        for (const SidBuffer &group: groups) {
-            principals.push_back(group);
-            AppendDirectMembers(group, principals);
+        DeployerPrincipals principals;
+        for (SidBuffer &group: groups) {
+            AppendDirectMembers(group, principals.members);
+            // A DeployerGroups entry naming one service (NT SERVICE\x) is
+            // a single account, not a group anyone else can be put in.
+            if (IsServiceSid(group.data())) {
+                principals.members.push_back(std::move(group));
+            } else {
+                principals.groups.push_back(std::move(group));
+            }
         }
         return principals;
     }

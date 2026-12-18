@@ -21,6 +21,7 @@
 #include <algorithm> // std::equal - section 24c
 #include <atomic>    // std::atomic - section 30's thread probe
 #include <chrono>    // steady_clock - section 0c2 times the setup floor
+#include <future>    // std::async - section 24c bounds an open that an oplock could hold up
 #include <thread>    // std::thread - section 0c2 checks setup calls are serialized
 #include <cstdio>
 #include <cstring>
@@ -1189,6 +1190,11 @@ int RunTests() {
                   "key_file_principal_trusted: Administrators is trusted under every model");
             Check(hkdfguard_key_file_principal_trusted("S-1-1-0", &trusted) == HKDFGUARD_OK && trusted == 0,
                   "key_file_principal_trusted: Everyone is not trusted");
+            trusted = -1;
+            Check(hkdfguard_key_file_principal_trusted("BA", &trusted) == HKDFGUARD_ERR_INVALID_ARGUMENT && trusted == -1,
+                  "key_file_principal_trusted: an SDDL alias (\"BA\") is refused; only the S-1-... form is a SID");
+            Check(hkdfguard_key_file_principal_trusted("s-1-5-18", &trusted) == HKDFGUARD_OK && trusted == 1,
+                  "key_file_principal_trusted: a lowercase \"s-\" SID is still a SID");
         }
     }
 
@@ -3026,6 +3032,69 @@ int RunTests() {
 
             Check(PointGateResult(valid_point) == 1, "the point gate works again once the fault is cleared");
         }
+
+        // KEY-5: a key file on removable or optical media is refused. The
+        // media type is forced through the test copy's seam; the real
+        // check is asked of the walk's handle on the drive root.
+        {
+            std::vector<uint8_t> direct(HKDFGUARD_WRAPPED_MAX_LEN, 0xAA);
+            hkdfguard::SetTestRemovableMediaOverride(true);
+            const int32_t removable = CodeOf([&] { hkdfguard::ReadWrappedKeyFile(good.c_str(), direct.data()); });
+            hkdfguard::SetTestRemovableMediaOverride(false);
+            const int32_t fixed = CodeOf([&] { hkdfguard::ReadWrappedKeyFile(good.c_str(), direct.data()); });
+            hkdfguard::SetTestRemovableMediaOverride(std::nullopt);
+            Check(removable == HKDFGUARD_ERR_FILE_UNTRUSTED,
+                  "open_file (test copy): a key file on removable or optical media is refused (FILE_UNTRUSTED)");
+            Check(fixed == HKDFGUARD_OK, "open_file (test copy): ...and the same file on fixed media is read");
+            const std::wstring root = dir.substr(0, 3);
+            HANDLE root_handle = CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            bool is_removable = true;
+            const bool asked = root_handle != INVALID_HANDLE_VALUE &&
+                               hkdfguard_nofollow::IsRemovableOrOpticalVolume(root_handle, is_removable);
+            if (root_handle != INVALID_HANDLE_VALUE) CloseHandle(root_handle);
+            Check(asked && !is_removable && GetDriveTypeW(root.c_str()) == DRIVE_FIXED,
+                  "the test folder's fixed drive is not reported as removable or optical media");
+        }
+
+        // KEY-3: a reader holding a batch oplock on the key file and never
+        // acknowledging its break makes open_file fail, at once, rather
+        // than wait for as long as the holder likes.
+        {
+            const std::wstring good_path = dir + L"\\good.key";
+            HANDLE holder = CreateFileW(good_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_OVERLAPPED, nullptr);
+            HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            OVERLAPPED overlapped{};
+            overlapped.hEvent = event;
+            const bool oplocked = holder != INVALID_HANDLE_VALUE && event != nullptr &&
+                                  !DeviceIoControl(holder, FSCTL_REQUEST_BATCH_OPLOCK, nullptr, 0, nullptr, 0, nullptr,
+                                                   &overlapped) &&
+                                  GetLastError() == ERROR_IO_PENDING;
+            Check(oplocked, "test setup: hold a batch oplock on the key file");
+            if (oplocked) {
+                auto read = std::async(std::launch::async, [&good] {
+                    std::vector<uint8_t> direct(HKDFGUARD_WRAPPED_MAX_LEN, 0xAA);
+                    return CodeOf([&] { hkdfguard::ReadWrappedKeyFile(good.c_str(), direct.data()); });
+                });
+                const bool finished = read.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+                if (!finished) {
+                    CloseHandle(holder); // gives up the oplock, so the held-up open completes
+                    holder = INVALID_HANDLE_VALUE;
+                }
+                const int32_t code = read.get();
+                Check(finished && code == HKDFGUARD_ERR_FILE_IO,
+                      "open_file (test copy): a key file held by an unacknowledged oplock is refused (FILE_IO), not waited on");
+                if (!finished || code != HKDFGUARD_ERR_FILE_IO) {
+                    std::printf("    (finished within 5 s: %s, returned %d)\n", finished ? "yes" : "no", code);
+                }
+            }
+            if (holder != INVALID_HANDLE_VALUE) CloseHandle(holder);
+            if (event != nullptr) CloseHandle(event);
+            std::vector<uint8_t> direct(HKDFGUARD_WRAPPED_MAX_LEN, 0xAA);
+            Check(CodeOf([&] { hkdfguard::ReadWrappedKeyFile(good.c_str(), direct.data()); }) == HKDFGUARD_OK,
+                  "open_file (test copy): ...and read once the holder lets go");
+        }
         for (const std::wstring& path : created) {
             SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
             DeleteFileW(path.c_str());
@@ -3115,6 +3184,13 @@ int RunTests() {
             {L"O:SYD:P(A;;WO;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED, "Users with WRITE_OWNER on a folder is untrusted"},
             {L"O:SYD:P(A;;0x1301bf;;;AU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
              "Authenticated Users: Modify on a folder (what a new folder under C:\\ inherits) is untrusted"},
+            {L"O:SYD:P(A;;0x100;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "Users with FILE_WRITE_ATTRIBUTES on a folder is untrusted"},
+            {L"O:SYD:P(A;;0x10;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED, "Users with FILE_WRITE_EA on a folder is untrusted"},
+            {L"O:SYD:P(A;;0x100;;;BU)", kRoot, HKDFGUARD_OK,
+             "Users with FILE_WRITE_ATTRIBUTES on the drive root is fine (only the replace rights are refused there)"},
+            {L"O:SYD:(A;;FA;;;SY)", kFile, HKDFGUARD_OK,
+             "developer: a file whose DACL is not protected is trusted (only the production model requires it)"},
             {L"O:SYD:P(A;;0x40;;;BU)", kRoot, HKDFGUARD_ERR_FILE_UNTRUSTED, "Users with FILE_DELETE_CHILD on the drive root is untrusted"},
             {L"O:SYD:P(A;;SD;;;AU)", kRoot, HKDFGUARD_ERR_FILE_UNTRUSTED, "Authenticated Users with DELETE on the drive root is untrusted"},
             {L"O:SYD:P(A;;WD;;;WD)", kRoot, HKDFGUARD_ERR_FILE_UNTRUSTED, "Everyone with WRITE_DAC on the drive root is untrusted"},
@@ -3139,8 +3215,8 @@ int RunTests() {
              kFolder, HKDFGUARD_OK, "SYSTEM, Administrators, TrustedInstaller and this account may create entries in a folder"},
             {L"O:SYD:P(A;;0x1200a9;;;BU)(A;;0x1200a9;;;AU)(A;;0x1200a9;;;WD)", kFolder, HKDFGUARD_OK,
              "Users, Authenticated Users and Everyone reading and traversing a folder is fine"},
-            {L"O:SYD:P(A;;0x110;;;BU)", kFolder, HKDFGUARD_OK,
-             "write-attributes and write-EA rights on a folder are not create rights (as before)"},
+            {L"O:SYD:P(A;;0x110;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "write-attributes and write-EA rights on a folder are refused too (their holder could make it fail to open)"},
             // ...but not on the drive root: a default C:\ lets Authenticated
             // Users create folders, and no key file on it could be trusted
             // otherwise.
@@ -3176,7 +3252,7 @@ int RunTests() {
         {
             PSID me_sid = nullptr;
             if (ConvertStringSidToSidW(me.c_str(), &me_sid)) {
-                for (const auto& p : hkdfguard::ResolveDeployerPrincipals({L"S-1-5-32-559"})) {
+                for (const auto& p : hkdfguard::ResolveDeployerPrincipals({L"S-1-5-32-559"}).members) {
                     me_is_deployer = me_is_deployer || EqualSid(me_sid, const_cast<BYTE*>(p.data()));
                 }
                 LocalFree(me_sid);
@@ -3185,9 +3261,30 @@ int RunTests() {
         const Case production_cases[] = {
             {L"O:SYD:P(A;;FA;;;SY)", kFile, HKDFGUARD_OK, "production: a file owned by SYSTEM is trusted"},
             {L"O:BAD:P(A;;FA;;;BA)", kFile, HKDFGUARD_OK, "production: a file owned by Administrators is trusted"},
-            {L"O:S-1-5-32-559D:P(A;;FA;;;SY)", kFile, HKDFGUARD_OK, "production: a file owned by a deployer group is trusted"},
-            {L"O:SYD:P(A;;0x1301bf;;;S-1-5-32-559)", kFolder, HKDFGUARD_OK,
-             "production: a deployer group with Modify on the key folder is trusted"},
+            // KEY-1: a deployer group's ACE reaches the members of every
+            // group nested in it, so a group may only create entries in a
+            // key folder - never own or write anything.
+            {L"O:S-1-5-32-559D:P(A;;FA;;;SY)", kFile, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a file owned by a deployer group is untrusted"},
+            {L"O:S-1-5-32-559D:P(A;;FA;;;SY)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a folder owned by a deployer group is untrusted"},
+            {L"O:SYD:P(A;;0x1301bf;;;S-1-5-32-559)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a deployer group with Modify on the key folder is untrusted"},
+            {L"O:SYD:P(A;;0x1200af;;;S-1-5-32-559)", kFolder, HKDFGUARD_OK,
+             "production: a deployer group that may only create entries in the key folder (RX,WD,AD) is trusted"},
+            {L"O:SYD:P(A;;0x1201af;;;S-1-5-32-559)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a deployer group that may also change the key folder's attributes is untrusted"},
+            {L"O:SYD:P(A;;0x116;;;S-1-5-32-559)", kFile, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a deployer group with write access to a key file is untrusted"},
+            {L"O:SYD:P(A;;0x40;;;S-1-5-32-559)", kRoot, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a deployer group with FILE_DELETE_CHILD on the drive root is untrusted"},
+            {L"O:SYD:P(A;;FR;;;S-1-5-32-559)", kFile, HKDFGUARD_OK,
+             "production: a deployer group reading a key file is fine"},
+            // A key file inherits nothing from its folder.
+            {L"O:SYD:(A;;FA;;;SY)", kFile, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a key file whose DACL is not protected (inherits from its folder) is untrusted"},
+            {L"O:SYD:(A;;FA;;;SY)", kFolder, HKDFGUARD_OK,
+             "production: a folder whose DACL is not protected is still judged by its ACEs alone"},
             {L"O:SYD:P(A;;0x1301bf;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
              "production: anyone else with Modify on the key folder is untrusted"},
         };
@@ -3301,9 +3398,16 @@ int RunTests() {
         Check(folder_ok, "test setup: an administrator-owned key folder under C:\\");
         const std::wstring admin_file = folder + L"\\deployed.key";
         const std::wstring own_file = folder + L"\\own.key";
+        const std::wstring inherited_file = folder + L"\\inherited.key";
+        // Each with its own protected DACL, as wrap writes one - except
+        // inherited.key, which keeps what it inherited from the folder, as
+        // a file copied into it would.
         const bool files_ok = WriteTestFile(admin_file, wrapped) && SetOwner(admin_file, admins) &&
-                              WriteTestFile(own_file, wrapped) && SetOwner(own_file, me);
-        Check(files_ok, "test setup: one key file owned by Administrators, one by this account");
+                              SetProtectedDacl(admin_file, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)") &&
+                              WriteTestFile(own_file, wrapped) && SetOwner(own_file, me) &&
+                              SetProtectedDacl(own_file, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)") &&
+                              WriteTestFile(inherited_file, wrapped) && SetOwner(inherited_file, admins);
+        Check(files_ok, "test setup: one key file owned by Administrators, one by this account, one inheriting its DACL");
 
         auto open_rc = [](const std::wstring& path) {
             std::vector<uint8_t> out(HKDFGUARD_WRAPPED_MAX_LEN);
@@ -3312,11 +3416,13 @@ int RunTests() {
         };
         if (folder_ok && files_ok) {
             Check(open_rc(admin_file) == HKDFGUARD_OK, "production: a key file owned by Administrators is read");
+            Check(open_rc(inherited_file) == HKDFGUARD_ERR_FILE_UNTRUSTED,
+                  "production: a key file owned by Administrators whose DACL is inherited from its folder is refused");
 
             // Is this account already a deployer, through the machine's own
             // policy? Then "refused" can't be shown.
             bool already_deployer = false;
-            for (const auto& p : hkdfguard::ResolveDeployerPrincipals(hkdfguard::LoadDeployerGroupsPolicy())) {
+            for (const auto& p : hkdfguard::ResolveDeployerPrincipals(hkdfguard::LoadDeployerGroupsPolicy()).members) {
                 already_deployer = already_deployer || EqualSid(me, const_cast<BYTE*>(p.data()));
             }
             if (already_deployer) {
@@ -3346,8 +3452,11 @@ int RunTests() {
                     Check(open_rc(own_file) == HKDFGUARD_ERR_FILE_UNTRUSTED,
                           "production: Authenticated Users nested in HkdfGuardDeployers makes none of its members trusted");
                     bool listed = false;
-                    for (const auto& p : hkdfguard::ResolveDeployerPrincipals({})) {
-                        listed = listed || EqualSid(authenticated_users, const_cast<BYTE*>(p.data()));
+                    const hkdfguard::DeployerPrincipals resolved = hkdfguard::ResolveDeployerPrincipals({});
+                    for (const auto* list : {&resolved.members, &resolved.groups}) {
+                        for (const auto& p : *list) {
+                            listed = listed || EqualSid(authenticated_users, const_cast<BYTE*>(p.data()));
+                        }
                     }
                     Check(!listed, "production: a nested over-broad group is never a trusted deployer principal");
                     NetLocalGroupDelMembers(nullptr, L"HkdfGuardDeployers", 0, reinterpret_cast<LPBYTE>(&nested), 1);
@@ -3363,6 +3472,49 @@ int RunTests() {
                 if (added) {
                     Check(open_rc(own_file) == HKDFGUARD_OK,
                           "production: a key file owned by a direct member of HkdfGuardDeployers is read");
+
+                    // KEY-1: the folder may let HkdfGuardDeployers create
+                    // entries, as the admin guide's recipe does, but not
+                    // modify it: Modify would reach the members of any
+                    // group nested in HkdfGuardDeployers.
+                    std::wstring deployers_sid;
+                    {
+                        BYTE sid_buffer[SECURITY_MAX_SID_SIZE] = {};
+                        DWORD sid_size = sizeof(sid_buffer);
+                        wchar_t domain[256] = {};
+                        DWORD domain_size = ARRAYSIZE(domain);
+                        SID_NAME_USE use = SidTypeUnknown;
+                        wchar_t* text = nullptr;
+                        if (LookupAccountNameW(nullptr, L"HkdfGuardDeployers", sid_buffer, &sid_size, domain,
+                                               &domain_size, &use) &&
+                            ConvertSidToStringSidW(sid_buffer, &text)) {
+                            deployers_sid = text;
+                            LocalFree(text);
+                        }
+                    }
+                    int group_trust = -1;
+                    Check(!deployers_sid.empty() &&
+                              hkdfguard_key_file_principal_trusted(ToUtf8(deployers_sid).c_str(), &group_trust) ==
+                                  HKDFGUARD_OK &&
+                              group_trust == HKDFGUARD_KEY_FILE_PRINCIPAL_CREATE_ONLY,
+                          "production: key_file_principal_trusted reports HkdfGuardDeployers as trusted to create "
+                          "entries only (2)");
+                    const std::wstring folder_base = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+                    const bool modify_set = !deployers_sid.empty() &&
+                                            SetProtectedDacl(folder, folder_base + L"(A;OICI;0x1301bf;;;" + deployers_sid + L")");
+                    Check(modify_set, "test setup: grant HkdfGuardDeployers Modify on the key folder");
+                    if (modify_set) {
+                        Check(open_rc(own_file) == HKDFGUARD_ERR_FILE_UNTRUSTED,
+                              "production: a key folder granting HkdfGuardDeployers Modify is refused");
+                    }
+                    const bool create_set = !deployers_sid.empty() &&
+                                            SetProtectedDacl(folder, folder_base + L"(A;CI;0x1200af;;;" + deployers_sid + L")");
+                    Check(create_set, "test setup: grant HkdfGuardDeployers create rights only on the key folder");
+                    if (create_set) {
+                        Check(open_rc(own_file) == HKDFGUARD_OK,
+                              "production: a key folder letting HkdfGuardDeployers only create entries (RX,WD,AD) is read");
+                    }
+                    SetProtectedDacl(folder, folder_base);
                     NetLocalGroupDelMembers(nullptr, L"HkdfGuardDeployers", 0, reinterpret_cast<LPBYTE>(&member), 1);
                     Check(open_rc(own_file) == HKDFGUARD_ERR_FILE_UNTRUSTED,
                           "production: ...and refused again once the account is no longer a member");
@@ -3374,6 +3526,7 @@ int RunTests() {
         }
         DeleteFileW(admin_file.c_str());
         DeleteFileW(own_file.c_str());
+        DeleteFileW(inherited_file.c_str());
         RemoveDirectoryW(folder.c_str());
         FreeSid(admins);
     }

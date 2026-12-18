@@ -118,24 +118,39 @@ namespace hkdfguard {
         NCRYPT_KEY_HANDLE key,
         const std::vector<std::wstring>& additionalGroups);
 
-    // Every principal the production security model trusts to have written
-    // a key file (see SecurityModel in policy.h): the SID of
-    // HkdfGuardDeployers (if present - see the constant above) and of each
-    // DeployerGroups entry, each vetted exactly as ValidateKeyUseGroups
-    // vets a key-use entry, plus the SID of each *direct* member that is a
-    // single account: a user account, or one service's own NT SERVICE SID.
-    // A group nested inside a deployer group - local, domain or well-known
-    // (Authenticated Users, Domain Users, ...) - is not trusted at all,
-    // neither as a principal nor through its members, and nothing
-    // over-broad ever is. Members are read from this machine's group
-    // database (NetLocalGroupGetMembers, level 1); resolving a domain
-    // member's account type asks its domain controller over LSA, and a
-    // member whose type can't be determined is not trusted. A well-known
-    // deployer group (an NT SERVICE or NT AUTHORITY principal) has no
-    // enumerable members and contributes only its own SID.
+    // The principals the production security model trusts with key files
+    // (see SecurityModel in policy.h), in two tiers.
+    struct DeployerPrincipals {
+        // The SID of HkdfGuardDeployers (if present - see the constant
+        // above) and of each DeployerGroups entry, each vetted exactly as
+        // ValidateKeyUseGroups vets a key-use entry. Windows grants a
+        // group's ACE to every token that carries the group, members of a
+        // nested group included, so a group SID is trusted only to create
+        // files and folders in a key folder: never to own a key file or a
+        // folder above one, nor to hold any other write-type right on them.
+        std::vector<std::vector<BYTE>> groups;
+        // The SID of each *direct* member of those groups that is a single
+        // account: a user account, or one service's own NT SERVICE SID
+        // (which Windows reports as a well-known group). Also a deployer
+        // group that is itself one service's SID. Trusted to own and write
+        // key files and their folders.
+        std::vector<std::vector<BYTE>> members;
+    };
+
+    // Resolves the deployer groups. A group nested inside a deployer group
+    // - local, domain or well-known (Authenticated Users, Domain Users,
+    // ...) - contributes no members, and nothing over-broad is ever
+    // trusted. Members are read from this machine's group database
+    // (NetLocalGroupGetMembers, level 1); resolving a domain member's
+    // account type asks its domain controller over LSA, and a member whose
+    // type can't be determined is not trusted. HkdfGuardDeployers is looked
+    // up as <COMPUTERNAME>\HkdfGuardDeployers, so a machine without the
+    // group never asks a domain controller for it. A well-known deployer
+    // group (an NT SERVICE or NT AUTHORITY principal) has no enumerable
+    // members.
     // Throws HkdfGuardError(HKDFGUARD_ERR_WIN_GROUP_INVALID) for an entry
     // that fails vetting, or a group whose members can't be read.
-    std::vector<std::vector<BYTE>> ResolveDeployerPrincipals(
+    DeployerPrincipals ResolveDeployerPrincipals(
         const std::vector<std::wstring>& deployerGroups);
 
 }

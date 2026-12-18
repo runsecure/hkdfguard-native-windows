@@ -824,7 +824,8 @@ change how the session cache key is built, so do them together.
       `ProviderStatusError` with the status) and finalize.
     - A key that was created, then read back and found unsuitable, still falls back:
       version 1 `KekPropertyMismatch`, version 2 `KEK_INVALID`. A property that can't be
-      read, or an HMAC that fails, no longer does.
+      read, or an HMAC that fails, no longer does. The owner accepted this
+      split (2026-12-18).
     - Tests: new finalize seams on both versions. `NTE_DEVICE_NOT_READY` fails the create
       and leaves no KEK; `NTE_NOT_SUPPORTED` falls back.
 
@@ -876,6 +877,28 @@ Start this group only once owner decisions 1 to 3 have been answered.
   - **(c)** Documentation only: state that nested members are write-trusted wherever an
     ACE names the group.
 - **Test:** the confirm steps, added to `tests/test_roles.ps1`.
+- **Status (2026-12-18):** done (decision (b)); the elevated `roundtrip` and `roles` runs pass.
+  `roles` runs have not passed yet.
+  - `ResolveDeployerPrincipals` returns two tiers: `groups` and `members`. Under
+    production, only SYSTEM, Administrators, TrustedInstaller and direct members may
+    own anything or hold write rights. A deployer group may hold only
+    `kFolderCreateRights` on a folder below the drive root.
+  - A key file needs `SE_DACL_PROTECTED` under production. Under developer it doesn't:
+    there the only principals trusted besides the system ones are the caller.
+  - `hkdfguard_key_file_principal_trusted` returns 2 (`..._CREATE_ONLY`) for a
+    deployer group, and the CLI's folder pre-check uses it. The recipe in the admin
+    guide, the README and the CLI's fix text is now
+    `HkdfGuardDeployers:(CI)(RX,WD,AD)`.
+  - The delivery state directory keeps the old rule under the new
+    `TrustScope::DeliveryState`, because its installer ACL gives the group Modify. The
+    same nested-member exposure applies to replay state there. It is listed as a
+    residual risk in SecurityAssumptions §16 and needs its own item.
+  - Tests: `test_roundtrip` 24d synthetic cases (these pass unelevated). 24e: an
+    inherited key file is refused, a folder granting the group Modify is refused, and
+    one granting `RX,WD,AD` is read. `test_roles.ps1` uses the new recipe, and the
+    deployer's `wrap` refuses a Modify folder.
+  - Linux has no nested groups, so it keeps trusting group write. This divergence is
+    deliberate.
 
 ### KEY-2 · Low · Verified: SecurityAssumptions §16 contradicts the code on how membership is read
 
@@ -896,6 +919,13 @@ Start this group only once owner decisions 1 to 3 have been answered.
   - Or use level 0 and classify member SIDs structurally.
   - Either way, look up the fixed group as `<COMPUTERNAME>\HkdfGuardDeployers`, and
     consider caching the resolved membership.
+- **Status (2026-12-18):** done (decision: keep level 1).
+  - SecurityAssumptions §16 now describes level 1 and the LSA lookup, and that a domain
+    deployer's files are refused while the domain controller is unreachable.
+  - `TryResolveAccountSid` qualifies every fixed group name with the computer name.
+  - No membership cache: it would keep a removed deployer trusted for the cache's
+    lifetime (noted in §16).
+  - No automated test: it needs a domain.
 
 ### KEY-3 · Low · Reported, confirm on Windows: any account that can read the key file can block or hang `open_file`
 
@@ -910,6 +940,13 @@ Start this group only once owner decisions 1 to 3 have been answered.
   - Optionally retry sharing violations briefly, and open with
     `FILE_COMPLETE_IF_OPLOCKED`, treating a pending break as a refusal.
   - Every check is anchored to the handle, so this allows no substitution.
+- **Status (2026-12-18):** done.
+  - The key file is opened with `FILE_COMPLETE_IF_OPLOCKED`. `OpenRelative` turns
+    `STATUS_OPLOCK_BREAK_IN_PROGRESS` into a sharing violation, and a sharing violation
+    is retried 3 times, 50 ms apart, then reported as `FILE_IO`.
+  - Documented in SecurityAssumptions §15 as denial of service by a reader.
+  - Test: 24c holds an unacknowledged batch oplock and requires a refusal within 5 s.
+    It passes unelevated.
 
 ### KEY info items
 
@@ -920,6 +957,39 @@ Start this group only once owner decisions 1 to 3 have been answered.
 | KEY-6 | `src/key_file.cpp:168`, `:177` | The folder write-rights mask omits `FILE_WRITE_ATTRIBUTES` and `FILE_WRITE_EA`. An untrusted holder of those could make opens fail; no substitution. *Reported.* | Add both to the mask. Re-run the admin-guide recipe and the role tests first, to make sure no legitimate principal holds them. |
 | KEY-7 | `src/event_log.cpp:540, 616, 766, 772, 826` | The caller-supplied key-file path is logged unescaped. A path containing newlines or quote characters can forge fields in events 2003, 2006 and 1008. `ProcessDescription` (`:301-316`) leaves an empty buffer for module paths over 2,080 characters. *Reported.* | Escape the path as `Quoted()` does; handle the long-path case. |
 | KEY-8 | `src/key_file.cpp:712-713`; `src/hkdfguard.cpp:522`; `src/dek_age.cpp:75` | A trailing backslash, or a redirected drive letter, is reported as "8.3 short name". `ConvertStringSidToSidA` also accepts SDDL aliases such as `BA`. Event 2014 stops after 65,536 distinct payload and limit pairs. *Reported.* | Fix the message; require an `S-` prefix or document the aliases; leave the cap. |
+
+- **Status (2026-12-18):**
+  - **KEY-4:** done. `IsTrustableDeployerMember` accepts a service SID only when it is
+    reported as `SidTypeWellKnownGroup`. No test: a local group won't take a member whose
+    SID doesn't resolve.
+  - **KEY-5:** done (owner decision 3).
+    - `IsRemovableOrOpticalVolume` (`no_follow_open.h`) asks the walk's handle on the
+      drive root.
+    - Refused for library reads, the CLI's key-file writes and the delivery directory.
+      `--dek-file` and `--value-file` are not refused: a DEK on a USB stick is a normal
+      handover.
+    - Test: 24c, through a test seam on the test copy, plus a check that the fixed
+      test drive isn't reported as removable.
+    - Linux documents removable mounts instead of refusing them, because only root
+      mounts them there. This divergence is deliberate.
+  - **KEY-6:** done.
+    - `FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA` are refused on folders below the drive
+      root, in both the library and the CLI. A default `C:\` root grants neither.
+    - The existing 24d case that accepted these rights now expects a refusal.
+    - `C:\ProgramData`, which grants them along with create rights, is still reported
+      as a create-rights refusal.
+  - **KEY-7:** done.
+    - `QuotedPath` escapes `"`, C0, DEL, C1 and U+2028/2029 as `\xNN` or `\uNNNN` in
+      events 2003, 2006, the 1008 session fields and the rewrap event.
+    - The executable path in `ProcessDescription` grows to 32,768 characters and is
+      quoted.
+    - Unlike Linux, backslashes and non-ASCII are kept: `\` is the separator and the
+      event log is UTF-16. Neither can end the field.
+    - Tests: `test_aead_sessions` (passes unelevated); two existing expectations moved
+      from `'...'` to `"..."`.
+  - **KEY-8:** done. Both short-name messages now name the other causes, and
+    `hkdfguard_key_file_principal_trusted` refuses anything not starting with `S-` or
+    `s-`. The 2014 cap is left as it is. The test is in 0b3.
 
 ---
 

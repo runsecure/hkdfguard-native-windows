@@ -155,7 +155,7 @@ extern "C" {
 #define HKDFGUARD_ERR_FILE_TOO_LONG             (-36) /* hkdfguard_open_file: file is longer than HKDFGUARD_WRAPPED_MAX_LEN */
 #define HKDFGUARD_ERR_FILE_PLAINTEXT_KEY        (-37) /* hkdfguard_open_file: file holds what looks like an unwrapped key - HKDFGUARD_DEK_LEN raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64 */
 #define HKDFGUARD_ERR_FILE_MALFORMED            (-38) /* hkdfguard_open_file: file is the right size but its contents are not a valid WrappedDekV1 payload (including an unknown version) */
-#define HKDFGUARD_ERR_FILE_UNTRUSTED            (-39) /* hkdfguard_open_file: path is, or passes through, a symbolic link, junction or other reparse point, uses an 8.3 short name, or is not on a local drive (UNC, mapped or SUBST drive, device); or the file or a folder above it is owned by, or lets, an untrusted account write or replace it - trusted are SYSTEM, Administrators and TrustedInstaller, plus the deployer groups and their members under the production security model or the calling account under the developer model (see hkdfguard_security_model); or a folder above it other than the drive root lets such an account create files or folders in it (C:\ProgramData, C:\Windows\Temp) */
+#define HKDFGUARD_ERR_FILE_UNTRUSTED            (-39) /* hkdfguard_open_file: path is, or passes through, a symbolic link, junction or other reparse point, uses an 8.3 short name, or is not on a local drive (UNC, mapped or SUBST drive, device); or is on removable or optical media; or the file or a folder above it is owned by, or lets, an untrusted account write or replace it - trusted are SYSTEM, Administrators and TrustedInstaller, plus the direct members of the deployer groups under the production security model or the calling account under the developer model (see hkdfguard_security_model); or a folder above it other than the drive root lets such an account create files or folders in it (C:\ProgramData, C:\Windows\Temp) or change its attributes, where a deployer group may only create entries; or, under the production model, the file's DACL is not protected */
 /* -40..-63 reserved for future common codes */
 // ---- Windows-specific (-64..-79) ----
 #define HKDFGUARD_ERR_WIN_GROUP_INVALID         (-64) /* refines HKDFGUARD_ERR_POLICY_INVALID: a KeyUseGroups policy entry is unresolvable, not a group, not host-local, or over-broad */
@@ -523,18 +523,31 @@ HKDFGUARD_API int hkdfguard_security_model(
     int* out_may_write_key_files);
 
 /*
- * Whether hkdfguard_open_file, under this machine's security model (see
+ * How far hkdfguard_open_file, under this machine's security model (see
  * hkdfguard_security_model), trusts the account or group `sid` - a SID
- * string such as "S-1-5-32-544" - to own a key file or a folder above one,
- * or to hold rights that could change, replace or create entries in them.
- * Lets a tool that prepares or writes key files check a folder against the
- * exact rule the library reads by. Windows-only.
+ * string such as "S-1-5-32-544" - with key files and their folders. Lets a
+ * tool that prepares or writes key files check a folder against the exact
+ * rule the library reads by. Windows-only.
  *
- * Returns HKDFGUARD_OK with *out_trusted set to 1 or 0;
+ * Returns HKDFGUARD_OK with *out_trusted set to:
+ *   HKDFGUARD_KEY_FILE_PRINCIPAL_TRUSTED (1): may own a key file or a
+ *     folder above one, and hold rights that could change, replace or
+ *     create entries in them;
+ *   HKDFGUARD_KEY_FILE_PRINCIPAL_CREATE_ONLY (2): may only create files and
+ *     folders in a folder below the drive root. A deployer group under the
+ *     production model: a group's rights reach the members of every group
+ *     nested in it, so it may not own, write, delete, rename or
+ *     re-permission a key file or a folder above one;
+ *   HKDFGUARD_KEY_FILE_PRINCIPAL_UNTRUSTED (0): none of these.
  * HKDFGUARD_ERR_INVALID_ARGUMENT for a NULL pointer or a string that isn't a
- * SID; or HKDFGUARD_ERR_POLICY_INVALID / HKDFGUARD_ERR_WIN_GROUP_INVALID as
+ * SID in "S-1-..." form (SDDL aliases such as "BA" are refused); or
+ * HKDFGUARD_ERR_POLICY_INVALID / HKDFGUARD_ERR_WIN_GROUP_INVALID as
  * hkdfguard_security_model. *out_trusted is left unchanged on failure.
  */
+#define HKDFGUARD_KEY_FILE_PRINCIPAL_UNTRUSTED   0
+#define HKDFGUARD_KEY_FILE_PRINCIPAL_TRUSTED     1
+#define HKDFGUARD_KEY_FILE_PRINCIPAL_CREATE_ONLY 2
+
 HKDFGUARD_API int hkdfguard_key_file_principal_trusted(
     const char* sid,
     int* out_trusted);

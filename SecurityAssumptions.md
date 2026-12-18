@@ -827,6 +827,12 @@ file that is read:
   folder of their own with inherited permissions removed
   (`icacls <folder> /inheritance:r` plus explicit grants;
   `docs/admin-guide.md`, "Where to keep key files").
+- **Attribute rights (every folder below the drive root, 2026-12-18).** The
+  same folders must also grant no other principal `FILE_WRITE_ATTRIBUTES` or
+  `FILE_WRITE_EA`. Nothing can be substituted through them, but their holder
+  could make the folder fail to open (read-only, offline, an extended
+  attribute a filter refuses). The drive root is not held to this: its
+  default ACL grants neither.
 - **The drive-root exception.** The drive root is held to the owner and
   folder-rights rules only, not the create rule. A default `C:\` grants
   Authenticated Users `FILE_ADD_SUBDIRECTORY` (`AD`); applying the create rule
@@ -870,7 +876,22 @@ file that is read:
   connect and authenticate to that server, offering an NTLM
   challenge-response it could relay, before any check on the result.
   After the walk the only way the handle's canonical path can differ from
-  the spelled one is an 8.3 short name, which is refused.
+  the spelled one is an 8.3 short name, a trailing separator on the file's
+  name, or a drive letter that leads somewhere else, and each is refused.
+- **Removable and optical media (2026-12-18).** A key file on a volume that
+  Windows reports as removable or optical media (`DRIVE_REMOVABLE`,
+  `DRIVE_CDROM`) is refused, asked of the walk's own handle on the drive root
+  (`FileFsDeviceInformation`, as `GetDriveTypeW` reads it), so a drive letter
+  redefined after the walk changes nothing. An NTFS volume prepared on another
+  machine can carry any owner and ACL, and SYSTEM and Administrators are the
+  same SIDs everywhere. The CLI's `wrap` and the delivery directory refuse the
+  same media; `--dek-file` and `--value-file`, which the owner rule doesn't
+  protect, do not. A USB disk that Windows reports as a fixed drive is not
+  caught; RAM disks are accepted.
+- **Opening the file (2026-12-18).** The file is opened sharing read only, with
+  `FILE_COMPLETE_IF_OPLOCKED`: an oplock break the holder never acknowledges
+  is a refusal, not a wait. A sharing violation is retried three times, 50 ms
+  apart, then refused as `HKDFGUARD_ERR_FILE_IO`.
 - **Text keys.** A file of 96 bytes or fewer, other than 32, is read into a
   `SecureBuffer` that is wiped when it goes out of scope. After trimming
   whitespace the way Rust's `trim_ascii` does, it is a plaintext key if it is
@@ -955,6 +976,13 @@ a KEK.
   unroutable address spent 21 s trying to connect. With the walk both are
   refused at the link in under 100 ms. The same holds for the output path and
   `hkdfguard_open_file`, which tests 24c and the CLI's section 16 check.
+- **Denial of service by a reader.** Anyone who can read the key file can
+  hold it open without sharing, or hold an oplock on it, and so make
+  `hkdfguard_open_file` fail with `HKDFGUARD_ERR_FILE_IO` for as long as they
+  like. Nothing can be substituted that way: every check is made on the
+  handle the payload is read through. Restricting read access to the key file
+  (`wrap --group`) and its folder limits who can do it. Test 24c checks that
+  an unacknowledged batch oplock is refused within a bounded time.
 - **Window between check and read.** A folder's ACL could in principle be
   widened between the check and the read, but only by someone who already
   holds `WRITE_DAC` on it, which is what was just checked for.
@@ -990,15 +1018,39 @@ payload format change is needed.
 **How.**
 
 - **Trusted owners and writers** (`src/key_file.cpp`, `TrustedPrincipals`). Always
-  SYSTEM, Administrators and TrustedInstaller. Production adds each deployer group
-  (`HkdfGuardDeployers` if present, and each `DeployerGroups` entry, vetted like
-  `KeyUseGroups`) and each *direct* member of one (`ResolveDeployerPrincipals`,
+  SYSTEM, Administrators and TrustedInstaller. Production adds each *direct* member of a
+  deployer group (`HkdfGuardDeployers` if present, and each `DeployerGroups` entry,
+  vetted like `KeyUseGroups`) that is a single account: a user, or one service's own
+  `NT SERVICE` SID reported as a well-known group (`ResolveDeployerPrincipals`,
   `src/key_acl.cpp`). Developer adds the calling account instead. The rule is applied to
   the file and every folder above it, as in section 15.
-- **Membership** is read when the file is opened (`NetLocalGroupGetMembers`, level 0),
-  by SID, from this machine's own group database. No name is resolved and no domain
-  controller is contacted. A group nested in a deployer group is trusted as a principal,
-  but its members aren't expanded.
+- **Deployer groups themselves (2026-12-18, KEY-1).** Windows grants an ACE naming a
+  group to every token that carries the group, and a token carries it for members of a
+  nested group too. So a deployer group is trusted for one thing only: holding create
+  rights (`FILE_ADD_FILE`, `FILE_ADD_SUBDIRECTORY`, `GENERIC_WRITE`) on a folder below
+  the drive root, so deployers can write new key files. A group may not own a key file
+  or a folder above one, nor hold any other write-type right on them. Until 2026-12-18
+  the groups were trusted fully, and the admin guide's recipe gave `HkdfGuardDeployers`
+  Modify on the key folder, which its files inherited: a member of a group nested in
+  `HkdfGuardDeployers` could rewrite a key file copied into that folder. The recipe
+  now grants `(CI)(RX,WD,AD)`. `hkdfguard_key_file_principal_trusted` reports a deployer
+  group as `HKDFGUARD_KEY_FILE_PRINCIPAL_CREATE_ONLY` (2). The delivery state directory
+  (`TrustScope::DeliveryState`) keeps the old rule; see the residual risks.
+- **Protected key-file DACL (production).** A key file's DACL must be protected
+  (`SE_DACL_PROTECTED`), as `wrap` writes it, so it inherits nothing from its folder. A
+  file copied into a key folder is refused until it is written again with `wrap`. The
+  developer model doesn't require it: there the only principals trusted besides the
+  system ones are the caller itself.
+- **Membership** is read when the file is opened (`NetLocalGroupGetMembers`, level 1),
+  by SID, from this machine's own group database. Level 1 reports each member's account
+  type, and for a domain member Windows resolves that type by asking its domain
+  controller over LSA (never SMB). A member whose type can't be determined is not
+  trusted, so while the domain controller is unreachable a domain deployer's key files
+  are refused with `HKDFGUARD_ERR_FILE_UNTRUSTED`. `HkdfGuardDeployers` and the other
+  fixed groups are looked up as `<COMPUTERNAME>\<group>`, so a machine without the group
+  never asks a domain controller for it. A group nested in a deployer group contributes
+  no members and is not trusted as a principal. The owner decided on 2026-12-18 to keep
+  level 1 (the stricter reading) and correct this section, which said level 0.
 - **KEK access.** Deployer groups get key use on KEKs created while they exist, since
   deployers wrap.
 - **The CLI** asks the library rather than keeping a copy of the rule.
@@ -1013,10 +1065,15 @@ payload format change is needed.
 **Verified how.**
 
 - `test_roundtrip` 24d: the rule on synthetic descriptors under each model, and the
-  fail-closed policy cases.
+  fail-closed policy cases. Under production, a deployer group owning a file or folder,
+  holding Modify or attribute rights on a folder, or holding write access to a file is
+  refused, and the same group holding only create rights on a folder passes. An
+  unprotected key-file DACL is refused under production and accepted under developer.
 - `test_roundtrip` 24e: end to end through the DLL. A key file owned by this account is
   refused, accepted once the account is a direct member of `HkdfGuardDeployers`, and
-  refused again after it leaves.
+  refused again after it leaves. A key file whose DACL is inherited is refused, a key
+  folder granting `HkdfGuardDeployers` Modify is refused, and the same folder granting
+  it only `RX,WD,AD` is accepted. `key_file_principal_trusted` reports the group as 2.
 - `test_roles.ps1`: real, separate throwaway accounts.
   - The deployer persists a key file, owned by its own account.
   - The application unwraps that file and wraps and unwraps ephemeral keys.
@@ -1025,6 +1082,8 @@ payload format change is needed.
   - A key file the application persists elsewhere is refused by
     `hkdfguard_open_file`.
   - Once the deployer leaves the group, the deployer's file is refused.
+  - The key folder uses the admin guide's recipe, and the deployer's `wrap` refuses a
+    folder granting `HkdfGuardDeployers` Modify.
 
 **Residual risk.**
 
@@ -1032,7 +1091,18 @@ payload format change is needed.
   `HkdfGuardDeployers` or setting `SecurityModel` to `1`. Security admins and deployers
   are separate only if deployers are not local administrators.
 - **Direct membership only.** A deployer reached only through a nested group is not
-  trusted. That's deliberate: nothing is resolved through a domain controller.
+  trusted. That's deliberate: a nested group's members are never expanded.
+- **Domain deployers depend on the domain controller.** Resolving a domain member's
+  account type needs its domain controller, on every open and every session refresh.
+  Membership isn't cached. A short cache was considered and not added: it would keep a
+  removed deployer trusted for its lifetime.
+- **Nested members may still create files.** A member of a group nested in a deployer
+  group can create files and folders in a key folder. They are owned by that member,
+  who is not trusted, so they are refused; it lets them clutter the folder, not
+  substitute a key file.
+- **The delivery state directory** still trusts the deployer groups fully, as its
+  installer ACL grants them Modify. A member of a nested group could delete or rewrite
+  a service's replay state there. That is tracked separately from KEY-1.
 - **Removed deployers.** Key files owned by a deployer who leaves the group stop being
   trusted. Redeploy them under a current deployer before removing one.
 

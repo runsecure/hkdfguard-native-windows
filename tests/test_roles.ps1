@@ -249,7 +249,10 @@ try {
     Set-ProtectedAcl $root "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
     $deployers = Get-AccountSid "HkdfGuardDeployers"
     $users = Get-AccountSid "HkdfGuardUsers"
-    Set-ProtectedAcl $keys "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;$deployers)(A;OICI;0x1200a9;;;$users)"
+    # The admin guide's recipe: deployers may create entries in the key
+    # folder (RX,WD,AD), nothing more - a group's rights reach the members
+    # of every group nested in it.
+    Set-ProtectedAcl $keys "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CI;0x1200af;;;$deployers)(A;OICI;0x1200a9;;;$users)"
     foreach ($file in $CliExePath, $ProbeExePath, $DllPath) { Copy-Item -LiteralPath $file -Destination $bin }
     # An AddressSanitizer build (HKDFGUARD_ENABLE_ASAN) also needs the ASan
     # runtime, which CMake puts next to HkdfGuard.dll. The test accounts
@@ -295,6 +298,17 @@ try {
     if ($r.ExitCode -ne 0) { Write-Host "    stderr: $($r.StdErr)" }
     $r = Invoke-As $dep $probe @("unwrap", $service, $keyFile)
     Check ($r.StdOut -match "open=0 unwrap=0") "deployer: the replaced key file reads and unwraps"
+
+    # A key folder that grants HkdfGuardDeployers Modify, as the admin guide
+    # once recommended: refused before anything is written, because Modify
+    # would reach the members of any group nested in HkdfGuardDeployers.
+    $modifyKeys = Join-Path $root "keys-modify"
+    New-Item -ItemType Directory -Path $modifyKeys | Out-Null
+    Set-ProtectedAcl $modifyKeys "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;$deployers)(A;OICI;0x1200a9;;;$users)"
+    $modifyKeyFile = Join-Path $modifyKeys "service.key"
+    $r = Invoke-As $dep $cli @("wrap", "-kf", $modifyKeyFile, "-sn", $service, "--dek-stdin", "-g", "HkdfGuardUsers") -StdIn ([Convert]::ToBase64String($nextDek))
+    Check (($r.ExitCode -ne 0) -and -not (Test-Path -LiteralPath $modifyKeyFile) -and ($r.StdErr -match "deployer group may only create entries")) "deployer: wrap refuses a key folder that grants HkdfGuardDeployers Modify"
+    if ($r.ExitCode -eq 0 -or $r.StdErr -notmatch "deployer group may only create entries") { Write-Host "    exit $($r.ExitCode), stderr: $($r.StdErr)" }
 
     # ---- Application runner. ----
     $r = Invoke-As $app $probe @("model")

@@ -812,7 +812,7 @@ void KeyFileErrorChecks() {
     Check(plain == HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, "key file: a raw 32-byte DEK is FILE_PLAINTEXT_KEY" + Code(plain));
     std::vector<CapturedEvent> events = WithId(TakeEvents(), 2006);
     Check(events.size() == 1 && events[0].type == EVENTLOG_ERROR_TYPE &&
-              Contains(events[0].text, L"hkdfguard_encrypt refused '" + raw + L"': HKDFGUARD_ERR_FILE_PLAINTEXT_KEY"),
+              Contains(events[0].text, L"hkdfguard_encrypt refused \"" + raw + L"\": HKDFGUARD_ERR_FILE_PLAINTEXT_KEY"),
           "audit: 2006 for a plaintext key file at open, op and path");
 
     const std::wstring junk = dir + L"\\malformed.key";
@@ -824,10 +824,33 @@ void KeyFileErrorChecks() {
     Check(malformed == HKDFGUARD_ERR_FILE_MALFORMED, "key file: a malformed file is FILE_MALFORMED" + Code(malformed));
     events = WithId(TakeEvents(), 2003);
     Check(events.size() == 1 && events[0].type == EVENTLOG_WARNING_TYPE &&
-              Contains(events[0].text, L"hkdfguard_decrypt refused key file '" + junk +
-                                           L"': HKDFGUARD_ERR_FILE_MALFORMED (" +
+              Contains(events[0].text, L"hkdfguard_decrypt refused key file \"" + junk +
+                                           L"\": HKDFGUARD_ERR_FILE_MALFORMED (" +
                                            std::to_wstring(HKDFGUARD_ERR_FILE_MALFORMED) + L")"),
           "audit: 2003 for a malformed key file at open, op and path");
+
+    // KEY-7: a caller's path is one quoted field, whatever it holds: a
+    // quote, a line break or a separator can't end it or forge the fields
+    // after it.
+    {
+        const std::wstring forged = L"C:\\k\"ey\r\nresult=OK key_file=\"C:\\real.key\u2028.key";
+        hkdfguard::LogSessionKeyFileRefused(hkdfguard::AuditOp::Decrypt, forged, HKDFGUARD_ERR_FILE_UNTRUSTED);
+        const std::array<uint8_t, 32> zeros{};
+        hkdfguard::LogDekRewrapped("svc", zeros.data(), zeros.size(), zeros.data(), zeros.size(), zeros.data(),
+                                   zeros.data(), 0, 0, &forged);
+        const std::wstring want = L"\"C:\\k\\x22ey\\x0d\\x0aresult=OK key_file=\\x22C:\\real.key\\u2028.key\"";
+        std::vector<CapturedEvent> all = TakeEvents();
+        const std::vector<CapturedEvent> refused = WithId(all, 2003);
+        bool clean = !all.empty();
+        for (const CapturedEvent& e : all) {
+            clean = clean && e.text.find_first_of(L"\r\n\u2028") == std::wstring::npos;
+        }
+        Check(refused.size() == 1 && Contains(refused[0].text, L"refused key file " + want + L": "),
+              "audit: 2003 quotes a key-file path, escaping its quote, line break and line separator");
+        Check(std::ranges::any_of(all, [&](const CapturedEvent& e) { return Contains(e.text, L"key_file=" + want); }),
+              "audit: the rewrap event quotes a key-file path the same way");
+        Check(clean, "audit: no event written for such a path holds a raw line break");
+    }
 
     const std::wstring writable = dir + L"\\everyone-writes.key";
     Check(WriteBytes(writable, std::vector<uint8_t>(200, 0)) &&

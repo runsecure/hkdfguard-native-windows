@@ -160,13 +160,13 @@ an administrator sets the value to `1`.
 
 The application's limit is enforced two ways:
 
-- **By Windows:** the key folder gives deployers Modify and applications only Read (see
-  [Where to keep key files](#where-to-keep-key-files)), so an application can't overwrite
-  a deployed key file.
+- **By Windows:** the key folder lets deployers create files and applications only read
+  (see [Where to keep key files](#where-to-keep-key-files)), and each key file `wrap`
+  writes carries its own ACL, so an application can't overwrite a deployed key file.
 - **By the library:** `hkdfguard_open_file` trusts a key file only if it, and every
-  folder above it, is owned by SYSTEM, Administrators, TrustedInstaller, or a deployer
-  group or a direct member of one. A key file the application wrote anywhere else is
-  owned by the application, so it's refused.
+  folder above it, is owned by SYSTEM, Administrators, TrustedInstaller, or a direct
+  member of a deployer group. A key file the application wrote anywhere else is owned by
+  the application, so it's refused.
 
 Under the **developer** model (`SecurityModel` = `1`) the caller's own key files are
 trusted too, so one account can provision, wrap to a file and read it back. Use it on
@@ -267,7 +267,7 @@ net localgroup App_1234 "NT SERVICE\MyAppService" /add
 
 # One-time: the key folder - see "Where to keep key files" below.
 New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(OI)(CI)M"
+icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
 icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
 
 # Every release, as a deployer: generate a random 32-byte DEK and wrap it.
@@ -307,15 +307,30 @@ path helpers do this: some keep short names (PowerShell's `Resolve-Path`, for on
 **Who may own and change the folders.** The library also refuses the file with -39 unless:
 
 - the file and every folder above it, **up to and including the drive root**, are owned by
-  SYSTEM, Administrators, TrustedInstaller or - under the production model - a deployer
-  group or a direct member of one (under the developer model: the account the application
+  SYSTEM, Administrators, TrustedInstaller or - under the production model - a direct
+  member of a deployer group (under the developer model: the account the application
   runs as), and no other account may write the file or delete, rename, re-permission or
-  take ownership of it or those folders; and
+  take ownership of it or those folders;
 - every folder **below the drive root** - the key file's own folder and each folder above
   it - lets no other account **create** files or folders in it ("Create files / write
-  data" or "Create folders / append data"). This is the Windows form of the Linux build's
-  rule that no directory above a key file may be writable by group or others, sticky
-  (`/tmp`-style) or not.
+  data" or "Create folders / append data") or change its attributes ("Write attributes",
+  "Write extended attributes"). This is the Windows form of the Linux build's rule that
+  no directory above a key file may be writable by group or others, sticky (`/tmp`-style)
+  or not;
+- under the production model, a **deployer group** itself (`HkdfGuardDeployers` or a
+  `DeployerGroups` entry) holds nothing on the key file or the folders but, on a folder
+  below the drive root, the right to create files and folders in it. Windows grants a
+  group's permissions to every member of every group nested in it, and the library can
+  vouch only for the group's direct members, so a group may not own, write, delete,
+  rename or re-permission anything in the path;
+- under the production model, the key file's own ACL is **protected**: it inherits
+  nothing from its folder, as the ACL `wrap` writes. A key file copied into the folder
+  inherits the folder's ACL and is refused: deploy with `wrap`, or remove the
+  inheritance with `icacls <file> /inheritance:r` after checking what is left; and
+- the drive is not **removable or optical media** (what Windows reports as a removable or
+  CD-ROM drive). A volume prepared on another machine can carry any owner and
+  permissions, SYSTEM and Administrators included. A USB disk that Windows reports as a
+  fixed drive is judged like any other.
 
 Read access for other accounts is fine everywhere: the file is ciphertext.
 
@@ -345,18 +360,18 @@ permissions removed**, for example `C:\HkdfGuardKeys\<app>\`. From an elevated p
 New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
 
 # Remove every inherited permission (Authenticated Users: Modify from C:\) and grant
-# exactly: SYSTEM and Administrators full control, deployers Modify (to write key files),
-# Users read. Subfolders and files inherit these.
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(OI)(CI)M"
+# exactly: SYSTEM and Administrators full control, Users read, and deployers read and
+# create files and folders (to write key files with wrap) - in this folder and every
+# subfolder, not on files: each key file wrap writes carries its own ACL.
+icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
 
 # Make Administrators the owner of the folder and everything in it, in case it was
 # created by a non-elevated account.
 icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
 
-# Check: only SYSTEM, Administrators, Users (RX) and HkdfGuardDeployers (M) are listed,
-# none of them (I)nherited
-# from C:\ - and the same for C:\HkdfGuardKeys\myapp, where they show as inherited from
-# C:\HkdfGuardKeys.
+# Check: only SYSTEM, Administrators, Users (RX) and HkdfGuardDeployers (RX,WD,AD) are
+# listed, none of them (I)nherited from C:\ - and the same for C:\HkdfGuardKeys\myapp,
+# where they show as inherited from C:\HkdfGuardKeys.
 icacls C:\HkdfGuardKeys
 icacls C:\HkdfGuardKeys\myapp
 ```
@@ -368,6 +383,14 @@ the Users grant gives; to restrict that to the application, grant its group inst
 example `"App_1234:(OI)(CI)RX"` in place of the Users entry. The key file itself is
 protected separately: `wrap` gives it its own non-inherited ACL (the owner, plus
 `--group`, read-only).
+
+**Key folders prepared by an earlier release** gave `HkdfGuardDeployers` Modify
+(`(OI)(CI)M`). The library now refuses them under the production model: Modify lets the
+group, and so every member of a group nested in it, rename the folder or change its
+attributes. Re-run the `icacls ... /inheritance:r /grant:r` command above on the top
+folder, which replaces that grant. Key files written by `wrap` keep their own ACL and need
+nothing; a key file that was copied into the folder inherits the folder's ACL and must be
+written again with `wrap`.
 
 If you must use a folder that already exists, apply the same two `icacls` commands to it.
 `/inheritance:r` drops only *inherited* entries; an entry set on the folder itself survives,
@@ -705,7 +728,7 @@ reg add HKLM\Software\Policies\HkdfGuard /v KeyUseGroups /t REG_MULTI_SZ /d "App
 
 | Value | Model | Key files trusted when owned by |
 |---|---|---|
-| absent or `0` | Production | SYSTEM, Administrators, TrustedInstaller, a deployer group, or a direct member of one |
+| absent or `0` | Production | SYSTEM, Administrators, TrustedInstaller, or a direct member of a deployer group (a deployer group itself may only create entries in a key folder) |
 | `1` | Developer | SYSTEM, Administrators, TrustedInstaller, or the account reading the file |
 
 Any other value, or a value of the wrong type, makes every key-file read and every `wrap`

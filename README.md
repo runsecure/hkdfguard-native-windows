@@ -82,16 +82,19 @@ targets the shared-service deployment model above.
 **Security model**: the `REG_DWORD` value `HKLM\Software\Policies\HkdfGuard\SecurityModel`
 decides whose *key files* the library trusts. Absent or `0` is **production**, the
 default. There, a key file and every folder above it must be owned by SYSTEM,
-Administrators, TrustedInstaller, or a deployer group (`HkdfGuardDeployers` and each
-`DeployerGroups` entry) or an individual account that is a direct member of one - a user
-or a service account, never a group nested inside it. `1` is **developer**, which also trusts
+Administrators, TrustedInstaller, or an individual account that is a direct member of a
+deployer group (`HkdfGuardDeployers` and each `DeployerGroups` entry) - a user or a service
+account, never a group nested inside it. The deployer groups themselves may only create
+files and folders in a key folder, since a group's permissions reach every member of a
+group nested in it, and a key file must carry its own protected ACL, as `wrap` writes it.
+`1` is **developer**, which also trusts
 the reading account's own files, so one account can provision, wrap to a file and read
 it back. Anything else fails closed with `HKDFGUARD_ERR_POLICY_INVALID`. Wrapping and
 unwrapping in memory are the same under both: any account with key use on the KEK may
 do either. What production adds is that an application, which unwraps and may wrap
 ephemeral keys, can't *persist* a key file its own service would accept. A file it
-wrote is owned by it, so it's refused. The key folder's permissions (deployers Modify,
-applications Read) stop it overwriting a deployed one. The roles, the folder recipe and
+wrote is owned by it, so it's refused. The key folder's permissions (deployers create
+files, applications Read) and each key file's own ACL stop it overwriting a deployed one. The roles, the folder recipe and
 the settings are in [docs/admin-guide.md](docs/admin-guide.md). The CLI's `wrap` refuses
 to persist under production for any account but a deployer or an elevated
 administrator, and `status` shows the model.
@@ -202,11 +205,14 @@ short names (for example `C:\Users\RUNNER~1\AppData\Local\Temp` on GitHub-hosted
 and a path containing one is refused.
 
 The file and every folder above it must also be owned by SYSTEM, Administrators,
-TrustedInstaller or - under the production security model, the default - a deployer group
-or a direct member of one (under the developer model: the account the process runs as),
-and must not let any other account write, delete, rename or re-permission them. Every
-folder **below the drive root** - the key file's own folder and each one above it - must
-also not let any other account **create** files or folders in it. Otherwise it fails with
+TrustedInstaller or - under the production security model, the default - a direct member
+of a deployer group (under the developer model: the account the process runs as), and must
+not let any other account write, delete, rename or re-permission them. Every folder
+**below the drive root** - the key file's own folder and each one above it - must also not
+let any other account **create** files or folders in it, or change its attributes; a
+deployer group may create entries there and nothing more. Under the production model the
+key file's ACL must be protected (inheriting nothing), and a key file on removable or
+optical media is refused under either model. Otherwise it fails with
 `HKDFGUARD_ERR_FILE_UNTRUSTED`: reading a wrapped DEK gains nothing, but anyone who could
 replace it, and could also wrap under the service's KEK, could plant a DEK they know. Read
 access for other accounts is never refused.
@@ -850,9 +856,10 @@ net localgroup App_1234 "NT SERVICE\MyAppService" /add
 
 # One-time: a key folder no other account can create, delete or rename entries in
 # (not under C:\ProgramData - see docs/admin-guide.md, "Where to keep key files").
-# Deployers get Modify, so they can write key files; everyone else reads.
+# Deployers may create files in it, so they can write key files with wrap; everyone else
+# reads. Each key file wrap writes carries its own ACL.
 New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(OI)(CI)M"
+icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
 icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
 
 # Every release, as a deployer or elevated administrator: mint a random 32-byte DEK and

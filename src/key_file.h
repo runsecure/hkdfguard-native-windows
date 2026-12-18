@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -90,21 +91,35 @@ namespace hkdfguard {
     enum class SecurityModel : uint32_t;
     SecurityModel CallerMayWriteKeyFiles(bool &may_write);
 
-    // Whether ReadWrappedKeyFile, under the security model in force, trusts
-    // `sid` to own a key file or a folder above one, or to hold write-type
-    // rights on them - the rule itself, so the CLI's pre-check can ask
-    // instead of keeping a copy. Same exceptions as CallerMayWriteKeyFiles.
-    bool IsTrustedKeyFilePrincipal(PSID sid);
+    // How far ReadWrappedKeyFile, under the security model in force,
+    // trusts `sid`:
+    //   Trusted: to own a key file or a folder above one, and to hold
+    //     write-type rights on them;
+    //   CreateInFolders: only to create files and folders in a folder below
+    //     the drive root - a deployer group under the production model,
+    //     whose rights reach the members of every group nested in it;
+    //   None: not at all.
+    // The rule itself, so the CLI's pre-check can ask instead of keeping a
+    // copy. Same exceptions as CallerMayWriteKeyFiles.
+    enum class KeyFilePrincipalTrust { None, Trusted, CreateInFolders };
+    KeyFilePrincipalTrust KeyFilePrincipalTrustOf(PSID sid);
 
     // Whom a trust check trusts, besides SYSTEM, Administrators and
     // TrustedInstaller.
-    //   KeyFiles:  ReadWrappedKeyFile's rule - the deployer groups and their
-    //              direct members (Production), or this account (Developer).
+    //   KeyFiles:  ReadWrappedKeyFile's rule - the direct members of the
+    //              deployer groups, with the groups themselves trusted only
+    //              to create entries in key folders, and key files needing
+    //              a protected DACL (Production); or this account
+    //              (Developer).
     //   KekAdmins: whoever may create KEKs - nobody else (Production), or
     //              this account (Developer). The envelope delivery
     //              directory and its delivery key files are held to it
     //              (docs/specs/dek-delivery-v1-windows.md).
-    enum class TrustScope { KeyFiles, KekAdmins };
+    //   DeliveryState: the delivery state directory and its files, which
+    //              deployers write - the deployer groups and their direct
+    //              members, all fully trusted (Production), or this account
+    //              (Developer).
+    enum class TrustScope { KeyFiles, KekAdmins, DeliveryState };
 
     // The owner and DACL test, on an open handle, for `object`'s rights
     // (kFileWriteRights, kFolderRights or kDriveRootRights) under `scope`.
@@ -113,8 +128,21 @@ namespace hkdfguard {
     void CheckObjectTrust(HANDLE handle, KeyFileObject object, TrustScope scope, const std::string &what);
 
     // The folder-chain test ReadWrappedKeyFile applies to every folder above
-    // a key file (drive root included), under `scope`. Same exceptions.
+    // a key file (drive root included), under `scope`, after
+    // CheckKeyFileMedia. Same exceptions.
     void CheckFolderChainTrust(const hkdfguard_nofollow::FolderChain &chain, TrustScope scope);
+
+    // Refuses, with HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED), a walked
+    // path on removable or optical media (DRIVE_REMOVABLE, DRIVE_CDROM),
+    // asked of the walk's own handle on the drive root.
+    void CheckKeyFileMedia(const hkdfguard_nofollow::FolderChain &chain);
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test only: makes CheckKeyFileMedia, and ReadWrappedKeyFile's own
+    // media check, answer `removable` instead of asking the volume;
+    // std::nullopt restores the real check.
+    void SetTestRemovableMediaOverride(std::optional<bool> removable);
+#endif
 
     // Whether `sid` may own an object under `scope`.
     bool IsTrustedPrincipal(PSID sid, TrustScope scope);

@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <bcrypt.h> // BCryptHash - payload fingerprint for the wrap/unwrap events
 
+#include <algorithm> // std::min - the module path buffer (parenthesized: windows.h defines min)
 #include <atomic>
 #include <mutex>
 #include <string>
@@ -298,9 +299,41 @@ namespace hkdfguard {
             return sid;
         }
 
+        // A path as one double-quoted field: '"', control characters
+        // (C0, DEL, C1) and the Unicode line and paragraph separators are
+        // written as \xNN or \uNNNN, so no path - a caller's key-file path
+        // or this process's own - can end the field early, start a new line
+        // or forge the fields after it. A backslash is left as it is, so a
+        // path stays readable; it can't end the field either.
+        std::wstring QuotedPath(const std::wstring &path) {
+            static constexpr wchar_t kHex[] = L"0123456789abcdef";
+            std::wstring out = L"\"";
+            for (const wchar_t ch : path) {
+                const auto u = static_cast<uint32_t>(ch);
+                const bool escape = u < 0x20 || (u >= 0x7F && u <= 0x9F) || u == 0x2028 || u == 0x2029 || ch == L'"';
+                if (!escape) {
+                    out.push_back(ch);
+                } else if (u <= 0xFF) {
+                    out += L"\\x";
+                    out.push_back(kHex[(u >> 4) & 0x0F]);
+                    out.push_back(kHex[u & 0x0F]);
+                } else {
+                    out += L"\\u";
+                    for (int shift = 12; shift >= 0; shift -= 4) {
+                        out.push_back(kHex[(u >> shift) & 0x0F]);
+                    }
+                }
+            }
+            out.push_back(L'"');
+            return out;
+        }
+
+        // This process's executable, quoted, and its PID. The buffer grows
+        // to the longest path Windows allows, 32,767 characters.
         std::wstring ProcessDescription() {
+            constexpr size_t kMaxModulePath = 32768;
             std::wstring path(MAX_PATH, L'\0');
-            for (int attempt = 0; attempt < 4; ++attempt) {
+            while (true) {
                 DWORD written = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
                 if (written == 0) {
                     path = L"(unknown)";
@@ -308,9 +341,14 @@ namespace hkdfguard {
                 }
                 if (written < path.size()) {
                     path.resize(written);
+                    path = QuotedPath(path);
                     break;
                 }
-                path.assign(path.size() * 2, L'\0');
+                if (path.size() >= kMaxModulePath) {
+                    path = L"(unknown)";
+                    break;
+                }
+                path.assign((std::min)(path.size() * 2, kMaxModulePath), L'\0');
             }
             return path + L" (PID " + std::to_wstring(GetCurrentProcessId()) + L")";
         }
@@ -537,7 +575,7 @@ namespace hkdfguard {
             // An error, like 2002: not a failed operation but a finding that
             // needs an administrator's attention.
             Write(EVENTLOG_ERROR_TYPE, kEvtPlaintextKeyFile,
-                  L"hkdfguard_open_file refused '" + path + L"': " + CodeName(HKDFGUARD_ERR_FILE_PLAINTEXT_KEY) +
+                  L"hkdfguard_open_file refused " + QuotedPath(path) + L": " + CodeName(HKDFGUARD_ERR_FILE_PLAINTEXT_KEY) +
                   L" (" + std::to_wstring(HKDFGUARD_ERR_FILE_PLAINTEXT_KEY) + L") - the file holds what looks "
                   L"like an unwrapped DEK (" + std::to_wstring(HKDFGUARD_DEK_LEN) +
                   L" raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so it may be a plaintext key written to disk by "
@@ -613,7 +651,7 @@ namespace hkdfguard {
     }
 
     SessionSource KeyFileSource(const std::wstring &keyFile) {
-        return {false, L"key_file=\"" + keyFile + L"\""};
+        return {false, L"key_file=" + QuotedPath(keyFile)};
     }
 
     SessionSource PayloadSource(const uint8_t *payload, size_t payloadLen) {
@@ -763,13 +801,13 @@ namespace hkdfguard {
         try {
             if (code == HKDFGUARD_ERR_FILE_PLAINTEXT_KEY) {
                 Write(EVENTLOG_ERROR_TYPE, kEvtPlaintextKeyFile,
-                      std::wstring(OpName(op)) + L" refused '" + keyFile + L"': " + CodeName(code) + L" (" +
+                      std::wstring(OpName(op)) + L" refused " + QuotedPath(keyFile) + L": " + CodeName(code) + L" (" +
                       std::to_wstring(code) + L") - the file holds what looks like an unwrapped DEK, so it may be "
                       L"a plaintext key written to disk by mistake. None of its contents were used. Treat that key "
                       L"as exposed: find out how the file was written, remove it, and re-mint the DEK.");
             } else if (code == HKDFGUARD_ERR_FILE_UNTRUSTED || code == HKDFGUARD_ERR_FILE_MALFORMED) {
                 Write(EVENTLOG_WARNING_TYPE, kEvtIntegrityFailure,
-                      std::wstring(OpName(op)) + L" refused key file '" + keyFile + L"': " + CodeName(code) +
+                      std::wstring(OpName(op)) + L" refused key file " + QuotedPath(keyFile) + L": " + CodeName(code) +
                       L" (" + std::to_wstring(code) + L") - " +
                       (code == HKDFGUARD_ERR_FILE_UNTRUSTED
                            ? L"the file, or a folder above it, could be written or replaced by an account the "
@@ -823,7 +861,7 @@ namespace hkdfguard {
             std::wstring text = L"hkdfguard_rewrap_dek succeeded: DEK re-wrapped for service='" + Widen(service) +
                                 L"'";
             if (keyFile != nullptr) {
-                text += L" key_file=\"" + *keyFile + L"\"";
+                text += L" key_file=" + QuotedPath(*keyFile);
             }
             text += L" old_payload_sha256=" + Sha256Hex(oldPayload, oldPayloadLen) + L" payload_sha256=" +
                     Sha256Hex(payload, payloadLen) + L" old_kek_fingerprint=" +
