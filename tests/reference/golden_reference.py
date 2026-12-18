@@ -7,7 +7,9 @@ for the golden payload (section 29):
                  checked first against every vector in RFC 9380 Appendix J.1.1
   Z            - x(d * H(salt)), big-endian
   wrapping key - HKDF-SHA512(salt, Z, "hkdfguard-wrap-v1:" || u16le(len(service))
-                 || service || header || SHA-256(KEK X || Y)), first 32 bytes
+                 || service || header || SHA-256(KEK X || Y)), first 32 bytes,
+                 with the header's dek_created_at (u64 LE, after the salt) set
+                 to GOLDEN_DEK_CREATED_AT
 
 Run: python -I tests/reference/golden_reference.py
 """
@@ -140,6 +142,7 @@ GOLDEN_KEK_D = "9639379738995d1017b34a6398b444cf9cd0c82acb0dc0cd5d40c91b513f4e90
 GOLDEN_SALT = bytes([0x42]) * 32
 GOLDEN_SERVICE = b"hkdfguardwin.test.golden"
 PROVIDER_TYPE_SOFTWARE = 2
+GOLDEN_DEK_CREATED_AT = 1767225600  # 2026-01-01T00:00:00Z
 
 
 def main():
@@ -156,7 +159,8 @@ def main():
     z = mul(d, h)[0].to_bytes(32, "big")
 
     kek_raw = bytes.fromhex(GOLDEN_KEK_X + GOLDEN_KEK_Y)
-    header = bytes([0x01, PROVIDER_TYPE_SOFTWARE, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]) + GOLDEN_SALT
+    header = (bytes([0x01, PROVIDER_TYPE_SOFTWARE, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]) + GOLDEN_SALT
+              + GOLDEN_DEK_CREATED_AT.to_bytes(8, "little"))
     authenticated = header + hashlib.sha256(kek_raw).digest()
     info = (b"hkdfguard-wrap-v1:" + len(GOLDEN_SERVICE).to_bytes(2, "little") + GOLDEN_SERVICE
             + authenticated)

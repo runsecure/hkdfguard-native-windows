@@ -350,7 +350,7 @@ std::vector<uint8_t> SyntheticPayload() {
     Random(fp, sizeof(fp));
     std::vector<uint8_t> out(hkdfguard::kTotalLen);
     hkdfguard::SerializeWrappedDek(hkdfguard::kFormatVersion2, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId,
-                                   salt, nonce, ct, tag, fp, out.data());
+                                   salt, 1767225600, nonce, ct, tag, fp, out.data());
     return out;
 }
 
@@ -392,7 +392,7 @@ void CpuSection() {
 
     uint8_t header[hkdfguard::kHeaderLen];
     hkdfguard::SerializeWrappedDekHeader(hkdfguard::kFormatVersion2, hkdfguard::kProviderTypeSoftware,
-                                         hkdfguard::kCurrentKeyId, salt, header);
+                                         hkdfguard::kCurrentKeyId, salt, 1767225600, header);
     const std::string service = "hkdfguardwin.bench.cpu";
     Bench("SP 800-108 wrap block (WrapBlock)", n, [&] {
         return NoThrow([&] {
@@ -608,7 +608,7 @@ void AeadBaselineRows(int n) {
 
 void OpenFileSection(bool elevated) {
     Section("2. hkdfguard_open_file (developer security model)");
-    const std::string name = "open_file, 132-byte key file";
+    const std::string name = "open_file, 140-byte key file";
     if (!Selected(name)) return;
 
     // Elevated, the developer model is set for this section only; otherwise
@@ -929,6 +929,63 @@ void CompareWithBaseline(const std::string& row, const std::optional<Stats>& sta
     Note(text);
 }
 
+// hkdfguard_encrypt_wrapped / hkdfguard_decrypt_wrapped (spec section 16)
+// with the payload held in memory: the hot calls at 1 KiB, which hash and
+// compare the payload on every call where a key-file call compares its
+// path, and the first call after a release, which reveals the DEK again.
+void WrappedRows(const std::string& label, const std::string& service, const std::vector<uint8_t>& payload,
+                 int iterations, int reveals) {
+    const std::vector<uint8_t> aad = BenchAad();
+    const int plen = static_cast<int>(payload.size());
+    std::vector<uint8_t> plaintext(1024);
+    Random(plaintext.data(), plaintext.size());
+    const int cap = HKDFGUARD_AEAD_VALUE_LEN(1024) + 1;
+    for (const int algorithm : {HKDFGUARD_AEAD_AES_256_GCM, HKDFGUARD_AEAD_CHACHA20_POLY1305}) {
+        const std::string alg = AlgorithmName(algorithm);
+        if (!hkdfguard::aead::AlgorithmAvailable(algorithm)) {
+            SkipRow(Cat(label, " ", alg, ": CNG has no provider for it on this build"));
+            continue;
+        }
+        std::vector<char> value(static_cast<size_t>(cap));
+        std::vector<uint8_t> out(plaintext.size());
+        int value_len = cap;
+        int out_len = 1024;
+        int rc = hkdfguard_encrypt_wrapped(service.c_str(), payload.data(), plen, algorithm, aad.data(),
+                                           static_cast<int>(aad.size()), plaintext.data(), 1024, value.data(), &value_len);
+        if (rc == HKDFGUARD_OK) {
+            rc = hkdfguard_decrypt_wrapped(service.c_str(), payload.data(), plen, algorithm, aad.data(),
+                                           static_cast<int>(aad.size()), value.data(), value_len, out.data(), &out_len);
+        }
+        if (rc != HKDFGUARD_OK || out != plaintext) {
+            ++g_failures;
+            std::printf("  [fail] %s %s: the round trip returned %d; nothing measured\n", label.c_str(), alg.c_str(), rc);
+            continue;
+        }
+        const std::vector<char> sealed(value.begin(), value.begin() + value_len);
+        Bench(Cat(label, " encrypt, ", alg, ", 1 KiB"), iterations, [&] {
+            int len = cap;
+            return hkdfguard_encrypt_wrapped(service.c_str(), payload.data(), plen, algorithm, aad.data(),
+                                             static_cast<int>(aad.size()), plaintext.data(), 1024, value.data(),
+                                             &len) == HKDFGUARD_OK;
+        });
+        Bench(Cat(label, " decrypt, ", alg, ", 1 KiB"), iterations, [&] {
+            int len = 1024;
+            return hkdfguard_decrypt_wrapped(service.c_str(), payload.data(), plen, algorithm, aad.data(),
+                                             static_cast<int>(aad.size()), sealed.data(),
+                                             static_cast<int>(sealed.size()), out.data(), &len) == HKDFGUARD_OK;
+        });
+    }
+    std::vector<char> scratch(static_cast<size_t>(cap));
+    Bench(Cat(label, " release + first call (reveal), AES-256-GCM, 64 B"), reveals, [&] {
+        int len = cap;
+        return hkdfguard_wrapped_key_release(service.c_str(), payload.data(), plen) == HKDFGUARD_OK &&
+               hkdfguard_encrypt_wrapped(service.c_str(), payload.data(), plen, HKDFGUARD_AEAD_AES_256_GCM, aad.data(),
+                                         static_cast<int>(aad.size()), plaintext.data(), 64, scratch.data(),
+                                         &len) == HKDFGUARD_OK;
+    });
+    (void)hkdfguard_wrapped_key_release(service.c_str(), payload.data(), plen);
+}
+
 // Encrypt and decrypt with `path`'s session already open: what every call
 // after the first costs.
 void HotRows(const std::string& label, const std::string& service, const std::string& path, int iterations) {
@@ -1108,6 +1165,7 @@ void ElevatedAeadSection() {
             if (WriteFileBytes(hot, payload)) {
                 const int n = Opt().quick ? 5 : (Opt().iterations > 0 ? Opt().iterations : 2000);
                 HotRows("aead", c.service, Narrow(hot), n);
+                WrappedRows("aead wrapped", c.service, payload, n, Opt().quick ? 3 : 60);
                 hot_done = true;
             }
         }

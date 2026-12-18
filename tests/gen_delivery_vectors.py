@@ -135,8 +135,8 @@ def write_fuzz_seeds(v: dict) -> None:
         seeds[f"invalid_{e['name']}"] = b"\x00" + bytes.fromhex(e["envelope"])
     # A key file as the host writes it: the wrapped seed is opaque here.
     ek = bytes.fromhex(v["delivery_key"]["ek"])
-    wrapped = bytes([2, 2, 0, 0, 1, 0, 0, 0]) + bytes(164 - 8)
-    key_file = b"HKDK" + bytes([1, 1]) + struct.pack("<Q", 1797000000) + ek + struct.pack("<H", 164) + wrapped
+    wrapped = bytes([2, 2, 0, 0, 1, 0, 0, 0]) + bytes(172 - 8)
+    key_file = b"HKDK" + bytes([1, 1]) + struct.pack("<Q", 1797000000) + ek + struct.pack("<H", 172) + wrapped
     seeds["key_file"] = b"\x02" + key_file
     now = int(v["host"]["now"])
     entry = struct.pack("<Q", 1797000000) + bytes(range(16))

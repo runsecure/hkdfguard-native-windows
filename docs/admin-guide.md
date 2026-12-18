@@ -278,7 +278,9 @@ $dek = New-Object byte[] 32
     --dek-stdin --group App_1234 --force
 ```
 
-`--force` overwrites an existing key file. The wrapped file is always 132 bytes. The key
+`--force` overwrites an existing key file. The wrapped file is always 140 bytes, and records,
+authenticated, when its DEK was first wrapped (see [Payload age limits](#payload-age-limits)).
+The key
 file must be on a real local path. Symbolic links, junctions, SUBST drives, mapped network
 drives and hard-linked files are refused, and so are 8.3 short names such as `PROGRA~1`:
 spell every folder with its full name. Don't build the path from `%TEMP%` or another
@@ -411,10 +413,37 @@ any other key under the service's name: in the key store the `KeyStoragePolicy` 
 select, or of the other payload version. It never changes anything. It exits `0` when it
 got an answer and `1` when it couldn't tell, for example because access was denied.
 
+### Re-wrap key files under a new KEK
+
+`rewrap` moves a key file's DEK to the service's **current** KEK, with a new salt and
+nonce, without the DEK ever leaving the library. Use it to migrate DEKs before retiring a KEK,
+or after moving a service from the software key store to the TPM. Values encrypted under the
+DEK are unaffected, and the DEK keeps its age: the new file carries the original
+`dek_created_at`. It is not DEK rotation, which is a new DEK and re-encrypted data.
+
+```powershell
+& "C:\Program Files\HkdfGuard\v1\hkdfguard.exe" rewrap --key-file-path C:\HkdfGuardKeys\myapp\myapp.key --service-name myapp
+```
+
+It runs under the same rules as `wrap` (an elevated administrator or, under the production
+model, a member of a `DeployerGroups` group), reads the file with every check an
+application's read makes, and replaces it in one step in the same folder, readable by the
+same single account or group as before. It prints the old and new KEK fingerprints and the
+DEK's creation time. Applications using the file pick up the new bytes at their next session
+refresh and carry on with the same DEK. A file whose DEK is past `PayloadMaxAgeSeconds`
+can't be re-wrapped: mint a new DEK instead. Each re-wrap is logged as event **1016**.
+Re-wrapping under the KEK that already wraps the file changes nothing that matters.
+
+Applications that hold wrapped DEKs in memory or in their own storage re-wrap them with
+`hkdfguard_rewrap_dek` (see the README).
+
+### Retire a KEK
+
 **Retiring a KEK deletes it, and every DEK wrapped under it becomes permanently
-unrecoverable.** Retire a KEK only after every application has moved to a new, versioned
-service name (for example from `myapp` to `myapp.v2`) and no key file wrapped under the old
-name is still needed. From an elevated prompt:
+unrecoverable.** Retire a KEK only after every key file and stored payload wrapped under it
+has been re-wrapped under a newer KEK (above), or every application has moved to a new,
+versioned service name (for example from `myapp` to `myapp.v2`), and no payload wrapped
+under the old KEK is still needed. From an elevated prompt:
 
 ```powershell
 & "C:\Program Files\HkdfGuard\v1\hkdfguard.exe" retire --service-name myapp --fingerprint <recorded fingerprint>
@@ -729,6 +758,36 @@ Provisioning with the CLI makes two setup calls, so it takes about two seconds.
 reg add HKLM\Software\Policies\HkdfGuard /v SetupMinDelayMs /t REG_DWORD /d 1000 /f
 ```
 
+### Payload age limits
+
+Every wrapped DEK records, inside the authenticated part of the payload, when it was first
+wrapped (`dek_created_at`, from the machine's clock). Nothing can change it without the KEK,
+and re-wrapping keeps it, so it is the DEK's age. Two optional values bound that age, for
+key files, in-memory wrapped DEKs and `hkdfguard_unwrap_dek` alike:
+
+| Value | Range | Meaning |
+|---|---|---|
+| `PayloadEncryptMaxAgeSeconds` | 60-315360000 | A DEK older than this can no longer encrypt (`HKDFGUARD_ERR_KEY_ROTATION_REQUIRED`, -119); it still decrypts. Prompts rotation without making data unreadable. `hkdfguard_unwrap_dek` can't apply it. |
+| `PayloadMaxAgeSeconds` | 60-315360000 | A DEK older than this can't be used at all (`HKDFGUARD_ERR_PAYLOAD_EXPIRED`, -120): unwrap, opening a session, and every encrypt and decrypt on an open one, which is ended and wiped. |
+
+Both are REG_DWORD values, absent by default (no limit). `PayloadEncryptMaxAgeSeconds`
+above `PayloadMaxAgeSeconds`, or a value out of range, makes the policy invalid
+(`HKDFGUARD_ERR_POLICY_INVALID`, event 2004). While either is set, a payload dated more than
+300 seconds in the future is refused as expired. Open sessions apply the limits to the
+second; a policy change reaches them at their next refresh.
+
+```powershell
+# Stop encrypting with DEKs older than 30 days; refuse DEKs older than a year.
+reg add HKLM\Software\Policies\HkdfGuard /v PayloadEncryptMaxAgeSeconds /t REG_DWORD /d 2592000 /f
+reg add HKLM\Software\Policies\HkdfGuard /v PayloadMaxAgeSeconds /t REG_DWORD /d 31536000 /f
+```
+
+The time is only as right as the machine's clock when the DEK was wrapped, and a wrap whose
+clock reads before 2026-01-01 fails. It is an authenticated claim from the host, not a
+trusted timestamp. The limits bound how old a genuine payload can be; they don't stop an
+older copy of a key file being put back within them. Event 2014 records each DEK refused or
+ended by a limit, once per payload and limit per process.
+
 ## Encrypt and decrypt sessions
 
 `hkdfguard_encrypt` and `hkdfguard_decrypt` let an application encrypt and decrypt its own
@@ -774,6 +833,7 @@ is logged. The same applies to `SessionMaxRefreshFailures` `0` without
 | `SessionAllowFailOpen` | 0 | 0-1 | Must be `1` before `SessionMaxRefreshFailures` may be `0`. A fail-open session keeps its keys however many refreshes fail, so a revoked or deleted KEK doesn't stop it; each one is logged as event 1010. Use only where availability matters more than revocation. |
 | `SessionIdleSeconds` | 900 | 1-86400 | Seconds a session may go unused before its keys are wiped. |
 | `SessionMaxSessions` | 8 | 1-64 | Most sessions one process may hold. A session is one key file used by one identity (see [Impersonating services](#impersonating-services)). A first call past the limit fails with `HKDFGUARD_ERR_SESSION_LIMIT_REACHED`. Lowering it ends no open session. Raising it needs more locked memory: see below. |
+| `SessionMaxWrappedSessions` | 16 | 1-256 | Most wrapped-key sessions one process may hold: DEKs an application passes in memory to `hkdfguard_encrypt_wrapped` / `hkdfguard_decrypt_wrapped` rather than as a key file. Counted separately from `SessionMaxSessions`, so neither kind can use up the other's places. Each needs locked memory, as a key-file session does. |
 | `SessionRequireLockedMemory` | 1 | 0-1 | `1` refuses to open a session whose keys can't be locked into RAM (`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`). `0` opens it anyway, with keys that may be paged out, and logs event 1012 once per process. Prefer raising the working set to setting `0`. |
 | `SessionUseVbsEnclave` | 0 | 0-1 | Keep the keys in a VBS enclave. This release has no enclave support: `1` makes every session open fail with `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`, and event 2005 says why. It never silently falls back to ordinary memory. |
 
@@ -810,10 +870,11 @@ uses one separately) should raise its minimum and maximum working set, once, bef
 first encrypt or decrypt call, by:
 
 ```
-4 KiB + 28 KiB × SessionMaxSessions
+4 KiB + 28 KiB × (SessionMaxSessions + wrapped-key sessions it holds at once)
 ```
 
-That is 228 KiB for the default of 8, and 1,796 KiB for the ceiling of 64. Add room for
+That is 228 KiB for the default of 8 key files and no wrapped keys, and 1,796 KiB for the
+ceiling of 64. A wrapped-key session (one per in-memory DEK in use) locks the same 28 KiB. Add room for
 anything else the process locks. If it doesn't, the first call past what fits fails with
 `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`, and event 2005 says to raise the working set.
 
@@ -892,7 +953,7 @@ User field is the calling account.
 | 1000 | Information | A KEK was created. |
 | 1001 | Warning | A KEK was created in the software key store because the TPM couldn't be used under `PreferTpm`. It isn't hardware-protected. |
 | 1002 | Information | A DEK was wrapped. |
-| 1003 | Information | A DEK was unwrapped. Wrap and unwrap events record the payload version. |
+| 1003 | Information | A DEK was unwrapped. Wrap and unwrap events record the payload version and the DEK's `dek_created_at`. |
 | 1004 | Warning | A KEK was retired (deleted) with `hkdfguard.exe retire`. Every DEK wrapped under it is now unrecoverable. Names the service, key store, fingerprint and account. |
 | 1005 | Warning | A process read a key file under the **developer** security model, which trusts the caller's own key files. Logged once per process. **Investigate** on any production machine and remove `SecurityModel`. |
 | 2000 | Warning | Access denied: an unauthorized account used a KEK, or provisioning ran without elevation. |
@@ -903,7 +964,7 @@ User field is the calling account.
 | 2006 | Error | An application asked the library to read a key file that looks like an *unwrapped* key (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so it may be a plaintext key on disk. The event names the file; none of its contents are logged. **Investigate**, remove the file and re-mint that DEK. |
 | 2007 | Warning | An application made more than 10 setup calls (`create_kek` / `kek_exists`) in one process. These should run once at startup; it is probably calling them per request. Logged once per process. |
 | 2008 | Error | Payload version 2 is unavailable: the TPM can't be used for it, and the `KeyStoragePolicy` (or a TPM KEK or key file) rules out the software key store. Names the reason - the Platform Crypto Provider can't be opened, no TPM, or the TPM can't create the HMAC-SHA-256 key - and the fixes. See [ClassicalMode](#classicalmode). |
-| 1008 | Information | An [encrypt and decrypt session](#encrypt-and-decrypt-sessions) opened. Names the key file, KEK fingerprint, a SHA-256 of the key file, the session settings, and `memory_protection` (`0x13` expected). |
+| 1008 | Information | An [encrypt and decrypt session](#encrypt-and-decrypt-sessions) opened. Names the key file (or, for a DEK passed in memory, `key_source=payload`), `dek_created_at`, KEK fingerprint, a SHA-256 of the key file, the session settings, and `memory_protection` (`0x13` expected). |
 | 1009 | Information | A suspended session's refresh succeeded; calls work again. |
 | 1010 | Warning | A session opened fail-open (`SessionMaxRefreshFailures` 0): it keeps its keys even if its KEK is revoked. |
 | 1011 | Warning | A key has made 2^28 encryptions in one process. Plan to rotate the DEK: at 2^31 encryption with it stops in that process. |
@@ -916,6 +977,8 @@ User field is the calling account.
 | 1015 | Information | A DEK was wrapped from a signed envelope: names the envelope, signer and delivery key. Written instead of 1002. |
 | 2012 | Error or Warning | `wrap` refused an envelope; `reason` says why. Error (investigate) for an unpinned signer, a bad signature, a replay or a failed decryption; warning for expiry, wrong service and the like. |
 | 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK. |
+| 1016 | Information | A DEK was re-wrapped under the service's current KEK (`hkdfguard.exe rewrap` or `hkdfguard_rewrap_dek`): old and new payload SHA-256 and KEK fingerprints, key store, `dek_created_at`, and the key file when the CLI did it. |
+| 2014 | Warning | A DEK was refused or its session ended by a [payload age limit](#payload-age-limits): `limit=encrypt` or `limit=max`, `dek_created_at`, the key file or `payload_sha256`, and `future=true` for a payload dated ahead. Once per payload and limit per process. |
 
 Wrap and unwrap events include a SHA-256 of the wrapped payload, so each unwrap can be
 traced to the wrap that produced it. To compare against a key file:
@@ -928,13 +991,18 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='hkdfgua
 
 Any local user can write to the Application log, so treat these events as an operational
 aid, not tamper-proof evidence. Forward them to your SIEM for retention and alerting. Events
-2002, 2006, 2003, 2008, 2009, 2010, 2011, 2012, 1010, 1005, 1004 and 1001 are good candidates for
+2002, 2006, 2003, 2008, 2009, 2010, 2011, 2012, 2014, 1010, 1005, 1004 and 1001 are good candidates for
 alerts.
 
 ## Upgrade
 
 Install the newer MSI the same way as the first install. It removes the previous version
-first. Existing KEKs, key files, groups and policy settings aren't affected.
+first. Existing KEKs, groups and policy settings aren't affected.
+
+**0.9.4 changes the wrapped-key format.** Payloads now record when their DEK was created,
+and grow from 132 to 140 bytes. Key files written by earlier builds fail with
+`HKDFGUARD_ERR_FILE_TOO_SHORT` and must be wrapped again with `wrap` from the DEK's source
+(or a new DEK); `rewrap` can't read them. Pending delivery envelopes are unaffected.
 
 Applications that have the DLL loaded keep it locked. Stop those services before
 upgrading, or Windows Installer will ask to close them or schedule a restart. Installing an
@@ -1000,16 +1068,18 @@ produce them:
 | Code | Meaning | What to do |
 |---|---|---|
 | -39 `FILE_UNTRUSTED` | The key file's path is a link, passes through a junction or SUBST drive, uses an 8.3 short name (`PROGRA~1`), is on a network or deduplicated volume, or is a cloud placeholder. Or the file or a folder above it is owned by, or can be changed, deleted or renamed by, an account other than SYSTEM, Administrators, TrustedInstaller or the application's own. Or a folder above it, other than the drive root, lets such an account create files or folders in it - every folder under `C:\ProgramData` or `C:\Windows\Temp`, and a folder under `C:\` with its default permissions. | Configure the application with the full long path (if it comes from `%TEMP%` or another environment variable, expand it first), or move the file to a plain local folder. For an ownership or permissions refusal, move the file to a folder prepared with `icacls /inheritance:r` (or prepare its folder that way) and re-run `wrap` elevated. See [Where to keep key files](#where-to-keep-key-files). |
-| -38 `FILE_MALFORMED` | The file is 132 bytes but does not hold a valid wrapped key (corrupted, edited, or not a key file at all). | Re-run `wrap` to rewrite the file. |
+| -38 `FILE_MALFORMED` | The file is 140 bytes but does not hold a valid wrapped key (corrupted, edited, or not a key file at all). | Re-run `wrap` to rewrite the file. |
 | -37 `FILE_PLAINTEXT_KEY` | The file is 32 raw bytes, optionally followed by one line ending (LF or CRLF), or 32 bytes as hex or base64: probably an unwrapped key on disk. Event 2006 names it. | Treat the key as exposed. Find out how the file was written, remove it, and re-mint the DEK. |
-| -35 / -36 `FILE_TOO_SHORT` / `FILE_TOO_LONG` | The file isn't 132 bytes, so it isn't a wrapped key. | Check the application is pointed at the right file; re-run `wrap`. |
+| -35 / -36 `FILE_TOO_SHORT` / `FILE_TOO_LONG` | The file isn't 140 bytes, so it isn't a wrapped key. A 132-byte file was made by a build before 0.9.4, which didn't record `dek_created_at`. | Check the application is pointed at the right file; re-run `wrap`. |
 | -32 / -33 / -34 `FILE_NOT_FOUND` / `FILE_ACCESS_DENIED` / `FILE_IO` | The file is missing, the service account can't read it, or another process has it open for writing. | Check the path and the file's `--group` ACL, and that nothing is rewriting the file while the service starts. A single `FILE_IO` from encrypt or decrypt while a key file is being replaced is expected; see [Replacing a key file](#replacing-a-key-file). |
 | -112 `SESSION_SUSPENDED` | The key file's session stopped refreshing: event 2009 names the last failure, and the 2000-2005 events with `op=session_refresh` before it say why (KEK access revoked, key file removed or untrusted, key store or TPM failing, invalid policy). | Fix the cause; the next successful refresh resumes it (event 1009). |
-| -113 `SESSION_LIMIT_REACHED` | The process already holds `SessionMaxSessions` sessions: key files, counted once per identity that uses them. | Raise [`SessionMaxSessions`](#session-settings) and the process's working set, or use fewer key files or identities. |
+| -113 `SESSION_LIMIT_REACHED` | The process already holds `SessionMaxSessions` key-file sessions (counted once per identity that uses them), or `SessionMaxWrappedSessions` sessions of DEKs passed in memory. | Raise the matching value in [Session settings](#session-settings) and the process's working set, use fewer key files or identities, or have the application release wrapped DEKs it has finished with (`hkdfguard_wrapped_key_release`). |
 | -114 `ENCRYPTION_LIMIT_REACHED` | The DEK has made 2^31 encryptions in this process (event 2010). | Rotate the DEK: wrap a new one into the key file. Decryption of existing values still works meanwhile. |
 | -115 `ALGORITHM_UNSUPPORTED` | The application named ChaCha20-Poly1305 on a Windows build whose CNG lacks it (expected on Windows 10), or an unknown algorithm. | Run on Windows 11 or Server 2022 or later. |
 | -116 / -117 `CIPHERTEXT_MALFORMED` / `CIPHERTEXT_AUTH_FAILED` | A value isn't valid base64 of an encrypted value, or it fails authentication (event 2011): altered, or decrypted with the wrong key file, AAD or algorithm. | Check the value's source and the application's configuration, as for the CLI's messages above. |
 | -118 `MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked into RAM (event 2005), or `SessionUseVbsEnclave` is `1`. | Raise the process's working set ([Locked memory and the working set](#locked-memory-and-the-working-set)); remove `SessionUseVbsEnclave`. |
+| -119 `KEY_ROTATION_REQUIRED` | The DEK is older than [`PayloadEncryptMaxAgeSeconds`](#payload-age-limits) (event 2014, `limit=encrypt`). Encryption with it stops; decryption still works. | Rotate the DEK: wrap a new one into the key file (or have the application generate a new wrapped DEK). Keep the old one while values encrypted under it must still decrypt. |
+| -120 `PAYLOAD_EXPIRED` | The DEK is older than [`PayloadMaxAgeSeconds`](#payload-age-limits), or dated more than 5 minutes in the future while a limit is set (event 2014, `limit=max`, `future=true` for the latter). Nothing can use it. | Mint a new DEK and re-encrypt what needs keeping. For a future date, check the clock of the machine that wrapped it. Raising or removing the limit makes it usable again. |
 
 For security assumptions and known TPM vendor behavior, see
 [SecurityAssumptions.md](../SecurityAssumptions.md).

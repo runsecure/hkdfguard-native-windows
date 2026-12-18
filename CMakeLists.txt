@@ -121,6 +121,12 @@ add_library(hkdfguard SHARED
     src/aead_cache.cpp
     src/aead_refresh.cpp
     src/aead.cpp
+    # DEK age and re-wrapping (ADR-0005 decisions 11-12): the wall clock
+    # dek_created_at comes from, the age limits, and the re-wrap that
+    # hkdfguard.exe rewrap shares.
+    src/wall_clock.cpp
+    src/dek_age.cpp
+    src/rewrap.cpp
 )
 
 # Event log message table: mc.exe (Windows SDK) compiles

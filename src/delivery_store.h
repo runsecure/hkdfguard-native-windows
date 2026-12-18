@@ -125,6 +125,13 @@ namespace hkdfguard::delivery {
         hkdfguard_nofollow::Handle handle_; // the state directory itself
     };
 
+    // Renames the file open as `handle` to `name` in the folder open as
+    // `folder`, replacing an existing file when `replace` is set, through
+    // NtSetInformationFile(FileRenameInformation) with `folder` as
+    // RootDirectory: nothing is looked up by path. Returns the Win32 error.
+    // Shared with the CLI's `rewrap`.
+    DWORD RenameThroughHandle(HANDLE handle, HANDLE folder, const std::wstring &name, bool replace);
+
     // Removes a service's delivery files - both key files, its replay state
     // and its delivery lock - after its KEK was retired. Takes no lock.
     // Best effort: one sentence per file that could not be removed; a

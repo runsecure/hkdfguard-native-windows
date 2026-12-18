@@ -29,6 +29,8 @@
 #include "aead_refresh.h" // the manual refresher and injections
 #include "aead_session.h" // the test clock and counters
 #include "aead_vectors.h"
+#include "dek_age.h"    // ComputeDeadlines, EnforceMaxAge, TestResetAgeLimitNotes
+#include "wall_clock.h" // SetTestWallClock, FirstWrapTime
 #include "base64_strict.h"
 #include "event_log.h" // SetTestEventCapture, TestCapturedEvents
 #include "hkdf_errors.h"
@@ -1817,6 +1819,458 @@ private:
     bool ok_ = false;
 };
 
+// ---- Wrapped-key sessions and DEK age (ADR-0005; spec sections 16, 17) ----
+
+struct WrappedSealed {
+    int rc;
+    std::string value;
+};
+
+WrappedSealed EncryptWrapped(const char* service, const std::vector<uint8_t>& payload, int algorithm,
+                             const std::vector<uint8_t>& plaintext) {
+    std::vector<char> out(static_cast<size_t>(HKDFGUARD_AEAD_VALUE_LEN(static_cast<int>(plaintext.size()))) + 1);
+    int len = static_cast<int>(out.size());
+    static const uint8_t kNothing = 0;
+    const int rc = aead::EncryptWrappedImpl(service, payload.empty() ? nullptr : payload.data(),
+                                            static_cast<int>(payload.size()), algorithm, nullptr, 0,
+                                            plaintext.empty() ? &kNothing : plaintext.data(),
+                                            static_cast<int>(plaintext.size()), out.data(), &len);
+    WrappedSealed r{rc, {}};
+    if (rc == HKDFGUARD_OK) {
+        r.value.assign(out.data(), static_cast<size_t>(len));
+    }
+    return r;
+}
+
+int DecryptWrapped(const char* service, const std::vector<uint8_t>& payload, int algorithm, const std::string& value,
+                   std::vector<uint8_t>& plaintext) {
+    std::vector<uint8_t> out(value.size() + 16);
+    int len = static_cast<int>(out.size());
+    const int rc = aead::DecryptWrappedImpl(service, payload.data(), static_cast<int>(payload.size()), algorithm,
+                                            nullptr, 0, value.data(), static_cast<int>(value.size()), out.data(),
+                                            &len);
+    plaintext.clear();
+    if (rc == HKDFGUARD_OK) {
+        plaintext.assign(out.begin(), out.begin() + len);
+    }
+    return rc;
+}
+
+std::shared_ptr<aead::Session> FindPayloadSession(const std::vector<uint8_t>& payload) {
+    const std::string_view bytes(reinterpret_cast<const char*>(payload.data()), payload.size());
+    for (const std::shared_ptr<aead::Session>& s : aead::SessionCache::Snapshot()) {
+        if (s->kind == aead::SessionKind::Payload && s->path == bytes) {
+            return s;
+        }
+    }
+    return nullptr;
+}
+
+uint64_t DekCreatedAtOf(const std::vector<uint8_t>& payload) {
+    uint64_t created = 0;
+    for (size_t i = 0; i < hkdfguard::kDekCreatedAtLen && hkdfguard::kDekCreatedAtOffset + i < payload.size(); ++i) {
+        created |= uint64_t{payload[hkdfguard::kDekCreatedAtOffset + i]} << (8 * i);
+    }
+    return created;
+}
+
+// A well-formed version 2 payload that no KEK opens: for the checks made
+// before a provider is reached.
+std::vector<uint8_t> SyntheticPayload() {
+    std::vector<uint8_t> payload(hkdfguard::kTotalLen);
+    uint8_t salt[hkdfguard::kSaltLen] = {1}, nonce[hkdfguard::kNonceLen] = {2},
+            ct[hkdfguard::kCiphertextLen] = {3}, tag[hkdfguard::kTagLen] = {4}, fp[hkdfguard::kFingerprintLen] = {5};
+    hkdfguard::SerializeWrappedDek(hkdfguard::kFormatVersion2, hkdfguard::kProviderTypeSoftware,
+                                   hkdfguard::kCurrentKeyId, salt, hkdfguard::kWallClockFloor, nonce, ct, tag, fp,
+                                   payload.data());
+    return payload;
+}
+
+void WrappedArgumentChecks() {
+    Flush();
+    const std::vector<uint8_t> pt = Bytes("seventeen bytes!!");
+    const std::vector<uint8_t> payload = SyntheticPayload();
+    const std::vector<uint8_t> before(payload.begin(), payload.end()); // a snapshot to compare with
+    auto enc = [&](const uint8_t* p, int p_len, char* out, int* out_len) {
+        return aead::EncryptWrappedImpl(kArgService, p, p_len, 1, nullptr, 0, pt.data(), static_cast<int>(pt.size()),
+                                        out, out_len);
+    };
+    std::vector<char> out(200, '\x5A');
+    int len = static_cast<int>(out.size());
+    Check(enc(nullptr, 140, out.data(), &len) == HKDFGUARD_ERR_INVALID_ARGUMENT,
+          "wrapped: a NULL payload is INVALID_ARGUMENT");
+    len = static_cast<int>(out.size());
+    Check(enc(payload.data(), 0, out.data(), &len) == HKDFGUARD_ERR_INVALID_ARGUMENT,
+          "wrapped: payload_len 0 is INVALID_ARGUMENT");
+    len = static_cast<int>(out.size());
+    Check(enc(payload.data(), HKDFGUARD_WRAPPED_MAX_LEN + 1, out.data(), &len) == HKDFGUARD_ERR_PAYLOAD_MALFORMED,
+          "wrapped: payload_len HKDFGUARD_WRAPPED_MAX_LEN + 1 is PAYLOAD_MALFORMED before any of it is read");
+
+    // `out` overlapping the payload: refused, nothing written.
+    std::vector<uint8_t> shared(400, 0xA5);
+    std::memcpy(shared.data(), payload.data(), payload.size());
+    const std::vector<uint8_t> shared_before = shared;
+    len = 200;
+    Check(enc(shared.data(), static_cast<int>(payload.size()), reinterpret_cast<char*>(shared.data()) + 64, &len) ==
+                  HKDFGUARD_ERR_INVALID_ARGUMENT &&
+              shared == shared_before,
+          "wrapped: `out` overlapping the payload is INVALID_ARGUMENT with nothing written");
+
+    // A size probe opens no session and reaches no provider.
+    const uint64_t reveals = aead::TestReveals();
+    len = 0;
+    Check(enc(payload.data(), static_cast<int>(payload.size()), nullptr, &len) == HKDFGUARD_ERR_BUFFER_TOO_SMALL &&
+              len == HKDFGUARD_AEAD_VALUE_LEN(static_cast<int>(pt.size())) + 1 && aead::TestReveals() == reveals &&
+              OpenSessions() == 0,
+          "wrapped: a size probe answers with the size and opens no session");
+
+    // Structural failures: nothing cached, no reveal.
+    std::vector<uint8_t> truncated(payload.begin(), payload.end() - 1);
+    std::vector<uint8_t> unknown = payload;
+    unknown[0] = 9;
+    const WrappedSealed short_rc = EncryptWrapped(kArgService, truncated, 1, pt);
+    const WrappedSealed version_rc = EncryptWrapped(kArgService, unknown, 1, pt);
+    Check(short_rc.rc == HKDFGUARD_ERR_PAYLOAD_MALFORMED && version_rc.rc == HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED &&
+              aead::TestReveals() == reveals && OpenSessions() == 0,
+          "wrapped: a truncated payload is PAYLOAD_MALFORMED and an unknown version PAYLOAD_UNSUPPORTED, before "
+          "any provider, caching nothing" + Code(short_rc.rc) + Code(version_rc.rc));
+    std::vector<uint8_t> plain;
+    Check(DecryptWrapped(kArgService, payload, 1, "not base64!", plain) == HKDFGUARD_ERR_CIPHERTEXT_MALFORMED &&
+              OpenSessions() == 0,
+          "wrapped: a malformed value is refused before any session opens");
+    Check(payload == before, "wrapped: the caller's payload is never modified");
+
+    // Release.
+    Check(hkdfguard_wrapped_key_release(kArgService, nullptr, 140) == HKDFGUARD_ERR_INVALID_ARGUMENT &&
+              hkdfguard_wrapped_key_release(kArgService, payload.data(), 0) == HKDFGUARD_ERR_INVALID_ARGUMENT,
+          "release: a NULL payload or payload_len 0 is INVALID_ARGUMENT");
+    Check(aead::WrappedKeyReleaseImpl("bad service!", payload.data(), 140) == HKDFGUARD_ERR_INVALID_SERVICE_NAME,
+          "release: an invalid service is INVALID_SERVICE_NAME");
+    Check(aead::WrappedKeyReleaseImpl(kArgService, payload.data(), HKDFGUARD_WRAPPED_MAX_LEN + 1) ==
+              HKDFGUARD_ERR_PAYLOAD_MALFORMED,
+          "release: payload_len above HKDFGUARD_WRAPPED_MAX_LEN is PAYLOAD_MALFORMED");
+    Check(aead::WrappedKeyReleaseImpl(kArgService, payload.data(), 140) == HKDFGUARD_OK &&
+              aead::WrappedKeyReleaseImpl(kArgService, payload.data(), 140) == HKDFGUARD_OK,
+          "release: releasing a payload never used, twice, is OK");
+
+    // An unusable age policy fails the open (spec 17.3), before the parse.
+    hkdfguard::PayloadAgePolicy bad;
+    bad.encrypt_max_age_seconds = 600;
+    bad.max_age_seconds = 300;
+    hkdfguard::SetTestPayloadAgePolicyOverride(bad);
+    Check(EncryptWrapped(kArgService, truncated, 1, pt).rc == HKDFGUARD_ERR_POLICY_INVALID,
+          "wrapped: an age policy with the encrypt limit above the other is POLICY_INVALID at open");
+    hkdfguard::SetTestPayloadAgePolicyOverride(std::nullopt);
+}
+
+void AgePolicyChecks() {
+    using hkdfguard::PayloadAgePolicy;
+    using hkdfguard::PayloadAgePolicyValid;
+    PayloadAgePolicy p;
+    Check(PayloadAgePolicyValid(p), "age policy: no limits is valid (the default)");
+    for (const uint32_t v : {59u, 315360001u}) {
+        p = {};
+        p.max_age_seconds = v;
+        Check(!PayloadAgePolicyValid(p), "age policy: PayloadMaxAgeSeconds " + std::to_string(v) + " is invalid");
+        p = {};
+        p.encrypt_max_age_seconds = v;
+        Check(!PayloadAgePolicyValid(p),
+              "age policy: PayloadEncryptMaxAgeSeconds " + std::to_string(v) + " is invalid");
+    }
+    p = {};
+    p.encrypt_max_age_seconds = 60;
+    p.max_age_seconds = 315360000;
+    Check(PayloadAgePolicyValid(p), "age policy: 60 and 315360000 are in range");
+    p.encrypt_max_age_seconds = 120;
+    p.max_age_seconds = 60;
+    Check(!PayloadAgePolicyValid(p), "age policy: the encrypt limit above the other is invalid");
+
+    // Deadlines and enforcement, on the wall clock.
+    const uint64_t created = 1'800'000'000;
+    p = {};
+    p.encrypt_max_age_seconds = 60;
+    p.max_age_seconds = 120;
+    const hkdfguard::DekDeadlines d = hkdfguard::ComputeDeadlines(p, created);
+    Check(d.encrypt == created + 60 && d.use == created + 120, "age: deadlines are created + each limit");
+    Check(hkdfguard::ComputeDeadlines({}, created).use == hkdfguard::kNoDeadline,
+          "age: no limit, no deadline");
+
+    hkdfguard::TestResetAgeLimitNotes();
+    (void)TakeEvents();
+    const std::vector<uint8_t> payload = SyntheticPayload();
+    const hkdfguard::AgeSubject subject{hkdfguard::AuditOp::Unwrap, "hkdfguardwin.test.age", payload.data(),
+                                        payload.size(), {}};
+    auto code = [&](const PayloadAgePolicy& policy, uint64_t now) {
+        try {
+            hkdfguard::EnforceMaxAge(policy, created, now, subject);
+            return HKDFGUARD_OK;
+        } catch (const hkdfguard::HkdfGuardError& e) {
+            return e.code();
+        }
+    };
+    Check(code(p, created + 120) == HKDFGUARD_OK, "age: exactly at PayloadMaxAgeSeconds is allowed");
+    Check(code(p, created + 121) == HKDFGUARD_ERR_PAYLOAD_EXPIRED, "age: one second past is PAYLOAD_EXPIRED");
+    Check(code(p, created + 1000) == HKDFGUARD_ERR_PAYLOAD_EXPIRED, "age: still expired later");
+    std::vector<CapturedEvent> events = WithId(TakeEvents(), 2014);
+    Check(events.size() == 1 && Field(events[0].text, L"limit") == L"max" &&
+              Field(events[0].text, L"dek_created_at") == std::to_wstring(created) &&
+              Field(events[0].text, L"payload_sha256").size() == 64,
+          "age: event 2014 once per payload and limit, with limit=max, dek_created_at and payload_sha256");
+    Check(code(p, created - 300) == HKDFGUARD_OK, "age: 300 seconds in the future is tolerated");
+    Check(code(p, created - 301) == HKDFGUARD_ERR_PAYLOAD_EXPIRED,
+          "age: 301 seconds in the future is refused while a limit is set");
+    Check(code({}, created - 100000) == HKDFGUARD_OK, "age: with no limit set, a future date is never checked");
+    PayloadAgePolicy encrypt_only;
+    encrypt_only.encrypt_max_age_seconds = 60;
+    Check(code(encrypt_only, created + 100000) == HKDFGUARD_OK,
+          "age: the encrypt limit alone never refuses unwrap, re-wrap or decrypt");
+
+    // The first-wrap clock.
+    hkdfguard::SetTestWallClock(hkdfguard::kWallClockFloor - 1);
+    bool refused = false;
+    try {
+        (void)hkdfguard::FirstWrapTime();
+    } catch (const hkdfguard::HkdfGuardError& e) {
+        refused = e.code() == HKDFGUARD_ERR_INTERNAL_ERROR;
+    }
+    Check(refused, "clock: a wall clock before 2026-01-01 fails a first wrap with INTERNAL_ERROR");
+    hkdfguard::SetTestWallClock(hkdfguard::kWallClockFloor);
+    Check(hkdfguard::FirstWrapTime() == hkdfguard::kWallClockFloor, "clock: a first wrap stamps the clock's time");
+    hkdfguard::SetTestWallClock(std::nullopt);
+    Check(hkdfguard::WallClockNow() > hkdfguard::kWallClockFloor, "clock: the real wall clock is after 2026-01-01");
+}
+
+void WrappedSessionChecks(const Fixture& f) {
+    Flush();
+    (void)TakeEvents();
+    const std::vector<uint8_t> pt = Bytes(kSecretPlaintext);
+    const std::vector<uint8_t> payload = Fixture::Wrap(kService, f.dek);
+    Check(payload.size() == HKDFGUARD_WRAPPED_MAX_LEN, "wrapped: test setup: a 140-byte payload");
+
+    // Round trips, both algorithms, and across to a key file of the same DEK.
+    for (const int algorithm : {HKDFGUARD_AEAD_AES_256_GCM, HKDFGUARD_AEAD_CHACHA20_POLY1305}) {
+        const WrappedSealed sealed = EncryptWrapped(kService, payload, algorithm, pt);
+        std::vector<uint8_t> opened;
+        Check(sealed.rc == HKDFGUARD_OK && DecryptWrapped(kService, payload, algorithm, sealed.value, opened) ==
+                                               HKDFGUARD_OK &&
+                  opened == pt,
+              "wrapped: algorithm " + std::to_string(algorithm) + " round-trips" + Code(sealed.rc));
+        const Opened via_file = DecryptVia(false, kService, f.Path(L"main.key"), algorithm, {}, sealed.value);
+        Check(via_file.rc == HKDFGUARD_OK && via_file.plaintext == pt,
+              "wrapped: a value made with the payload decrypts with a key file of the same DEK");
+        const Sealed by_file = EncryptVia(false, kService, f.Path(L"main.key"), algorithm, {}, pt);
+        Check(by_file.rc == HKDFGUARD_OK &&
+                  DecryptWrapped(kService, payload, algorithm, by_file.value, opened) == HKDFGUARD_OK && opened == pt,
+              "wrapped: a key file's value decrypts with the payload");
+    }
+    std::vector<CapturedEvent> events = WithId(TakeEvents(), 1008);
+    const auto opened_by_payload = std::ranges::count_if(
+        events, [](const CapturedEvent& e) { return Contains(e.text, L" key_source=payload "); });
+    Check(opened_by_payload == 1, "wrapped: one 1008 for the payload's session, with key_source=payload");
+    for (const CapturedEvent& e : events) {
+        if (Contains(e.text, L"key_source=payload")) {
+            Check(!Contains(e.text, L"key_file=") && Field(e.text, L"payload_sha256").size() == 64 &&
+                      Field(e.text, L"dek_created_at") == std::to_wstring(DekCreatedAtOf(payload)) &&
+                      Contains(e.text, L"hkdfguard_encrypt_wrapped"),
+                  "wrapped: 1008 names payload_sha256 and dek_created_at, no key_file, op=hkdfguard_encrypt_wrapped");
+        }
+    }
+
+    // Identity by bytes: a copy finds the session; one byte off is another.
+    const uint64_t reveals = aead::TestReveals();
+    const uint64_t reads = aead::TestKeyFileReads();
+    const std::vector<uint8_t> copy(payload.begin(), payload.end()); // the same bytes in another buffer
+    Check(EncryptWrapped(kService, copy, 1, pt).rc == HKDFGUARD_OK && aead::TestReveals() == reveals,
+          "wrapped: a copy of the payload in another buffer finds the same session");
+    std::vector<uint8_t> flipped = payload;
+    flipped[hkdfguard::kTagOffset] ^= 0x01;
+    const WrappedSealed tampered = EncryptWrapped(kService, flipped, 1, pt);
+    Check(tampered.rc == HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED && FindPayloadSession(flipped) == nullptr,
+          "wrapped: a payload one byte off opens separately, fails PAYLOAD_AUTH_FAILED, caches nothing" +
+              Code(tampered.rc));
+    std::vector<uint8_t> dated = payload;
+    dated[hkdfguard::kDekCreatedAtOffset] ^= 0x01;
+    Check(EncryptWrapped(kService, dated, 1, pt).rc == HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED,
+          "wrapped: a changed dek_created_at fails authentication");
+    Check(EncryptWrapped(kRevokeService, payload, 1, pt).rc != HKDFGUARD_OK,
+          "wrapped: the payload under another service doesn't open");
+
+    // Two payloads of one DEK are two sessions sharing the DEK's budget.
+    const std::vector<uint8_t> second = Fixture::Wrap(kService, f.dek);
+    Check(EncryptWrapped(kService, second, 1, pt).rc == HKDFGUARD_OK, "wrapped: a second payload of the DEK opens");
+    const auto s1 = FindPayloadSession(payload);
+    const auto s2 = FindPayloadSession(second);
+    const auto sf = FindSession(f.Path(L"main.key"));
+    Check(s1 && s2 && s1 != s2 && s1->budgets[0] == s2->budgets[0] && sf && sf->budgets[0] == s1->budgets[0],
+          "wrapped: two payloads of one DEK, and its key file, are separate sessions sharing one budget");
+
+    // Refresh re-reveals the stored payload, reading no file.
+    const uint64_t reads_before = aead::TestKeyFileReads();
+    const uint64_t reveals_before = aead::TestReveals();
+    (void)EncryptVia(false, kService, f.Path(L"main.key"), 1, {}, pt); // keep the key-file session's idle clock
+    aead::SetTestRefreshInjection(aead::RefreshInjection::None);
+    Tick(uint64_t{BasePolicy().refresh_seconds} * 1000 + 1000);
+    Check(aead::TestReveals() > reveals_before && aead::TestKeyFileReads() - reads_before <= 1 &&
+              FindPayloadSession(payload) != nullptr,
+          "wrapped: a refresh re-reveals the stored payload without reading a file");
+    (void)reads;
+
+    // Release.
+    Check(hkdfguard::aead::WrappedKeyReleaseImpl(kService, payload.data(), static_cast<int>(payload.size())) ==
+                  HKDFGUARD_OK &&
+              FindPayloadSession(payload) == nullptr && s1 && Probe(*s1).active_zero &&
+              s1->state == aead::SessionState::Ended,
+          "release: ends the session, its keys wiped");
+    const uint64_t r0 = aead::TestReveals();
+    (void)TakeEvents();
+    Check(EncryptWrapped(kService, payload, 1, pt).rc == HKDFGUARD_OK && aead::TestReveals() == r0 + 1 &&
+              WithId(TakeEvents(), 1008).size() == 1,
+          "release: the next call opens anew, with a new reveal and a new 1008");
+
+    // Limits, counted per kind.
+    Flush();
+    SessionPolicy p = BasePolicy();
+    p.max_wrapped_sessions = 2;
+    p.max_sessions = 1;
+    SetPolicy(p);
+    const std::vector<uint8_t> third = Fixture::Wrap(kService, f.dek);
+    Check(EncryptWrapped(kService, payload, 1, pt).rc == HKDFGUARD_OK &&
+              EncryptWrapped(kService, second, 1, pt).rc == HKDFGUARD_OK &&
+              EncryptVia(false, kService, f.Path(L"main.key"), 1, {}, pt).rc == HKDFGUARD_OK,
+          "limits: max_wrapped_sessions payloads and max_sessions key files open side by side");
+    const WrappedSealed over = EncryptWrapped(kService, third, 1, pt);
+    Check(over.rc == HKDFGUARD_ERR_SESSION_LIMIT_REACHED,
+          "limits: max_wrapped_sessions + 1 payloads is SESSION_LIMIT_REACHED" + Code(over.rc));
+    Check(aead::WrappedKeyReleaseImpl(kService, second.data(), static_cast<int>(second.size())) == HKDFGUARD_OK &&
+              EncryptWrapped(kService, third, 1, pt).rc == HKDFGUARD_OK,
+          "limits: a release frees a place");
+    SetPolicy(BasePolicy());
+    Flush();
+}
+
+void AgeLimitChecks(const Fixture& f) {
+    Flush();
+    hkdfguard::TestResetAgeLimitNotes();
+    (void)TakeEvents();
+    const std::vector<uint8_t> pt = Bytes(kSecretPlaintext);
+    const std::vector<uint8_t> payload = Fixture::Wrap(kService, f.dek);
+    const uint64_t created = DekCreatedAtOf(payload);
+    const uint64_t now = hkdfguard::WallClockNow();
+    Check(created + 5 >= now && created <= now + 5, "age: a first wrap stamps the wall clock");
+    // A key file holding the same payload, so both kinds of session see one age.
+    Check(WriteBytes(f.File(L"age.key"), payload), "age: test setup: age.key");
+    const std::string age_key = f.Path(L"age.key");
+
+    hkdfguard::PayloadAgePolicy policy;
+    policy.encrypt_max_age_seconds = 60;
+    policy.max_age_seconds = 120;
+    hkdfguard::SetTestPayloadAgePolicyOverride(policy);
+    hkdfguard::SetTestWallClock(created + 60);
+    const WrappedSealed early = EncryptWrapped(kService, payload, 1, pt);
+    Check(early.rc == HKDFGUARD_OK, "age: encrypt succeeds at PayloadEncryptMaxAgeSeconds" + Code(early.rc));
+    Check(EncryptVia(false, kService, age_key, 1, {}, pt).rc == HKDFGUARD_OK,
+          "age: test setup: the key file's session opens");
+    hkdfguard::SetTestWallClock(created + 61);
+    const WrappedSealed late = EncryptWrapped(kService, payload, 1, pt);
+    std::vector<uint8_t> opened;
+    Check(late.rc == HKDFGUARD_ERR_KEY_ROTATION_REQUIRED &&
+              DecryptWrapped(kService, payload, 1, early.value, opened) == HKDFGUARD_OK && opened == pt,
+          "age: one second later encrypt is KEY_ROTATION_REQUIRED, and decrypt still works" + Code(late.rc));
+    Check(EncryptVia(false, kService, age_key, 1, {}, pt).rc == HKDFGUARD_ERR_KEY_ROTATION_REQUIRED,
+          "age: the same for a key-file session");
+    (void)EncryptWrapped(kService, payload, 1, pt);
+    std::vector<CapturedEvent> events = WithId(TakeEvents(), 2014);
+    const auto encrypt_notes = std::ranges::count_if(
+        events, [](const CapturedEvent& e) { return Field(e.text, L"limit") == L"encrypt"; });
+    Check(encrypt_notes == 1,
+          "age: 2014 limit=encrypt once per payload and limit, whichever kind of session met it");
+
+    // Past the max: the call ends the session, and the reopen fails.
+    const auto session = FindPayloadSession(payload);
+    hkdfguard::SetTestWallClock(created + 121);
+    Check(DecryptWrapped(kService, payload, 1, early.value, opened) == HKDFGUARD_ERR_PAYLOAD_EXPIRED &&
+              FindPayloadSession(payload) == nullptr && session && Probe(*session).active_zero,
+          "age: past PayloadMaxAgeSeconds decrypt is PAYLOAD_EXPIRED and the session is ended, its keys wiped");
+    const uint64_t reveals = aead::TestReveals();
+    Check(EncryptWrapped(kService, payload, 1, pt).rc == HKDFGUARD_ERR_PAYLOAD_EXPIRED &&
+              aead::TestReveals() == reveals + 1 && FindPayloadSession(payload) == nullptr,
+          "age: the next call's open fails PAYLOAD_EXPIRED after the reveal, caching nothing");
+    Check(DecryptVia(false, kService, age_key, 1, {}, early.value).rc == HKDFGUARD_ERR_PAYLOAD_EXPIRED,
+          "age: the same for a key-file session");
+
+    // Future-dated: refused with a limit set, accepted without.
+    Flush();
+    hkdfguard::SetTestWallClock(created - 301);
+    Check(EncryptWrapped(kService, payload, 1, pt).rc == HKDFGUARD_ERR_PAYLOAD_EXPIRED,
+          "age: a payload dated 301 seconds ahead is refused while a limit is set");
+    hkdfguard::SetTestPayloadAgePolicyOverride(hkdfguard::PayloadAgePolicy{});
+    Check(EncryptWrapped(kService, payload, 1, pt).rc == HKDFGUARD_OK,
+          "age: and accepted with no limit set");
+
+    // A refresh past the max ends the session instead of counting a failure.
+    Flush();
+    hkdfguard::SetTestWallClock(created);
+    hkdfguard::SetTestPayloadAgePolicyOverride(policy);
+    Check(EncryptWrapped(kService, payload, 1, pt).rc == HKDFGUARD_OK, "age: test setup: a fresh session");
+    hkdfguard::SetTestWallClock(created + 500);
+    Tick(uint64_t{BasePolicy().refresh_seconds} * 1000 + 1000);
+    Check(FindPayloadSession(payload) == nullptr, "age: a refresh past PayloadMaxAgeSeconds ends the session");
+
+    hkdfguard::SetTestWallClock(std::nullopt);
+    hkdfguard::SetTestPayloadAgePolicyOverride(std::nullopt);
+    Flush();
+}
+
+void RewrapChecks(const Fixture& f) {
+    const std::vector<uint8_t> payload = Fixture::Wrap(kService, f.dek);
+    std::vector<uint8_t> out(HKDFGUARD_WRAPPED_MAX_LEN + 8, 0xA5);
+    int len = 0;
+    Check(hkdfguard_rewrap_dek(kService, payload.data(), static_cast<int>(payload.size()), nullptr, &len) ==
+                  HKDFGUARD_ERR_BUFFER_TOO_SMALL &&
+              len == HKDFGUARD_WRAPPED_MAX_LEN,
+          "rewrap: a size probe gets HKDFGUARD_WRAPPED_MAX_LEN");
+    len = static_cast<int>(out.size());
+    const int rc = hkdfguard_rewrap_dek(kService, payload.data(), static_cast<int>(payload.size()), out.data(), &len);
+    Check(rc == HKDFGUARD_OK && len == HKDFGUARD_WRAPPED_MAX_LEN, "rewrap: succeeds" + Code(rc));
+    out.resize(static_cast<size_t>(len));
+    Check(DekCreatedAtOf(out) == DekCreatedAtOf(payload), "rewrap: dek_created_at is kept");
+    Check(!std::equal(payload.begin() + hkdfguard::kSaltOffset, payload.begin() + hkdfguard::kDekCreatedAtOffset,
+                      out.begin() + hkdfguard::kSaltOffset) &&
+              !std::equal(payload.begin() + hkdfguard::kNonceOffset, payload.begin() + hkdfguard::kFingerprintOffset,
+                          out.begin() + hkdfguard::kNonceOffset),
+          "rewrap: the salt, nonce, ciphertext and tag are new");
+    std::vector<uint8_t> dek(HKDFGUARD_DEK_LEN);
+    int dek_len = HKDFGUARD_DEK_LEN;
+    Check(hkdfguard_unwrap_dek(kService, out.data(), len, dek.data(), &dek_len) == HKDFGUARD_OK && dek == f.dek,
+          "rewrap: the new payload unwraps to the same DEK");
+    SecureZeroMemory(dek.data(), dek.size());
+
+    // Check order and zeroing.
+    std::vector<uint8_t> shared(400, 0);
+    std::memcpy(shared.data(), payload.data(), payload.size());
+    len = 200;
+    Check(hkdfguard_rewrap_dek(kService, shared.data(), static_cast<int>(payload.size()), shared.data() + 10, &len) ==
+              HKDFGUARD_ERR_INVALID_ARGUMENT,
+          "rewrap: `out` overlapping the payload is INVALID_ARGUMENT");
+    len = static_cast<int>(out.size());
+    Check(hkdfguard_rewrap_dek("bad service!", payload.data(), 140, out.data(), &len) ==
+              HKDFGUARD_ERR_INVALID_SERVICE_NAME,
+          "rewrap: an invalid service is INVALID_SERVICE_NAME");
+    std::vector<uint8_t> junk = payload;
+    junk[hkdfguard::kTagOffset] ^= 1;
+    std::vector<uint8_t> target(200, 0xA5);
+    len = static_cast<int>(target.size());
+    Check(hkdfguard_rewrap_dek(kService, junk.data(), static_cast<int>(junk.size()), target.data(), &len) ==
+                  HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED &&
+              std::ranges::all_of(target, [](uint8_t b) { return b == 0; }),
+          "rewrap: a tampered payload is PAYLOAD_AUTH_FAILED, with `out` zeroed across its capacity");
+    std::ranges::fill(target, uint8_t{0xA5});
+    len = static_cast<int>(target.size());
+    Check(hkdfguard_rewrap_dek(kService, payload.data(), 139, target.data(), &len) == HKDFGUARD_ERR_PAYLOAD_MALFORMED &&
+              std::ranges::all_of(target, [](uint8_t b) { return b == 0; }),
+          "rewrap: a truncated payload is PAYLOAD_MALFORMED, `out` zeroed");
+}
+
 void ElevatedChecks() {
     ScopedMachinePolicyDword classical(L"ClassicalMode", 0);
     ScopedMachinePolicyDword storage(L"KeyStoragePolicy", 2);
@@ -1853,6 +2307,9 @@ void ElevatedChecks() {
     Guarded("refresh", [&] { RefreshChecks(f); });
     Guarded("revocation", [&] { RevocationChecks(f); });
     Guarded("memory protection", [&] { MemoryProtectionChecks(f); });
+    Guarded("wrapped-key sessions", [&] { WrappedSessionChecks(f); });
+    Guarded("DEK age limits", [&] { AgeLimitChecks(f); });
+    Guarded("rewrap", [&] { RewrapChecks(f); });
     Guarded("concurrency", [&] {
         const ScopedWorkingSet room(64);
         Check(room.ok(), "concurrency: test setup: raise this process's minimum working set (the host's part, "
@@ -1895,11 +2352,14 @@ int wmain(int argc, wchar_t** argv) try { // NOLINT(misc-use-internal-linkage): 
     Guarded("arguments", ArgumentChecks);
     Guarded("failing opens", FailingOpenChecks);
     Guarded("key file errors", KeyFileErrorChecks);
+    Guarded("wrapped-key arguments", WrappedArgumentChecks);
+    Guarded("DEK age policy", AgePolicyChecks);
     if (IsElevated()) {
         Guarded("sessions", ElevatedChecks);
     } else {
         Skip("sessions end to end: round trips, nonces, caching, identity, unloading, key file identity, limits, "
-             "idle eviction, budgets, refresh, revocation, memory protection, concurrency, the audit sweep (needs "
+             "idle eviction, budgets, refresh, revocation, memory protection, concurrency, the audit sweep, wrapped-key "
+             "sessions, DEK age limits, rewrap (needs "
              "elevation to create a KEK)");
     }
     hkdfguard::SetTestEventCapture(false);

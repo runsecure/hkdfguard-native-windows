@@ -231,13 +231,16 @@ namespace hkdfguard {
         uint32_t max_refresh_failures = 3;    // SessionMaxRefreshFailures, 0..100 (F; 0 = fail open)
         bool allow_fail_open = false;         // SessionAllowFailOpen, 0/1
         uint32_t idle_seconds = 900;          // SessionIdleSeconds, 1..86400 (I)
-        uint32_t max_sessions = 8;            // SessionMaxSessions, 1..64
+        uint32_t max_sessions = 8;            // SessionMaxSessions, 1..64 (key-file sessions)
+        uint32_t max_wrapped_sessions = 16;   // SessionMaxWrappedSessions, 1..256 (wrapped-key sessions, ADR-0005)
         bool require_locked_memory = true;    // SessionRequireLockedMemory, 0/1
         bool use_vbs_enclave = false;         // SessionUseVbsEnclave, 0/1
     };
 
     // The hard ceiling on SessionMaxSessions.
     inline constexpr uint32_t kMaxSessionsCeiling = 64;
+    // The hard ceiling on SessionMaxWrappedSessions (spec 16.7).
+    inline constexpr uint32_t kMaxWrappedSessionsCeiling = 256;
 
     // Whether every field is in range, and F = 0 only with allow_fail_open.
     bool SessionPolicyValid(const SessionPolicy &policy) noexcept;
@@ -265,6 +268,39 @@ namespace hkdfguard {
     // the registry, so an invalid one makes LoadSessionPolicy return
     // empty. std::nullopt clears it.
     void SetTestSessionPolicyOverride(std::optional<SessionPolicy> policy);
+#endif
+
+    // The DEK age limits (docs/specs/aead-sessions-v1.md section 17.3;
+    // ADR-0005 decision 12): REG_DWORD values under
+    // HKLM\Software\Policies\HkdfGuard, each absent by default (no limit).
+    // They apply to DEK payloads only - unwrap, rewrap and both kinds of
+    // session - and are read wherever those read their policy.
+    struct PayloadAgePolicy {
+        std::optional<uint32_t> encrypt_max_age_seconds; // PayloadEncryptMaxAgeSeconds, 60..315360000
+        std::optional<uint32_t> max_age_seconds;         // PayloadMaxAgeSeconds, 60..315360000
+
+        [[nodiscard]] bool any() const noexcept {
+            return encrypt_max_age_seconds.has_value() || max_age_seconds.has_value();
+        }
+    };
+
+    inline constexpr uint32_t kPayloadAgeMin = 60;
+    inline constexpr uint32_t kPayloadAgeMax = 315360000; // ten years
+
+    // Each set value in range, and the encrypt limit not above the other
+    // when both are set.
+    bool PayloadAgePolicyValid(const PayloadAgePolicy &policy) noexcept;
+
+    // The age limits, or empty if either value is present but not a
+    // REG_DWORD in range, the encrypt limit exceeds the other, or the policy
+    // key exists but can't be opened (the caller returns
+    // HKDFGUARD_ERR_POLICY_INVALID). Never throws.
+    std::optional<PayloadAgePolicy> LoadPayloadAgePolicy() noexcept;
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test-only seam for LoadPayloadAgePolicy, thread-safe and validated
+    // like the registry. std::nullopt clears it.
+    void SetTestPayloadAgePolicyOverride(std::optional<PayloadAgePolicy> policy);
 #endif
 
 } // namespace hkdfguard

@@ -46,6 +46,13 @@ add_executable(hkdfguard-cli
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/key_file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/secure_pages.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/service_name.cpp
+    # rewrap (ADR-0005 decision 11): the library's own re-wrap, so event
+    # 1016 can name the key file, with the reveal and the age limits it
+    # runs. wall_clock.cpp also stamps every DEK an envelope delivers.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/wall_clock.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/dek_age.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/reveal_core.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/rewrap.cpp
 )
 # The src/ files above are linted in HkdfGuard.dll's build (see
 # HKDFGUARD_CLANG_TIDY); this directory's copies need not be again.

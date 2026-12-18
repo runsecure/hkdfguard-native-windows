@@ -41,8 +41,10 @@ defended against:
   can substitute an older payload for the same service, and unwrap will
   return that older DEK. The defense is the wrapped file's ACL, which `hkdfguard_open_file` enforces (section 15) (owner
   read/write, one group read-only - see the CLI's `--group`), not the
-  payload format. An application that needs to refuse old DEKs must check
-  that itself, after unwrapping.
+  payload format. Since ADR-0005 every payload carries an authenticated
+  `dek_created_at`, and the optional `PayloadMaxAgeSeconds` policy refuses
+  DEKs older than a bound (section 20); within that bound an older genuine
+  payload still unwraps, so rollback is limited, not prevented.
 - **Only the KEK's authorized users can create payloads - and all of them
   can.** The wrapping key comes from `Z = ECDH(KEK private key, H(salt))`
   (section 13), so making a payload needs a live use of the KEK's private
@@ -1442,3 +1444,61 @@ indistinguishable from one. The design is
 - **A signer key must have no other use.** A KMS signing `mu` signs blind.
 - **The delivery folder must persist.** Losing it loses the delivery keys, and the
   pipeline must pin new ones.
+
+## 20. Wrapped-key sessions, DEK age and re-wrapping (design decision + verified where noted)
+
+**Claim.** `hkdfguard_encrypt_wrapped` and `hkdfguard_decrypt_wrapped` grant nothing
+`hkdfguard_unwrap_dek` doesn't: their first call with a payload runs every check unwrap
+runs, on the protected reveal path, and the DEK never crosses the ABI. A payload's
+`dek_created_at` can't be changed without the KEK. `hkdfguard_rewrap_dek` moves a DEK to the
+current KEK without it leaving protected memory and without changing its age. The design is
+`docs/adr/0005-wrapped-key-sessions.md` (Windows notes) and the Linux ADR-0005, the rules spec
+§16-17.
+
+**Verified.**
+
+- **Session identity is the payload's bytes** (with the caller's identity, the service and
+  the kind), compared in full, so a payload one byte off opens a separate session and fails
+  authentication; a key-file path can never name a payload session or the reverse
+  (`test_aead_sessions`, elevated: "wrapped").
+- **`dek_created_at` is authenticated.** It sits at offset 40, inside the 48-byte header
+  that is both the KDF context and the AES-GCM associated data; changing it is
+  `PAYLOAD_AUTH_FAILED` (`test_aead_sessions`, elevated; golden vector in
+  `test_roundtrip` section 30).
+- **It is set only on a first wrap,** from `GetSystemTimePreciseAsFileTime`, refused before
+  2026-01-01; no exported function, CLI flag (`test_cli`), policy or envelope field supplies
+  it. `hkdfguard_rewrap_dek` copies it from the authenticated original.
+- **Age limits** are checked against the wall clock on every encrypt and decrypt of an open
+  session, not only at refresh; past `PayloadMaxAgeSeconds` the session is ended and its
+  keys wiped (`test_aead_sessions`: "DEK age policy", and elevated "DEK age limits").
+- **Payload length is bounded before parsing:** above `HKDFGUARD_WRAPPED_MAX_LEN` is
+  `PAYLOAD_MALFORMED` without reading the bytes; a structurally bad payload never reaches a
+  provider (`fuzz_wrapped`).
+- **Rewrap zeroes `out`** across its declared capacity on every failure after the size
+  check, and refuses an `out` that overlaps the payload (`fuzz_wrapped`,
+  `test_aead_sessions`).
+- **The CLI's `rewrap` replaces the file atomically** by renaming a temporary file created
+  with `FILE_CREATE` in the same folder through the folder's handle
+  (`NtSetInformationFile`, `RootDirectory`, as delivery files are), with a protected DACL
+  granting the original single reader, after re-reading the original and refusing if it
+  changed.
+- **Exports.** `HkdfGuard.dll` exports four new functions: the three wrapped-key functions
+  and `hkdfguard_rewrap_dek`. The wall-clock seam compiles only under
+  `HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE` (section 18.7).
+
+**Assumed / not verified.**
+
+- **The host clock** is right when a DEK is first wrapped and when a limit is checked. A
+  host whose clock is wrong, or an administrator who moves it, shifts every age.
+- **The elevated paths** (real KEK: wrapped sessions, age limits on open sessions, rewrap
+  through the DLL and the CLI) run only from an elevated prompt.
+
+**Residual risk.**
+
+- **`dek_created_at` is a claim from the host, not a trusted timestamp.** Anyone who can
+  use the KEK outside the library can make a payload with any time.
+- **A payload in managed memory can be copied.** Anyone who copies it and can use the KEK as
+  the same identity can unwrap it; that was already true of every payload.
+- **Rollback within the age limits** is still possible (section 1).
+- **Payloads made before 0.9.4 (132 bytes)** no longer parse and must be wrapped again from
+  their source; `rewrap` can't read them.

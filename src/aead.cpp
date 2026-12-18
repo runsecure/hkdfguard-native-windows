@@ -8,6 +8,7 @@
 #include "aead_refresh.h"
 #include "aead_session.h"
 #include "base64_strict.h"
+#include "dek_age.h"       // EnforceMaxAge, ComputeDeadlines, NoteAgeLimit
 #include "event_log.h"
 #include "hkdf_errors.h"
 #include "key_file.h"      // ReadWrappedKeyFile, CheckKeyFilePath, KeyFilePathToWide
@@ -17,6 +18,8 @@
 #include "secure_buffer.h" // SecureZero
 #include "secure_pages.h"  // kMemProtLocked
 #include "service_name.h"  // NormalizeServiceInto
+#include "wall_clock.h"    // WallClockNow
+#include "wire_format.h"   // ParseWrappedDek
 
 #include <windows.h>
 
@@ -93,7 +96,7 @@ namespace hkdfguard::aead {
                 last_result = s.last_result;
             }
             if (suspended) {
-                LogSessionSuspended(op, s.service, s.path_wide, true, failures, last_result);
+                LogSessionSuspended(op, s.service, s.source, true, failures, last_result);
             }
         }
 
@@ -113,15 +116,51 @@ namespace hkdfguard::aead {
                 }
             }
             if (failures != 0) {
-                LogDecryptAuthFailures(s.service, s.path_wide, algorithm, failures);
+                LogDecryptAuthFailures(s.service, s.source, algorithm, failures);
             }
         }
 
-        // Steps 1-3 shared by both functions, after the per-function
-        // argument checks: the algorithm, the service, the path. Returns
+        // The key a call names: a key file's path (hkdfguard_encrypt /
+        // _decrypt) or a payload's bytes (the _wrapped functions).
+        struct KeyArg {
+            SessionKind kind = SessionKind::KeyFile;
+            const char *path = nullptr;       // KeyFile
+            const uint8_t *payload = nullptr; // Payload
+            int payload_len = 0;
+            size_t len = 0; // set by CheckCommon: the path's or the payload's length
+
+            [[nodiscard]] std::string_view bytes() const noexcept {
+                return kind == SessionKind::Payload
+                           ? std::string_view(reinterpret_cast<const char *>(payload), len)
+                           : std::string_view(path, len);
+            }
+        };
+
+        // Step 1's payload checks (spec 16.2.1): never NULL, at least one
+        // byte, and not overlapping `out`. Returns HKDFGUARD_OK, or
+        // INVALID_ARGUMENT with `overlap` set when nothing may be written.
+        int CheckPayloadArgument(const KeyArg &key, const void *out, int capacity, bool &overlap) noexcept {
+            overlap = false;
+            if (key.kind != SessionKind::Payload) {
+                return HKDFGUARD_OK;
+            }
+            if (key.payload == nullptr || key.payload_len < 1) {
+                return HKDFGUARD_ERR_INVALID_ARGUMENT;
+            }
+            if (Overlaps(out, static_cast<size_t>(capacity), key.payload, static_cast<size_t>(key.payload_len))) {
+                overlap = true;
+                return HKDFGUARD_ERR_INVALID_ARGUMENT;
+            }
+            return HKDFGUARD_OK;
+        }
+
+        // The steps after the per-function argument checks shared by every
+        // function: the algorithm, the service, then the key - a path's
+        // checks, or a payload longer than any this build makes
+        // (PAYLOAD_MALFORMED, before any of it is parsed). Returns
         // HKDFGUARD_OK or the code to fail with; `service` views `buffer`.
-        int CheckCommon(int algorithm, const char *service_in, const char *key_file_path,
-                        std::span<char, kMaxServiceLen> buffer, std::string_view &service, size_t &path_len) {
+        int CheckCommon(int algorithm, const char *service_in, KeyArg &key,
+                        std::span<char, kMaxServiceLen> buffer, std::string_view &service) {
             if (algorithm != HKDFGUARD_AEAD_AES_256_GCM && algorithm != HKDFGUARD_AEAD_CHACHA20_POLY1305) {
                 return HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED;
             }
@@ -129,20 +168,42 @@ namespace hkdfguard::aead {
                 return HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED; // outside the support matrix (spec 4.6)
             }
             service = NormalizeServiceInto(service_in, buffer); // throws INVALID_SERVICE_NAME
-            if (key_file_path == nullptr) {
+            if (key.kind == SessionKind::Payload) {
+                if (key.payload_len > HKDFGUARD_WRAPPED_MAX_LEN) {
+                    return HKDFGUARD_ERR_PAYLOAD_MALFORMED;
+                }
+                key.len = static_cast<size_t>(key.payload_len);
+                return HKDFGUARD_OK;
+            }
+            if (key.path == nullptr) {
                 return HKDFGUARD_ERR_INVALID_ARGUMENT;
             }
-            path_len = CheckKeyFilePath(key_file_path); // throws INVALID_ARGUMENT
+            key.len = CheckKeyFilePath(key.path); // throws INVALID_ARGUMENT
             return HKDFGUARD_OK;
         }
 
-        // Steps 5-6 (encrypt) / 6-7 (decrypt): the caller's session, ACTIVE
-        // and within its hard expiry, with its lock held shared by `use`.
-        // Throws HkdfGuardError.
-        std::shared_ptr<Session> UsableSession(AuditOp op, std::string_view service, const char *path,
-                                               size_t path_len, std::optional<SharedUse> &use) {
+        // Ends `session` (spec 5.5, 16.6) because its DEK is past
+        // PayloadMaxAgeSeconds, writes 2014 once, and throws PAYLOAD_EXPIRED
+        // (spec 17.4). The caller holds no lock on it.
+        [[noreturn]] void EndExpired(AuditOp op, const std::shared_ptr<Session> &session) {
+            if (SessionCache::Remove(*session)) {
+                RetireSession(session);
+            }
+            NoteAgeLimit(AgeSubject{op, session->service, session->payload.data(), session->payload.size(),
+                                    session->source.fields},
+                         session->dek_created_at, AgeLimit::Max, false);
+            throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_EXPIRED, "the DEK is older than PayloadMaxAgeSeconds");
+        }
+
+        // Steps 5-6 (encrypt) / 6-7 (decrypt): the caller's session, ACTIVE,
+        // within its hard expiry and its DEK's age limits (spec 17.4: the
+        // max limit for both, the encrypt limit for `encrypting` only), with
+        // its lock held shared by `use`. Throws HkdfGuardError.
+        std::shared_ptr<Session> UsableSession(AuditOp op, bool encrypting, std::string_view service,
+                                               const KeyArg &key, std::optional<SharedUse> &use) {
             const CallerIdentity identity = ReadCallerIdentity();
-            const OpenRequest request{op, {identity.view(), service, std::string_view(path, path_len)}, path};
+            const OpenRequest request{op, {identity.view(), service, key.bytes(), key.kind},
+                                      key.kind == SessionKind::KeyFile ? key.path : nullptr};
             std::shared_ptr<Session> session = SessionCache::FindOrOpen(request);
             use.emplace(session->lock);
             // Ended between the lookup and the lock (idle, or its key file
@@ -161,6 +222,24 @@ namespace hkdfguard::aead {
                 use.reset(); // ExpireIfDue takes the scheduler lock, then this one exclusive
                 ExpireIfDue(op, *session);
                 throw HkdfGuardError(HKDFGUARD_ERR_SESSION_SUSPENDED, "session past its hard expiry");
+            }
+            // The age deadlines: the wall clock is read only when one is set.
+            const uint64_t use_deadline = session->use_deadline.load();
+            const uint64_t encrypt_deadline = encrypting ? session->encrypt_deadline.load() : kNoDeadline;
+            if (use_deadline != kNoDeadline || encrypt_deadline != kNoDeadline) {
+                const uint64_t wall = WallClockNow();
+                if (wall > use_deadline) {
+                    use.reset(); // ending takes the session's lock exclusive
+                    EndExpired(op, session);
+                }
+                if (wall > encrypt_deadline) {
+                    use.reset();
+                    NoteAgeLimit(AgeSubject{op, session->service, session->payload.data(), session->payload.size(),
+                                            session->source.fields},
+                                 session->dek_created_at, AgeLimit::Encrypt, false);
+                    throw HkdfGuardError(HKDFGUARD_ERR_KEY_ROTATION_REQUIRED,
+                                         "the DEK is older than PayloadEncryptMaxAgeSeconds");
+                }
             }
             session->last_used.store(now);
             return session;
@@ -272,15 +351,29 @@ namespace hkdfguard::aead {
                                          OwnedHandle refresh_token) {
         const AuditOp op = request.op;
         const uint64_t start = NowMs();
+        const bool from_payload = request.key.kind == SessionKind::Payload;
         auto s = std::make_shared<Session>();
+        s->kind = request.key.kind;
         s->identity.assign(request.key.identity.begin(), request.key.identity.end());
         s->service.assign(request.key.service);
         s->path.assign(request.key.path);
-        s->path_wide = KeyFilePathToWide(request.path);
+        if (from_payload) {
+            const auto *bytes = reinterpret_cast<const uint8_t *>(request.key.path.data());
+            s->source = PayloadSource(bytes, request.key.path.size());
+        } else {
+            s->path_wide = KeyFilePathToWide(request.path);
+            s->source = KeyFileSource(s->path_wide);
+        }
+
+        // The DEK age limits (spec 17.3), read with the rest of the policy.
+        const std::optional<PayloadAgePolicy> age = LoadPayloadAgePolicy();
+        if (!age.has_value()) {
+            throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "payload age policy invalid");
+        }
 
         // Isolated memory (spec 7.5) is milestone 2: never a silent fallback.
         if (policy.use_vbs_enclave) {
-            LogMemoryProtectionFailed(op, s->service, s->path_wide,
+            LogMemoryProtectionFailed(op, s->service, s->source,
                                       L"SessionUseVbsEnclave is 1, but this build has no VBS enclave support, so "
                                       L"no session can open until the value is removed or set to 0");
             throw HkdfGuardError(HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED, "no VBS enclave support in this build");
@@ -291,13 +384,22 @@ namespace hkdfguard::aead {
         s->token = std::move(refresh_token);
 
         // Step 3: the key file, with every hkdfguard_open_file check, and its
-        // identity from the same handle.
-        try {
-            NoteKeyFileRead();
-            ReadWrappedKeyFile(request.path, s->payload.data(), &s->file_id);
-        } catch (const HkdfGuardError &e) {
-            LogSessionKeyFileRefused(op, s->path_wide, e.code());
-            throw;
+        // identity from the same handle - or the payload, with every
+        // structural check hkdfguard_unwrap_dek makes, before any provider
+        // is reached (spec 16.4 step 3), and copied: the caller's buffer is
+        // the caller's.
+        if (from_payload) {
+            const auto *bytes = reinterpret_cast<const uint8_t *>(request.key.path.data());
+            (void)ParseWrappedDek(bytes, static_cast<int32_t>(request.key.path.size()));
+            std::memcpy(s->payload.data(), bytes, s->payload.size()); // the parse checked its length
+        } else {
+            try {
+                NoteKeyFileRead();
+                ReadWrappedKeyFile(request.path, s->payload.data(), &s->file_id);
+            } catch (const HkdfGuardError &e) {
+                LogSessionKeyFileRefused(op, s->path_wide, e.code());
+                throw;
+            }
         }
 
         // Step 4: the protected memory - the process keys (once) and this
@@ -310,7 +412,7 @@ namespace hkdfguard::aead {
         } catch (const HkdfGuardError &e) {
             if (e.code() == HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED) {
                 LogMemoryProtectionFailed(
-                    op, s->service, s->path_wide,
+                    op, s->service, s->source,
                     L"the session's key memory could not be locked (VirtualLock: the process's minimum working "
                     L"set is too small), and SessionRequireLockedMemory requires it. Raise the process's minimum "
                     L"working set (docs/admin-guide.md)");
@@ -319,7 +421,7 @@ namespace hkdfguard::aead {
         }
         const uint32_t protection = s->slab.protection() & process_key_protection;
         if ((protection & kMemProtLocked) == 0) {
-            LogSessionMemoryUnlocked(op, s->service, s->path_wide,
+            LogSessionMemoryUnlocked(op, s->service, s->source,
                                      s->slab.lock_error() != 0 ? s->slab.lock_error() : lock_error);
         }
 
@@ -337,6 +439,15 @@ namespace hkdfguard::aead {
             s->budgets[AlgorithmIndex(HKDFGUARD_AEAD_AES_256_GCM)] = &BudgetFor(work, region.dek());
             s->budgets[AlgorithmIndex(HKDFGUARD_AEAD_CHACHA20_POLY1305)] = &BudgetFor(work, region.k_chacha());
         } // `work` wipes the scratch: no key object lives there yet
+
+        // Spec 17.4: an expired (or future-dated) DEK is never cached. The
+        // slab is wiped and freed with `s` when this throws.
+        s->dek_created_at = parsed.dek_created_at; // authenticated by the reveal
+        EnforceMaxAge(*age, s->dek_created_at, WallClockNow(),
+                      AgeSubject{op, s->service, s->payload.data(), s->payload.size(), s->source.fields});
+        const DekDeadlines deadlines = ComputeDeadlines(*age, s->dek_created_at);
+        s->encrypt_deadline.store(deadlines.encrypt);
+        s->use_deadline.store(deadlines.use);
         s->active = 0;
         s->state = SessionState::Active;
 
@@ -350,13 +461,15 @@ namespace hkdfguard::aead {
         s->last_reveal.store(start);
         s->last_used.store(start);
         StartRefresher(*s);
-        LogSessionOpened(op, s->service, s->path_wide, parsed.provider_type, parsed.version, parsed.fingerprint,
-                         s->payload.data(), s->payload.size(), policy.refresh_seconds,
+        LogSessionOpened(op, s->service, s->source, parsed.provider_type, parsed.version, parsed.fingerprint,
+                         s->payload.data(), s->payload.size(), s->dek_created_at, policy.refresh_seconds,
                          policy.max_refresh_failures, policy.idle_seconds, protection);
         return s;
     }
 
-    int EncryptImpl(const char *service_in, const char *key_file_path, int algorithm,
+    namespace {
+    // hkdfguard_encrypt (spec 4.4) and hkdfguard_encrypt_wrapped (16.2.2).
+    int EncryptCore(AuditOp op, const char *service_in, KeyArg key, int algorithm,
                     const uint8_t *aad, int aad_len, const uint8_t *plaintext, int plaintext_len,
                     char *out, int *out_len) noexcept {
         if (out_len == nullptr) {
@@ -385,13 +498,16 @@ namespace hkdfguard::aead {
                 Overlaps(out, static_cast<size_t>(capacity), plaintext, static_cast<size_t>(plaintext_len))) {
                 return HKDFGUARD_ERR_INVALID_ARGUMENT; // nothing written: `out` overlaps an input
             }
+            bool overlap = false;
+            if (const int code = CheckPayloadArgument(key, out, capacity, overlap); code != HKDFGUARD_OK) {
+                return overlap ? code : fail(code);
+            }
             if (plaintext_len > HKDFGUARD_AEAD_MAX_PLAINTEXT_LEN) {
                 return fail(HKDFGUARD_ERR_INVALID_ARGUMENT);
             }
 
-            // 2-3. Algorithm, service, path.
-            size_t path_len = 0;
-            if (const int code = CheckCommon(algorithm, service_in, key_file_path, service_buffer, service, path_len);
+            // 2-3. Algorithm, service, the path or the payload's length.
+            if (const int code = CheckCommon(algorithm, service_in, key, service_buffer, service);
                 code != HKDFGUARD_OK) {
                 return fail(code);
             }
@@ -408,10 +524,9 @@ namespace hkdfguard::aead {
                 return fail(HKDFGUARD_ERR_INVALID_ARGUMENT); // unreachable: a capacity >= 1 has an `out` (step 1)
             }
 
-            // 5-6. The session.
+            // 5-6. The session, and the DEK's age.
             std::optional<SharedUse> use;
-            const std::shared_ptr<Session> session =
-                UsableSession(AuditOp::Encrypt, service, key_file_path, path_len, use);
+            const std::shared_ptr<Session> session = UsableSession(op, true, service, key, use);
 
             // 7. One unit of budget.
             Budget &budget = *session->budgets[AlgorithmIndex(algorithm)];
@@ -419,7 +534,7 @@ namespace hkdfguard::aead {
             if (counted == BudgetResult::Exhausted) {
                 use.reset();
                 if (!budget.limit_logged.exchange(true)) {
-                    LogEncryptionLimitReached(AuditOp::Encrypt, session->service, session->path_wide, algorithm,
+                    LogEncryptionLimitReached(op, session->service, session->source, algorithm,
                                               BudgetLimit());
                 }
                 return fail(HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED);
@@ -434,10 +549,10 @@ namespace hkdfguard::aead {
             {
                 const size_t raw_len = plain_len + kOverhead;
                 auto *raw = reinterpret_cast<uint8_t *>(out) + (value_len - raw_len);
-                const PooledKey key(session->ActiveRegion(), algorithm, session->pool_lock, session->pool_free);
+                const PooledKey pooled(session->ActiveRegion(), algorithm, session->pool_lock, session->pool_free);
                 const std::span<uint8_t, kNonceLen> nonce(raw, kNonceLen);
                 FillNonce(nonce);
-                Seal(key.get(), nonce, std::span<const uint8_t>(aad, static_cast<size_t>(aad_len)),
+                Seal(pooled.get(), nonce, std::span<const uint8_t>(aad, static_cast<size_t>(aad_len)),
                      std::span<const uint8_t>(plaintext, plain_len), raw + kNonceLen,
                      std::span<uint8_t, kTagLen>(raw + kNonceLen + plain_len, kTagLen));
                 Base64Encode(std::span<const uint8_t>(raw, raw_len), out);
@@ -447,20 +562,21 @@ namespace hkdfguard::aead {
             *out_len = static_cast<int>(value_len);
 
             if (counted == BudgetResult::Warning) {
-                LogEncryptionBudgetWarning(AuditOp::Encrypt, session->service, session->path_wide, algorithm,
+                LogEncryptionBudgetWarning(op, session->service, session->source, algorithm,
                                            BudgetWarning(), BudgetLimit());
             }
             return HKDFGUARD_OK;
         } catch (const HkdfGuardError &e) {
             const int code = fail(e.code()); // zeroed before the event, as unwrap does
-            AuditFailure(AuditOp::Encrypt, service, e);
+            AuditFailure(op, service, e);
             return code;
         } catch (...) {
             return fail(HKDFGUARD_ERR_INTERNAL_ERROR);
         }
     }
 
-    int DecryptImpl(const char *service_in, const char *key_file_path, int algorithm,
+    // hkdfguard_decrypt (spec 4.4) and hkdfguard_decrypt_wrapped (16.2.3).
+    int DecryptCore(AuditOp op, const char *service_in, KeyArg key, int algorithm,
                     const uint8_t *aad, int aad_len, const char *value, int value_len,
                     uint8_t *out, int *out_len) noexcept {
         if (out_len == nullptr) {
@@ -489,10 +605,13 @@ namespace hkdfguard::aead {
                 Overlaps(out, static_cast<size_t>(capacity), value, static_cast<size_t>(value_len))) {
                 return HKDFGUARD_ERR_INVALID_ARGUMENT; // nothing written: `out` overlaps an input
             }
+            bool overlap = false;
+            if (const int code = CheckPayloadArgument(key, out, capacity, overlap); code != HKDFGUARD_OK) {
+                return overlap ? code : fail(code);
+            }
 
-            // 2-3. Algorithm, service, path.
-            size_t path_len = 0;
-            if (const int code = CheckCommon(algorithm, service_in, key_file_path, service_buffer, service, path_len);
+            // 2-3. Algorithm, service, the path or the payload's length.
+            if (const int code = CheckCommon(algorithm, service_in, key, service_buffer, service);
                 code != HKDFGUARD_OK) {
                 return fail(code);
             }
@@ -513,17 +632,16 @@ namespace hkdfguard::aead {
                 return HKDFGUARD_ERR_BUFFER_TOO_SMALL;
             }
 
-            // 6-7. The session.
+            // 6-7. The session, and the DEK's age.
             std::optional<SharedUse> use;
-            const std::shared_ptr<Session> session =
-                UsableSession(AuditOp::Decrypt, service, key_file_path, path_len, use);
+            const std::shared_ptr<Session> session = UsableSession(op, false, service, key, use);
 
             // 8. Decrypt straight into `out`. CNG has no verify-before-decrypt
             // mode, so a tag failure may leave plaintext there: zeroed below.
             bool authentic = false;
             {
-                const PooledKey key(session->ActiveRegion(), algorithm, session->pool_lock, session->pool_free);
-                authentic = Open(key.get(), std::span<const uint8_t, kNonceLen>(raw.data(), kNonceLen),
+                const PooledKey pooled(session->ActiveRegion(), algorithm, session->pool_lock, session->pool_free);
+                authentic = Open(pooled.get(), std::span<const uint8_t, kNonceLen>(raw.data(), kNonceLen),
                                  std::span<const uint8_t>(aad, static_cast<size_t>(aad_len)),
                                  std::span<const uint8_t>(raw.data() + kNonceLen, plain_len),
                                  std::span<const uint8_t, kTagLen>(raw.data() + kNonceLen + plain_len, kTagLen), out);
@@ -538,10 +656,75 @@ namespace hkdfguard::aead {
             return HKDFGUARD_OK;
         } catch (const HkdfGuardError &e) {
             const int code = fail(e.code());
-            AuditFailure(AuditOp::Decrypt, service, e);
+            AuditFailure(op, service, e);
             return code;
         } catch (...) {
             return fail(HKDFGUARD_ERR_INTERNAL_ERROR);
+        }
+    }
+    } // namespace
+
+    int EncryptImpl(const char *service, const char *key_file_path, int algorithm,
+                    const uint8_t *aad, int aad_len, const uint8_t *plaintext, int plaintext_len,
+                    char *out, int *out_len) noexcept {
+        KeyArg key;
+        key.path = key_file_path;
+        return EncryptCore(AuditOp::Encrypt, service, key, algorithm, aad, aad_len, plaintext, plaintext_len, out,
+                           out_len);
+    }
+
+    int DecryptImpl(const char *service, const char *key_file_path, int algorithm,
+                    const uint8_t *aad, int aad_len, const char *value, int value_len,
+                    uint8_t *out, int *out_len) noexcept {
+        KeyArg key;
+        key.path = key_file_path;
+        return DecryptCore(AuditOp::Decrypt, service, key, algorithm, aad, aad_len, value, value_len, out, out_len);
+    }
+
+    int EncryptWrappedImpl(const char *service, const uint8_t *payload, int payload_len, int algorithm,
+                           const uint8_t *aad, int aad_len, const uint8_t *plaintext, int plaintext_len,
+                           char *out, int *out_len) noexcept {
+        KeyArg key;
+        key.kind = SessionKind::Payload;
+        key.payload = payload;
+        key.payload_len = payload_len;
+        return EncryptCore(AuditOp::EncryptWrapped, service, key, algorithm, aad, aad_len, plaintext, plaintext_len,
+                           out, out_len);
+    }
+
+    int DecryptWrappedImpl(const char *service, const uint8_t *payload, int payload_len, int algorithm,
+                           const uint8_t *aad, int aad_len, const char *value, int value_len,
+                           uint8_t *out, int *out_len) noexcept {
+        KeyArg key;
+        key.kind = SessionKind::Payload;
+        key.payload = payload;
+        key.payload_len = payload_len;
+        return DecryptCore(AuditOp::DecryptWrapped, service, key, algorithm, aad, aad_len, value, value_len, out,
+                           out_len);
+    }
+
+    int WrappedKeyReleaseImpl(const char *service_in, const uint8_t *payload, int payload_len) noexcept {
+        // Spec 16.2.4, in order. Never reads the policy, never reaches a
+        // provider, never waits for a refresh attempt; not audited.
+        if (payload == nullptr || payload_len < 1) {
+            return HKDFGUARD_ERR_INVALID_ARGUMENT;
+        }
+        try {
+            char service_buffer[kMaxServiceLen];
+            const std::string_view service = NormalizeServiceInto(service_in, service_buffer);
+            if (payload_len > HKDFGUARD_WRAPPED_MAX_LEN) {
+                return HKDFGUARD_ERR_PAYLOAD_MALFORMED;
+            }
+            const CallerIdentity identity = ReadCallerIdentity();
+            (void)SessionCache::Release(
+                {identity.view(), service,
+                 std::string_view(reinterpret_cast<const char *>(payload), static_cast<size_t>(payload_len)),
+                 SessionKind::Payload});
+            return HKDFGUARD_OK;
+        } catch (const HkdfGuardError &e) {
+            return e.code();
+        } catch (...) {
+            return HKDFGUARD_ERR_INTERNAL_ERROR;
         }
     }
 } // namespace hkdfguard::aead

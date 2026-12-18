@@ -99,12 +99,13 @@ Linux's `[delivery]` table becomes values under `HKLM\Software\Policies\HkdfGuar
 
 ### 4.1 The sealed seed
 
-`wrapped_seed` (spec §5.2) is 164 bytes. It is the library's version 2 wrapping of the
+`wrapped_seed` (spec §5.2) is 172 bytes. It is the library's version 2 wrapping of the
 64-byte seed under the service's KEK, with the SP 800-108 label
 `hkdfguard-delivery-key-v1` in place of the DEK label:
 
 ```text
-header        40   as a version 2 key file's: format 2, provider, KEK key ID, salt
+header        48   as a version 2 key file's: format 2, provider, KEK key ID, salt,
+                   and dek_created_at (when the seed was sealed)
 nonce         12
 ciphertext    64   the seed, AES-256-GCM
 tag           16
@@ -119,7 +120,7 @@ fingerprint   32   the KEK's fingerprint
   (`KEK_FINGERPRINT_MISMATCH`) and fails authentication with `PAYLOAD_AUTH_FAILED`. The
   key pair derived from the seed must reproduce the file's `ek`, or the file is
   `FILE_MALFORMED` and nothing is decapsulated (spec §5.2).
-- `.dk` files are therefore 1584 + 164 = 1748 bytes. A file of any other length is
+- `.dk` files are therefore 1584 + 172 = 1756 bytes. A file of any other length is
   `FILE_MALFORMED`.
 
 ## 5. The delivery directory

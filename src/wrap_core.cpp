@@ -16,13 +16,14 @@
 
 namespace hkdfguard {
     WrapResult WrapPayload(uint8_t version, const std::string &normalized_service, std::span<const uint8_t, 32> dek,
-                           std::span<uint8_t, kTotalLen> out) {
+                           uint64_t dek_created_at, std::span<uint8_t, kTotalLen> out) {
         if (version != kFormatVersion1 && version != kFormatVersion2) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "unknown payload version");
         }
         const std::wstring service_name = ServiceToWide(normalized_service);
         WrapResult result;
         result.version = version;
+        result.dek_created_at = dek_created_at;
 
         // Which KEK: version 2's (kek_v2.h) or version 1's (kek_store.h).
         // Either is opened per KeyStoragePolicy, the TPM preferred, and never
@@ -69,7 +70,7 @@ namespace hkdfguard {
         // the payload carries are the ones bound into the key and the tag.
         // None of it is secret; unwrap rebuilds it from the received bytes.
         uint8_t header[kHeaderLen];
-        SerializeWrappedDekHeader(version, result.provider_type, key_id, salt, header);
+        SerializeWrappedDekHeader(version, result.provider_type, key_id, salt, dek_created_at, header);
         const std::vector<uint8_t> authenticated = BuildWrappedDekAuthenticated(header, result.fingerprint);
         uint8_t nonce[kNonceLen];
         uint8_t ciphertext[kCiphertextLen];
@@ -107,8 +108,8 @@ namespace hkdfguard {
             AesGcmEncrypt(wrapping_key.span(), dek, authenticated, nonce, ciphertext, tag);
         } // wrapping_key is zeroed here.
 
-        SerializeWrappedDek(version, result.provider_type, key_id, salt, nonce, ciphertext, tag, result.fingerprint,
-                            out.data());
+        SerializeWrappedDek(version, result.provider_type, key_id, salt, dek_created_at, nonce, ciphertext, tag,
+                            result.fingerprint, out.data());
         return result;
     }
 } // namespace hkdfguard

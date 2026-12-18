@@ -8,11 +8,11 @@
 // Input: version byte, Service, operation byte and its fields, Call.
 //
 // Properties, beyond "no crash":
-//   - Whatever wrap produces is 132 bytes that parse, carry the KEK's
+//   - Whatever wrap produces is 140 bytes that parse, carry the KEK's
 //     fingerprint, and unwrap to the same DEK under either spelling of the
 //     service; two wraps of one DEK never give the same payload.
 //   - Any failed wrap leaves the caller's buffer untouched; BUFFER_TOO_SMALL
-//     asks for 132.
+//     asks for 140.
 //   - A DEK that isn't 32 bytes, or is NULL, is INVALID_ARGUMENT - and a
 //     DEK pointer with a wrong length is never read (it points at no bytes).
 //   - kek_exists answers 1 for exactly the created KEK; the fingerprint is
@@ -50,7 +50,7 @@ void CheckWrapped(const char* what, const Ret& ret, int version, const uint8_t* 
                           w.genuine[version].begin() + hkdfguard::kFingerprintOffset),
                "%s: the payload doesn't carry the KEK's fingerprint", what);
     FUZZ_CHECK(std::all_of(ret.buf.begin() + HKDFGUARD_WRAPPED_MAX_LEN, ret.buf.end(), [](uint8_t b) { return b == kFill; }),
-               "%s: OK wrote past the 132 bytes of the payload", what);
+               "%s: OK wrote past the 140 bytes of the payload", what);
     for (const std::string& spelling : {w.service, w.service_upper}) {
         uint8_t back[HKDFGUARD_DEK_LEN] = {};
         int len = HKDFGUARD_DEK_LEN;
@@ -74,7 +74,7 @@ void CheckWrapOutcome(const char* what, const Ret& ret, const Service& service, 
     if (const auto verdict = ArgumentVerdict(service, call, HKDFGUARD_WRAPPED_MAX_LEN, true)) {
         FUZZ_CHECK(ret.rc == *verdict, "%s: the argument checks should return %d, got %d", what, *verdict, ret.rc);
         if (ret.rc == HKDFGUARD_ERR_BUFFER_TOO_SMALL) {
-            FUZZ_CHECK(ret.out_len == HKDFGUARD_WRAPPED_MAX_LEN, "%s: BUFFER_TOO_SMALL reported %d, not 132", what,
+            FUZZ_CHECK(ret.out_len == HKDFGUARD_WRAPPED_MAX_LEN, "%s: BUFFER_TOO_SMALL reported %d, not 140", what,
                        ret.out_len.value_or(-1));
         }
         return;

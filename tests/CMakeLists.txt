@@ -116,6 +116,8 @@ set(HKDFGUARD_AEAD_TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_cache.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_refresh.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/wall_clock.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/dek_age.cpp
 )
 add_executable(test_aead test_aead.cpp ${HKDFGUARD_AEAD_TEST_SOURCES})
 target_include_directories(test_aead PRIVATE
@@ -323,6 +325,9 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_refresh.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/wrap_core.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/wall_clock.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/dek_age.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/rewrap.cpp
         # Envelope delivery, for fuzz_cli_decrypt (which compiles the CLI
         # whole) and the delivery targets below. Not in HkdfGuard.dll.
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_crypto.cpp
@@ -396,6 +401,8 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
     hkdfguard_add_abi_fuzzer(fuzz_decrypt 5000 240)
     hkdfguard_add_abi_fuzzer(fuzz_encrypt_round_trip 3000 240)
     hkdfguard_add_abi_fuzzer(fuzz_aead_threads 300 240)
+    # Wrapped-key sessions and re-wrap (spec sections 16-17; ADR-0005).
+    hkdfguard_add_abi_fuzzer(fuzz_wrapped 3000 240)
     # hkdfguard decrypt's argument parser: the CLI compiled in whole, without
     # its wmain (tools/hkdfguard_cli.cpp, HKDFGUARD_CLI_NO_WMAIN).
     hkdfguard_add_abi_fuzzer(fuzz_cli_decrypt 20000 120)

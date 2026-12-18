@@ -230,17 +230,17 @@ function ServiceStrings([string]$Genuine, [string]$Mixed) {
     return $out
 }
 
-# A payload is 132 bytes: version, provider, two reserved, key id (4), salt
-# (32) - the 40-byte header - then nonce (12), ciphertext (32), tag (16) and
-# the KEK fingerprint (32).
-$PayloadLen = 132
-$HeaderLen = 40
+# A payload is 140 bytes: version, provider, two reserved, key id (4), salt
+# (32), dek_created_at (8) - the 48-byte header - then nonce (12), ciphertext
+# (32), tag (16) and the KEK fingerprint (32).
+$PayloadLen = 140
+$HeaderLen = 48
 
 function Header([int]$Version = 2, [int]$Provider = 2, [int]$Reserved0 = 0, [int]$Reserved1 = 0, [long]$KeyId = 1) {
     return Join (U8 $Version) (U8 $Provider) (U8 $Reserved0) (U8 $Reserved1) (U32 $KeyId)
 }
 
-# 132 bytes with the given header fields and arbitrary contents.
+# 140 bytes with the given header fields and arbitrary contents.
 function Shaped([int]$Version = 2, [int]$Provider = 2, [int]$Reserved0 = 0, [int]$Reserved1 = 0, [long]$KeyId = 1) {
     return Join (Header $Version $Provider $Reserved0 $Reserved1 $KeyId) (Range 0 ($PayloadLen - 8))
 }
@@ -251,7 +251,7 @@ function PayloadEdits {
     $edits = @()
     # Every byte of the header at its extremes, then the first and last byte
     # of each field after it.
-    foreach ($offset in (@(0..($HeaderLen - 1)) + @(40, 51, 52, 83, 84, 99, 100, 131))) {
+    foreach ($offset in (@(0..($HeaderLen - 1)) + @(48, 59, 60, 91, 92, 107, 108, 139))) {
         foreach ($x in @(, @('ff', 0xFF)) + @(, @('80', 0x80)) + @(, @('01', 0x01))) {
             $edits += , @(("byte-{0:000}-xor-{1}" -f $offset, $x[0]), @(, @($offset, $x[1])), -1, [byte[]]@())
         }
@@ -259,8 +259,8 @@ function PayloadEdits {
     $allFf = @()
     foreach ($o in 0..15) { $allFf += , @($o, 0xFF) }
     $edits += , @('header-all-ff', $allFf, -1, [byte[]]@())
-    $edits += , @('first-and-last-field', @(@(8, 0x01), @(131, 0x01)), -1, [byte[]]@())
-    foreach ($n in @(0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 31, 32, 33, 39, 40, 41, 51, 52, 53, 64, 83, 84, 85, 99, 100, 101, 130, 131)) {
+    $edits += , @('first-and-last-field', @(@(8, 0x01), @(139, 0x01)), -1, [byte[]]@())
+    foreach ($n in @(0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 31, 32, 33, 39, 40, 41, 47, 48, 49, 59, 60, 61, 72, 91, 92, 93, 107, 108, 109, 138, 139)) {
         $edits += , @(("truncated-to-{0:000}" -f $n), @(), $n, [byte[]]@())
     }
     $edits += , @('last-byte-flipped', @(, @(0xFFFF, 0x01)), -1, [byte[]]@())  # offsets wrap round the payload
@@ -271,7 +271,7 @@ function PayloadEdits {
     $edits += , @('extended-by-a-second-payload', @(), -1, (Join (Header) (Rep 0 ($PayloadLen - 8))))
     $edits += , @('extended-by-1500-bytes', @(), -1, (Rep 0xFF 1500))
     $edits += , @('truncated-then-refilled', @(), 20, (Rep 0xFF 200))
-    $edits += , @('truncated-then-refilled-to-132', @(), 40, (Rep 0xFF 92))
+    $edits += , @('truncated-then-refilled-to-140', @(), 48, (Rep 0xFF 92))
     return $edits
 }
 
@@ -280,12 +280,12 @@ $RawPayloads = @(
     , @('one-zero', (B '\0'))
     , @('one-ff', (B '\xff'))
     , @('zeros-64', (Rep 0 64))
-    , @('zeros-131', (Rep 0 131))
-    , @('zeros-132', (Rep 0 132))
-    , @('zeros-133', (Rep 0 133))
-    , @('ff-131', (Rep 0xFF 131))
-    , @('ff-132', (Rep 0xFF 132))
-    , @('ff-133', (Rep 0xFF 133))
+    , @('zeros-139', (Rep 0 139))
+    , @('zeros-140', (Rep 0 140))
+    , @('zeros-141', (Rep 0 141))
+    , @('ff-139', (Rep 0xFF 139))
+    , @('ff-140', (Rep 0xFF 140))
+    , @('ff-141', (Rep 0xFF 141))
     , @('ff-1500', (Rep 0xFF 1500))
     , @('ascending', (Range 0 256))
     , @('well-formed-v1', (Shaped -Version 1))
@@ -395,7 +395,7 @@ function Seeds-WrapRoundTrip {
     $big = CallB 1024
     $dek = Range 0x40 0x60
     $seeds = [ordered]@{}
-    foreach ($n in @(0, 1, 16, 31, 32, 33, 48, 64, 132, 256, 1500)) {
+    foreach ($n in @(0, 1, 16, 31, 32, 33, 48, 64, 140, 256, 1500)) {
         $seeds[("wrap-dek-len-{0:0000}" -f $n)] = Join $svc (Wrap (Rep 0x5A $n)) $big
         $seeds[("wrap-dek-len-{0:0000}-no-buffer" -f $n)] = Join $svc (Wrap (Rep 0x5A $n)) (CallB 0 $true $false)
     }
@@ -403,7 +403,7 @@ function Seeds-WrapRoundTrip {
     $seeds['wrap-dek-null-and-empty'] = Join $svc (Wrap (B '') $true) $big
     $seeds['wrap-dek-all-zero'] = Join $svc (Wrap (Rep 0 32)) $big
     $seeds['wrap-dek-all-ff'] = Join $svc (Wrap (Rep 0xFF 32)) $big
-    foreach ($c in ((Calls 132) + (CapCalls @(32, 40, 64, 100, 128, 130, 134, 255, 256, 1024)))) {
+    foreach ($c in ((Calls 140) + (CapCalls @(32, 40, 64, 100, 132, 138, 139, 141, 255, 256, 1024)))) {
         $buffer = CallB $c[1] $c[2] $c[3]
         $seeds["wrap-buffer-$($c[0])"] = Join $svc (Wrap $dek) $buffer
         $seeds["generate-buffer-$($c[0])"] = Join $svc $generate $buffer
@@ -565,7 +565,7 @@ function Seeds-OpenFile {
         $seeds["not-a-key-file-acl-$acl"] = Join (Content $junk $acl $false) $big
         $seeds["plaintext-key-acl-$acl"] = Join (Content $Dek $acl $false) $big
     }
-    foreach ($c in ((Calls 132) + (CapCalls @(16, 32, 40, 64, 100, 128, 130, 134, 256)))) {
+    foreach ($c in ((Calls 140) + (CapCalls @(16, 32, 40, 64, 100, 132, 138, 139, 141, 256)))) {
         $buffer = CallB $c[1] $c[2] $c[3]
         $seeds["buffer-$($c[0])"] = Join (Content (B '') 'owner-only' $true) $buffer
         $seeds["buffer-$($c[0])-not-a-key-file"] = Join (Content $junk 'owner-only' $false) $buffer
@@ -687,7 +687,7 @@ function Seeds-ApiThreads {
     # One byte of every field, header to fingerprint: the later ones reach the KEK.
     $everyField = @()
     foreach ($t in 0..3) {
-        $plan = @(); foreach ($o in @(0, 8, 40, 52, 84, 100)) { $plan += , (UnwrapPatched ($o + $t) 0x80) }
+        $plan = @(); foreach ($o in @(0, 8, 40, 48, 60, 92, 108)) { $plan += , (UnwrapPatched ($o + $t) 0x80) }
         $everyField += , $plan
     }
     $seeds['corrupt-every-field-on-four-threads'] = Threads $everyField
@@ -695,7 +695,7 @@ function Seeds-ApiThreads {
     foreach ($c in @(0, 1, 31, -1)) { $small += , (Repeat (Ops (UnwrapGenuine $c) (OpenFile $c)) 4) }
     $seeds['small-buffers-on-four-threads'] = Threads $small
     $seeds['open-file-against-wrap'] = Threads @((Repeat (Ops (OpenFile 1024)) 8), (Repeat (Ops (WrapUnwrap 5)) 3),
-        (Repeat (Ops (OpenFile 131) (OpenFile 132)) 4))
+        (Repeat (Ops (OpenFile 139) (OpenFile 140)) 4))
     $seeds['fingerprint-and-exists-against-generate'] = Threads @((Ops $fingerprint (Exists $false) (Exists $true)),
         (Repeat (Ops $generate) 3), (Repeat (Ops $wrapOther) 3))
     $seeds['two-threads'] = Threads @((Repeat (Ops (WrapUnwrap 6)) 3), (Repeat (Ops (WrapUnwrap 7)) 3))

@@ -651,8 +651,10 @@ constexpr char kGoldenSalt[] = "424242424242424242424242424242424242424242424242
 constexpr char kGoldenPointX[] = "5cf9efd2880814da095afdd42a79a9a3c91b484c8e7a1665990ba1dafdd61f21";
 constexpr char kGoldenPointY[] = "f4e49b3f6b0089f567293e36fa31274d96e18d589ed2ac5c7ff867fe6a4bee34";
 // The golden payload's wrapping key, from the same reference script.
-constexpr char kGoldenWrappingKey[] = "25f4ecee8784cca9b5f11280d4b4d62fa179381be5bef51d274c57ae7cd866f1";
+constexpr char kGoldenWrappingKey[] = "9369d958b41654132f0a0d3a7068537835b67a272cdb212b1663953b5f32ccf5";
 constexpr char kGoldenNonce[] = "977bcd31c21caffe32bc3f6a";
+// The golden payload's dek_created_at: 2026-01-01T00:00:00Z.
+constexpr uint64_t kGoldenDekCreatedAt = 1767225600;
 constexpr char kGoldenService[] = "hkdfguardwin.test.golden";
 constexpr wchar_t kGoldenServiceWide[] = L"hkdfguardwin.test.golden";
 
@@ -661,14 +663,17 @@ constexpr wchar_t kGoldenServiceWide[] = L"hkdfguardwin.test.golden";
 // key derivation (HKDF info = "hkdfguard-wrap-v1:" || u16le(len) ||
 // service || header || fingerprint; AAD = header || fingerprint). Its
 // wrapping key is kGoldenWrappingKey, and its AES-256-GCM seal was
-// recomputed separately with .NET's AesGcm. Frozen: if a code change
-// makes this stop unwrapping, that change breaks every payload already
-// deployed - fix the change, never this constant.
+// recomputed separately with Node's AES-256-GCM (the method reproduces the
+// 132-byte payload of the layout before dek_created_at exactly). Frozen: if
+// a code change makes this stop unwrapping, that change breaks every
+// payload already deployed - fix the change, never this constant. (It
+// changed once, deliberately, when dek_created_at joined the header:
+// ADR-0005; docs/specs/aead-sessions-v1.md section 17.1.)
 constexpr char kGoldenPayloadHex[] =
     "010200000100000042424242424242424242424242424242424242424242424242424242"
-    "42424242977bcd31c21caffe32bc3f6abcfaf3413a2e6addf1f0f990c2336e0e2d419b20"
-    "fd814c39601a0b457c829572e0067cd393ca56b6b43f196b1d7bad6438d1ef5a8d210826"
-    "eeabdd24b8676833717a7ecedb999ae3b9b3012a0d4353c4";
+    "4242424200b9556900000000977bcd31c21caffe32bc3f6a50d082e4d4f84bec70c8b1b1"
+    "8680f379391aa13acbdf003176c898a87db5fd54ae27e8b219cf0676a29cbdb49f6cd0ad"
+    "38d1ef5a8d210826eeabdd24b8676833717a7ecedb999ae3b9b3012a0d4353c4";
 
 // BCRYPT_ECCPRIVATE_BLOB for a P-256 ECDH key from hex X, Y, d.
 std::vector<uint8_t> EccPrivateBlob(const char* x, const char* y, const char* d) {
@@ -690,12 +695,16 @@ bool HmacSha512(const std::vector<uint8_t>& key, const std::vector<uint8_t>& dat
                                      static_cast<ULONG>(data.size()), out.data(), 64));
 }
 
-// A payload's header (bytes 0..39: version 1, provider, reserved, KeyId 1
-// little-endian, salt) and its authenticated bytes (header ||
-// SHA-256(KEK X||Y)), built independently of src/. Empty on failure.
+// A payload's header (bytes 0..47: version 1, provider, reserved, KeyId 1
+// little-endian, salt, dek_created_at little-endian - always the golden
+// time here) and its authenticated bytes (header || SHA-256(KEK X||Y)),
+// built independently of src/. Empty on failure.
 std::vector<uint8_t> IndependentHeader(uint8_t providerType, const std::vector<uint8_t>& salt) {
     std::vector<uint8_t> header = {0x01, providerType, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00};
     header.insert(header.end(), salt.begin(), salt.end());
+    for (int i = 0; i < 8; ++i) {
+        header.push_back(static_cast<uint8_t>(kGoldenDekCreatedAt >> (8 * i)));
+    }
     return header;
 }
 
@@ -786,9 +795,9 @@ bool IndependentWrappingKey(const std::vector<uint8_t>& salt, const std::vector<
 
 // Seals `dek` into a WrappedDekV1 payload with a given wrapping key, salt and
 // nonce, independently of src/: AAD = the authenticated bytes, header
-// (bytes 0..39: version, provider, reserved, KeyId, salt) || SHA-256(KEK
-// X||Y) - the service is bound through the key, not the AAD - then the
-// documented 132-byte layout. `providerType` must name the provider the KEK
+// (bytes 0..47: version, provider, reserved, KeyId, salt, dek_created_at) ||
+// SHA-256(KEK X||Y) - the service is bound through the key, not the AAD -
+// then the documented 140-byte layout. `providerType` must name the provider the KEK
 // actually lives on (1 = TPM, 2 = Software KSP): unwrap routes by it, so a
 // wrong value sends unwrap looking for the KEK on the wrong provider.
 bool SealPayloadIndependently(const std::vector<uint8_t>& aesKey, const std::vector<uint8_t>& salt,
@@ -1129,7 +1138,7 @@ int RunTests() {
             fp_len = static_cast<int32_t>(sizeof(fp));
             rc = hkdfguard_kek_fingerprint(kServiceLifecycle, fp, &fp_len);
             Check(rc == HKDFGUARD_OK && fp_len == HKDFGUARD_KEK_FINGERPRINT_LEN, "kek_fingerprint succeeds for a provisioned service");
-            Check(std::memcmp(fp, lifecycle_wrapped.data() + 100, sizeof(fp)) == 0,
+            Check(std::memcmp(fp, lifecycle_wrapped.data() + hkdfguard::kFingerprintOffset, sizeof(fp)) == 0,
                   "kek_fingerprint equals the fingerprint embedded in a payload wrapped under that KEK");
 
             uint8_t upper_fp[HKDFGUARD_KEK_FINGERPRINT_LEN] = {};
@@ -3949,7 +3958,7 @@ int RunTests() {
             Skip("unwrap: the real-payload mutation sweep (needs elevation)");
         }
 
-        // 30b. A wrapped_len that lies about a real 132-byte buffer: refused
+        // 30b. A wrapped_len that lies about a real 140-byte buffer: refused
         //      as malformed from the length alone, so nothing past the buffer
         //      is read (INT32_MAX would fault if it were).
         {
@@ -3965,7 +3974,7 @@ int RunTests() {
                     std::printf("    (wrapped_len %d: returned %d)\n", lie, r);
                 }
             }
-            Check(bad == 0, "unwrap: wrapped_len of 0, 1, 131, 133 and INT32_MAX are each refused as malformed without reading past the buffer");
+            Check(bad == 0, "unwrap: wrapped_len of 0, 1, 139, 141 and INT32_MAX are each refused as malformed without reading past the buffer");
         }
 
         // 30c. out_len is untouched, nothing is written past the capacity,
@@ -3976,7 +3985,7 @@ int RunTests() {
         {
             const std::string too_long(129, 'a');
             int bad = 0;
-            for (size_t cap : {size_t{32}, size_t{132}, size_t{133}, size_t{4096}}) {
+            for (size_t cap : {size_t{32}, size_t{140}, size_t{141}, size_t{4096}}) {
                 auto out = canary_buffer(cap);
                 int32_t len = static_cast<int32_t>(cap);
                 int32_t r = hkdfguard_kek_fingerprint(too_long.c_str(), out.data(), &len);

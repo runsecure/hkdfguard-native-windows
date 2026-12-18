@@ -1,8 +1,9 @@
 #pragma once
 
-// An encrypt/decrypt session (docs/specs/aead-sessions-v1.md section 5):
-// the keys revealed from one key file for one caller identity and service,
-// kept in protected memory and refreshed in the background.
+// An encrypt/decrypt session (docs/specs/aead-sessions-v1.md sections 5 and
+// 16): the keys revealed from one key file - or, for a wrapped-key session,
+// one payload the caller passes (ADR-0005) - for one caller identity and
+// service, kept in protected memory and refreshed in the background.
 //
 // Locks, always taken in this order, never the reverse:
 //
@@ -20,6 +21,7 @@
 #include "aead_identity.h" // OwnedHandle
 #include "aead_keys.h"     // Budget
 #include "aead_slab.h"     // SessionSlab
+#include "dek_age.h"       // kNoDeadline
 #include "event_log.h"     // AuditOp
 #include "hkdf_errors.h"   // HkdfGuardError
 #include "policy.h"        // SessionPolicy
@@ -49,12 +51,21 @@ namespace hkdfguard::aead {
 
     enum class SessionState { Active, Suspended, Ended };
 
+    // Where a session's DEK came from. A lookup of one kind never finds a
+    // session of the other (spec 16.3), and each kind has its own limit.
+    enum class SessionKind : uint8_t {
+        KeyFile, // hkdfguard_encrypt / hkdfguard_decrypt
+        Payload, // hkdfguard_encrypt_wrapped / hkdfguard_decrypt_wrapped
+    };
+
     // The lookup key of a session, as views: the caller identity's bytes,
-    // the normalized service, the path exactly as passed.
+    // the normalized service, and the key: the path exactly as passed, or
+    // the payload's bytes (compared byte for byte).
     struct SessionKeyView {
         std::span<const uint8_t> identity;
         std::string_view service;
         std::string_view path;
+        SessionKind kind = SessionKind::KeyFile;
     };
 
     struct Session : std::enable_shared_from_this<Session> {
@@ -66,12 +77,15 @@ namespace hkdfguard::aead {
         Session &operator=(Session &&) = delete;
 
         // ---- Fixed at open.
+        SessionKind kind = SessionKind::KeyFile;
         std::vector<uint8_t> identity;
         std::string service; // normalized
-        std::string path;    // exactly as passed
-        std::wstring path_wide; // for audit records
+        std::string path;    // the key file's path exactly as passed, or the payload's bytes
+        std::wstring path_wide; // a key file's path, for its refusal records; empty for a payload
+        SessionSource source;   // the session's key, as its audit records name it
         std::array<uint8_t, kTotalLen> payload{};
-        FILE_ID_INFO file_id{};
+        FILE_ID_INFO file_id{}; // a key file's; zero for a payload
+        uint64_t dek_created_at = 0; // from the payload, authenticated at open
         OwnedHandle token; // the opener's, duplicated for impersonation
         std::array<uint8_t, 32> commitment{};
         Budget *budgets[kAlgorithmCount] = {};
@@ -93,6 +107,10 @@ namespace hkdfguard::aead {
         std::atomic<uint32_t> refresh_seconds{60};
         std::atomic<uint32_t> max_failures{3};
         std::atomic<uint32_t> idle_seconds{900};
+        // The DEK's age deadlines on the wall clock (spec 17.4), from the
+        // policy read at open and by each successful refresh.
+        std::atomic<uint64_t> encrypt_deadline{kNoDeadline};
+        std::atomic<uint64_t> use_deadline{kNoDeadline};
 
         // Past the hard expiry: F > 0 and now - last_reveal > R * (F + 1).
         [[nodiscard]] bool Expired(uint64_t now) const noexcept;
@@ -125,15 +143,16 @@ namespace hkdfguard::aead {
     struct OpenRequest {
         AuditOp op = AuditOp::Encrypt;
         SessionKeyView key;
-        const char *path = nullptr; // the caller's NUL-terminated path (== key.path)
+        const char *path = nullptr; // a key file's NUL-terminated path (== key.path); null for a payload
     };
 
-    // Opens a session (spec 5.2 step 3, after the policy read and the
-    // session-count check): reads the key file, allocates the slab,
-    // reveals, derives, keeps `refresh_token` (the caller's token, already
-    // duplicated by DuplicateForRefresh), pins the DLL, starts the
-    // refresher and writes event 1008. Audits its own failures. Throws
-    // HkdfGuardError. Defined in aead.cpp.
+    // Opens a session (spec 5.2 step 3 and 16.4, after the policy read and
+    // the session-count check): reads the key file, or parses the payload;
+    // allocates the slab, reveals, checks the DEK's age, derives, keeps
+    // `refresh_token` (the caller's token, already duplicated by
+    // DuplicateForRefresh), pins the DLL, starts the refresher and writes
+    // event 1008. Audits its own failures. Throws HkdfGuardError. Defined in
+    // aead.cpp.
     std::shared_ptr<Session> OpenSession(const OpenRequest &request, const SessionPolicy &policy,
                                          OwnedHandle refresh_token);
 

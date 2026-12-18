@@ -100,6 +100,12 @@ Language=English
 %1
 .
 
+MessageId=1016
+SymbolicName=HKDFGUARD_EVT_DEK_REWRAPPED
+Language=English
+%1
+.
+
 MessageId=2000
 SymbolicName=HKDFGUARD_EVT_ACCESS_DENIED
 Language=English
@@ -174,6 +180,12 @@ Language=English
 
 MessageId=2013
 SymbolicName=HKDFGUARD_EVT_PLAINTEXT_DELIVERY_REFUSED
+Language=English
+%1
+.
+
+MessageId=2014
+SymbolicName=HKDFGUARD_EVT_DEK_AGE_LIMIT
 Language=English
 %1
 .

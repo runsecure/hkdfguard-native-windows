@@ -130,29 +130,6 @@ namespace hkdfguard::delivery {
             SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition));
         }
 
-        // Renames the file open as `handle` to `name` in `folder`, the
-        // folder it is in: NtSetInformationFile(FileRenameInformation) with
-        // the folder's handle as RootDirectory, so the name is resolved
-        // against that handle and nothing is looked up by path. Not
-        // SetFileInformationByHandle(FileRenameInfo): kernelbase turns a
-        // bare name there into a path relative to the process's current
-        // directory, which would move the file out of the folder entirely.
-        DWORD RenameThroughHandle(HANDLE handle, HANDLE folder, const std::wstring &name, bool replace) {
-            constexpr ULONG kFileRenameInformation = 10; // FILE_INFORMATION_CLASS, ntifs.h
-            const size_t name_bytes = name.size() * sizeof(wchar_t);
-            std::vector<uint8_t> buffer(sizeof(FILE_RENAME_INFO) + name_bytes);
-            auto *info = reinterpret_cast<FILE_RENAME_INFO *>(buffer.data());
-            info->ReplaceIfExists = replace ? TRUE : FALSE;
-            info->RootDirectory = folder;
-            info->FileNameLength = static_cast<DWORD>(name_bytes);
-            std::memcpy(info->FileName, name.data(), name_bytes);
-            IO_STATUS_BLOCK io{};
-            const NTSTATUS status =
-                NtSetInformationFile(handle, &io, info, static_cast<ULONG>(buffer.size()),
-                                     static_cast<FILE_INFORMATION_CLASS>(kFileRenameInformation));
-            return status < 0 ? RtlNtStatusToDosError(status) : ERROR_SUCCESS;
-        }
-
         // Writes `bytes` as `name` in the folder open as `folder`: a new
         // file beside it, flushed to storage, then renamed into place. The
         // new file inherits the folder's ACL. On failure nothing is left
@@ -274,6 +251,29 @@ namespace hkdfguard::delivery {
             return Wide(service) + (previous ? L".dk-prev" : L".dk");
         }
     } // namespace
+
+    // Renames the file open as `handle` to `name` in `folder`, the
+    // folder it is in: NtSetInformationFile(FileRenameInformation) with
+    // the folder's handle as RootDirectory, so the name is resolved
+    // against that handle and nothing is looked up by path. Not
+    // SetFileInformationByHandle(FileRenameInfo): kernelbase turns a
+    // bare name there into a path relative to the process's current
+    // directory, which would move the file out of the folder entirely.
+    DWORD RenameThroughHandle(HANDLE handle, HANDLE folder, const std::wstring &name, bool replace) {
+        constexpr ULONG kFileRenameInformation = 10; // FILE_INFORMATION_CLASS, ntifs.h
+        const size_t name_bytes = name.size() * sizeof(wchar_t);
+        std::vector<uint8_t> buffer(sizeof(FILE_RENAME_INFO) + name_bytes);
+        auto *info = reinterpret_cast<FILE_RENAME_INFO *>(buffer.data());
+        info->ReplaceIfExists = replace ? TRUE : FALSE;
+        info->RootDirectory = folder;
+        info->FileNameLength = static_cast<DWORD>(name_bytes);
+        std::memcpy(info->FileName, name.data(), name_bytes);
+        IO_STATUS_BLOCK io{};
+        const NTSTATUS status =
+            NtSetInformationFile(handle, &io, info, static_cast<ULONG>(buffer.size()),
+                                 static_cast<FILE_INFORMATION_CLASS>(kFileRenameInformation));
+        return status < 0 ? RtlNtStatusToDosError(status) : ERROR_SUCCESS;
+    }
 
     std::chrono::milliseconds LockWait() {
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE

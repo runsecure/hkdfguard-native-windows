@@ -241,7 +241,7 @@ void OfflineChecks() {
         uint8_t payload[hkdfguard::kTotalLen] = {};
         uint8_t zeros[32] = {};
         hkdfguard::SerializeWrappedDek(hkdfguard::kFormatVersion2, hkdfguard::kProviderTypeTpm, hkdfguard::kCurrentKeyId,
-                                       salt, zeros, zeros, zeros, zeros, payload);
+                                       salt, 0, zeros, zeros, zeros, zeros, payload);
         Check(payload[0] == 2 && hkdfguard::ParseWrappedDek(payload, hkdfguard::kTotalLen).version == 2,
               "wire format: a version 2 payload is written and parsed");
         payload[0] = 3;
@@ -270,7 +270,7 @@ void RoundTrip(const char* service, uint8_t expected_provider, const std::string
     std::vector<uint8_t> wrapped(HKDFGUARD_WRAPPED_MAX_LEN), again(HKDFGUARD_WRAPPED_MAX_LEN);
     int len = HKDFGUARD_WRAPPED_MAX_LEN;
     int rc = hkdfguard_wrap_dek(service, dek.data(), HKDFGUARD_DEK_LEN, wrapped.data(), &len);
-    Check(rc == HKDFGUARD_OK && len == 132, label + ": wrap succeeds (" + std::to_string(rc) + ")");
+    Check(rc == HKDFGUARD_OK && len == HKDFGUARD_WRAPPED_MAX_LEN, label + ": wrap succeeds (" + std::to_string(rc) + ")");
     Check(wrapped[0] == 2 && wrapped[1] == expected_provider, label + ": the payload is version 2, on the expected provider");
     Check(std::memcmp(wrapped.data() + hkdfguard::kFingerprintOffset, fp1, 32) == 0,
           label + ": the payload carries the KEK's fingerprint");
@@ -302,7 +302,7 @@ void RoundTrip(const char* service, uint8_t expected_provider, const std::string
     Check(rc == HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED && back == std::vector<uint8_t>(HKDFGUARD_DEK_LEN, 0),
           label + ": relabeled as version 1, it is refused (-13) before any key is opened, output zeroed");
     int back_len = HKDFGUARD_DEK_LEN;
-    rc = hkdfguard_unwrap_dek("hkdfguardwin.test.v2.nokek", tampered.data(), 132, back.data(), &back_len);
+    rc = hkdfguard_unwrap_dek("hkdfguardwin.test.v2.nokek", tampered.data(), static_cast<int>(tampered.size()), back.data(), &back_len);
     Check(rc == HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED, label + ": ...even for a service with no KEK at all");
 
     {

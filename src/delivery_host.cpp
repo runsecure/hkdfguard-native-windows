@@ -11,6 +11,7 @@
 #include "secure_pages.h"
 #include "service_name.h"    // ServiceToWide
 #include "sp800_108.h"       // kDeliveryKeyLabel
+#include "wall_clock.h"      // FirstWrapTime - a delivered DEK's dek_created_at
 #include "wrap_core.h"       // WrapPayload - the one wrap
 
 #include <windows.h>
@@ -368,7 +369,10 @@ namespace hkdfguard::delivery {
         uint8_t *const ciphertext = nonce + kNonceLen;
         uint8_t *const tag = ciphertext + kKemSeedLen;
         uint8_t *const stamped = tag + kTagLen;
-        SerializeWrappedDekHeader(kFormatVersion2, kek->provider_type(), kek->key_id(), salt, header);
+        // Stamped like every first wrap (wall_clock.h): when the seed was
+        // sealed. Nothing reads it back; it is authenticated like the rest.
+        SerializeWrappedDekHeader(kFormatVersion2, kek->provider_type(), kek->key_id(), salt, FirstWrapTime(),
+                                  header);
         const std::vector<uint8_t> authenticated = BuildWrappedDekAuthenticated(header, fingerprint);
         SecureBuffer<32> key;
         kek->LabeledKey(kDeliveryKeyLabel, service, header, key.span());
@@ -677,7 +681,9 @@ namespace hkdfguard::delivery {
                 SecretMapping::Wipe(key);
 
                 // 9. Wrap, exactly as a plaintext DEK is wrapped.
-                wrapped = WrapPayload(kFormatVersion2, service, dek, payload_out);
+                // A first wrap: stamped now, never with the envelope's
+                // created_at (spec section 17.1).
+                wrapped = WrapPayload(kFormatVersion2, service, dek, FirstWrapTime(), payload_out);
                 SecretMapping::Wipe(dek);
             } // the mapping is wiped and released here, whatever happened
             ScrubStack();

@@ -21,9 +21,10 @@ namespace hkdfguard::aead {
         struct StoredKey {
             std::vector<uint8_t> identity;
             std::string service;
-            std::string path;
+            std::string path; // or the payload's bytes
+            SessionKind kind = SessionKind::KeyFile;
 
-            [[nodiscard]] SessionKeyView view() const noexcept { return {identity, service, path}; }
+            [[nodiscard]] SessionKeyView view() const noexcept { return {identity, service, path, kind}; }
         };
 
         // Each part preceded by its length, so no two keys hash the same way
@@ -57,6 +58,7 @@ namespace hkdfguard::aead {
 
             size_t operator()(const SessionKeyView &k) const noexcept {
                 uint64_t h = 0xcbf29ce484222325ull;
+                MixWord(h, static_cast<uint64_t>(k.kind));
                 Mix(h, k.identity);
                 Mix(h, std::span(reinterpret_cast<const uint8_t *>(k.service.data()), k.service.size()));
                 Mix(h, std::span(reinterpret_cast<const uint8_t *>(k.path.data()), k.path.size()));
@@ -70,7 +72,8 @@ namespace hkdfguard::aead {
             using is_transparent = void;
 
             static bool Same(const SessionKeyView &a, const SessionKeyView &b) noexcept {
-                return a.service == b.service && a.path == b.path && a.identity.size() == b.identity.size() &&
+                return a.kind == b.kind && a.service == b.service && a.path == b.path &&
+                       a.identity.size() == b.identity.size() &&
                        std::equal(a.identity.begin(), a.identity.end(), b.identity.begin());
             }
 
@@ -199,13 +202,19 @@ namespace hkdfguard::aead {
                             ++it;
                         }
                     }
-                    // Opens in progress count: they will be sessions.
-                    if (Map().size() >= policy->max_sessions) {
+                    // Opens in progress count: they will be sessions. Each
+                    // kind against its own limit (spec 16.7).
+                    const size_t limit = request.key.kind == SessionKind::Payload ? policy->max_wrapped_sessions
+                                                                                  : policy->max_sessions;
+                    const auto same_kind = std::ranges::count_if(
+                        Map(), [&](const auto &entry) { return entry.first.kind == request.key.kind; });
+                    if (std::cmp_greater_equal(same_kind, limit)) {
                         full = true;
                     } else {
                         StoredKey key{{request.key.identity.begin(), request.key.identity.end()},
                                       std::string(request.key.service),
-                                      std::string(request.key.path)};
+                                      std::string(request.key.path),
+                                      request.key.kind};
                         Map().emplace(std::move(key), Entry{nullptr, mine});
                     }
                 }
@@ -265,7 +274,7 @@ namespace hkdfguard::aead {
         try {
             SessionMap &map = Map();
             const ExclusiveGuard guard(g_lock);
-            const SessionKeyView key{session.identity, session.service, session.path};
+            const SessionKeyView key{session.identity, session.service, session.path, session.kind};
             const auto it = map.find(key);
             if (it == map.end() || it->second.session.get() != &session) {
                 return false;
@@ -275,6 +284,21 @@ namespace hkdfguard::aead {
         } catch (...) {
             return false; // the map can't be made: it holds nothing to remove
         }
+    }
+
+    bool SessionCache::Release(const SessionKeyView &key) {
+        std::shared_ptr<Session> session;
+        {
+            const ExclusiveGuard guard(g_lock);
+            const auto it = Map().find(key);
+            if (it == Map().end() || !it->second.session) {
+                return false; // none, or an open in progress: not a session yet
+            }
+            session = std::move(it->second.session);
+            Map().erase(it);
+        }
+        RetireSession(session);
+        return true;
     }
 
     std::vector<std::shared_ptr<Session>> SessionCache::Snapshot() {

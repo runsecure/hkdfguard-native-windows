@@ -24,6 +24,9 @@ namespace hkdfguard {
         Unwrap,
         Encrypt,        // hkdfguard_encrypt
         Decrypt,        // hkdfguard_decrypt
+        EncryptWrapped, // hkdfguard_encrypt_wrapped (ADR-0005)
+        DecryptWrapped, // hkdfguard_decrypt_wrapped
+        Rewrap,         // hkdfguard_rewrap_dek, and hkdfguard.exe rewrap
         SessionRefresh, // an encrypt/decrypt session's refresher (session_refresh)
         // Envelope delivery (docs/specs/dek-delivery-v1.md section 11), all
         // hkdfguard.exe's: the library's C functions never deliver.
@@ -50,11 +53,12 @@ namespace hkdfguard {
 
     // A wrap (op Wrap or GenerateAndWrap) or unwrap (op Unwrap) succeeded.
     // Records the payload version, which KEK was used (its fingerprint) and
-    // which payload (SHA-256 of the 132 wrapped bytes) - all public values
-    // that reveal nothing about the DEK - so an unwrap can be matched back
-    // to the wrap that produced it, and a substituted older payload is
-    // visible. `payload` is the wrapped output (wrap) or input (unwrap); it
-    // is only hashed, never logged.
+    // which payload (SHA-256 of the 140 wrapped bytes) and the DEK's
+    // dek_created_at, read from the payload - all public values that reveal
+    // nothing about the DEK - so an unwrap can be matched back to the wrap
+    // that produced it, and a substituted older payload is visible.
+    // `payload` is the wrapped output (wrap) or input (unwrap, after it
+    // authenticated); it is only hashed and its time field read.
     void LogDekOperation(
         AuditOp op,
         const std::string &service,
@@ -94,28 +98,41 @@ namespace hkdfguard {
     void LogDeveloperModeKeyFile() noexcept;
 
     // ---- Encrypt and decrypt sessions (docs/specs/aead-sessions-v1.md
-    // section 10). `keyFile` is the key file path as the caller passed it,
-    // converted to UTF-16 (key_file.h KeyFilePathToWide); it is logged in
-    // quotes. `algorithm` is an HKDFGUARD_AEAD_* value, logged as aesgcm256
-    // or chachapoly. Nothing secret is passed to any of these.
+    // sections 10 and 16.10). `source` names the session's key: a key-file
+    // session's path as the caller passed it, converted to UTF-16 (key_file.h
+    // KeyFilePathToWide) and logged in quotes as key_file; a wrapped-key
+    // session's payload as key_source=payload and payload_sha256.
+    // `algorithm` is an HKDFGUARD_AEAD_* value, logged as aesgcm256 or
+    // chachapoly. Nothing secret is passed to any of these.
+
+    struct SessionSource {
+        bool payload = false; // a wrapped-key session
+        std::wstring fields;  // key_file="..." or key_source=payload payload_sha256=...
+    };
+
+    // A key-file session's source.
+    SessionSource KeyFileSource(const std::wstring &keyFile);
+    // A wrapped-key session's source: `payload` is only hashed.
+    SessionSource PayloadSource(const uint8_t *payload, size_t payloadLen);
 
     // The HKDFGUARD_ERR_* name of `code`, or for the refresher's own
     // results, as event 2009's last_result writes them.
     const wchar_t *AuditCodeName(int32_t code) noexcept;
 
     // A session opened (1008, information), plus 1010 (warning) when it
-    // opened fail-open (max_refresh_failures 0). `payload` is the key
-    // file's 132 bytes, only hashed. `memoryProtection` is secure_pages.h's
+    // opened fail-open (max_refresh_failures 0). `payload` is the session's
+    // 140 bytes, only hashed. `memoryProtection` is secure_pages.h's
     // kMemProt* bits.
     void LogSessionOpened(
         AuditOp op,
         const std::string &service,
-        const std::wstring &keyFile,
+        const SessionSource &source,
         uint8_t providerType,
         uint8_t payloadVersion,
         const uint8_t *kekFingerprint,
         const uint8_t *payload,
         size_t payloadLen,
+        uint64_t dekCreatedAt,
         uint32_t refreshSeconds,
         uint32_t maxRefreshFailures,
         uint32_t idleSeconds,
@@ -123,40 +140,41 @@ namespace hkdfguard {
 
     // A suspended session's refresh succeeded (1009). `failures`: the
     // consecutive failures before it.
-    void LogSessionResumed(const std::string &service, const std::wstring &keyFile, uint32_t failures) noexcept;
+    void LogSessionResumed(const std::string &service, const SessionSource &source, uint32_t failures) noexcept;
 
     // A key's encryption count reached the warning threshold (1011).
     void LogEncryptionBudgetWarning(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, int algorithm,
+        AuditOp op, const std::string &service, const SessionSource &source, int algorithm,
         uint64_t count, uint64_t limit) noexcept;
 
     // A session's key memory could not be locked and policy allowed that
     // (1012). Written once per process; later calls do nothing.
     void LogSessionMemoryUnlocked(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, unsigned long win32Error) noexcept;
+        AuditOp op, const std::string &service, const SessionSource &source, unsigned long win32Error) noexcept;
 
     // A session was suspended (2009): after `failures` consecutive refresh
     // failures, the last `lastResult` (an AuditCodeName, TIMEOUT or
     // DEK_MISMATCH), or because a call found it past its hard expiry
     // (`expired`).
     void LogSessionSuspended(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, bool expired,
+        AuditOp op, const std::string &service, const SessionSource &source, bool expired,
         uint32_t failures, const wchar_t *lastResult) noexcept;
 
     // A key reached its encryption limit (2010). The caller writes it once
     // per key per process.
     void LogEncryptionLimitReached(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, int algorithm, uint64_t limit) noexcept;
+        AuditOp op, const std::string &service, const SessionSource &source, int algorithm, uint64_t limit) noexcept;
 
     // Decrypt tag-check failures on one session (2011), `failures` since the
     // last 2011 for it. The caller rate-limits.
     void LogDecryptAuthFailures(
-        const std::string &service, const std::wstring &keyFile, int algorithm, uint64_t failures) noexcept;
+        const std::string &service, const SessionSource &source, int algorithm, uint64_t failures) noexcept;
 
     // A refresh revealed a DEK that differs from the session's, though the
-    // key file is unchanged (2003, op session_refresh): the KEK or the
-    // provider is not the one that wrapped it.
-    void LogRefreshDekMismatch(const std::string &service, const std::wstring &keyFile) noexcept;
+    // key file (or the stored payload) is unchanged (2003, op
+    // session_refresh): the KEK or the provider is not the one that wrapped
+    // it.
+    void LogRefreshDekMismatch(const std::string &service, const SessionSource &source) noexcept;
 
     // A session's key file was refused, at open (op Encrypt or Decrypt) or
     // by a refresh (SessionRefresh): 2006 for HKDFGUARD_ERR_FILE_PLAINTEXT_KEY,
@@ -167,7 +185,25 @@ namespace hkdfguard {
     // A session could not get the memory protection policy requires
     // (2005, HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED), for `reason`.
     void LogMemoryProtectionFailed(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, const std::wstring &reason) noexcept;
+        AuditOp op, const std::string &service, const SessionSource &source, const std::wstring &reason) noexcept;
+
+    // ---- DEK age and re-wrapping (docs/specs/aead-sessions-v1.md section
+    // 17.7).
+
+    // A DEK refused, or a session ended, by an age limit (2014, warning):
+    // `limitName` is L"encrypt" or L"max"; `future` for a payload dated more
+    // than 300 seconds ahead. `sourceFields` is a SessionSource's fields, or
+    // payload_sha256=... for unwrap and rewrap. The caller writes it once per
+    // payload and limit per process (dek_age.h).
+    void LogDekAgeLimit(AuditOp op, const std::string &service, const std::wstring &sourceFields,
+                        uint64_t dekCreatedAt, const wchar_t *limitName, bool future) noexcept;
+
+    // A DEK was re-wrapped (1016, information). `keyFile` is the key file
+    // hkdfguard.exe rewrap replaced, or null for hkdfguard_rewrap_dek.
+    void LogDekRewrapped(const std::string &service, const uint8_t *oldPayload, size_t oldPayloadLen,
+                         const uint8_t *payload, size_t payloadLen, const uint8_t oldKekFingerprint[32],
+                         const uint8_t kekFingerprint[32], uint8_t providerType, uint64_t dekCreatedAt,
+                         const std::wstring *keyFile) noexcept;
 
     // ---- Envelope delivery (docs/specs/dek-delivery-v1.md section 11).
     // Written by hkdfguard.exe (delivery_host.cpp); their messages live in

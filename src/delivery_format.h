@@ -190,11 +190,11 @@ namespace hkdfguard::delivery {
     // as a DEK and a DEK never opens as a seed:
     //
     //   Version (2) | ProviderType | Reserved (0, 0) | KeyId (1, LE)
-    //   | Salt (32) | Nonce (12) | Ciphertext (64) | Tag (16)
-    //   | KekFingerprint (32)
-    inline constexpr size_t kWrappedSeedHeaderLen = 40; // == wire_format.h's kHeaderLen
+    //   | Salt (32) | DekCreatedAt (8, LE: when the seed was sealed)
+    //   | Nonce (12) | Ciphertext (64) | Tag (16) | KekFingerprint (32)
+    inline constexpr size_t kWrappedSeedHeaderLen = 48; // == wire_format.h's kHeaderLen
     inline constexpr size_t kWrappedSeedLen = kWrappedSeedHeaderLen + 12 + kKemSeedLen + 16 + 32;
-    static_assert(kWrappedSeedLen == 164);
+    static_assert(kWrappedSeedLen == 172);
     inline constexpr size_t kKeyFileLen = kKeyFileFixedLen + kWrappedSeedLen;
 
     struct DeliveryKeyFile {

@@ -299,7 +299,7 @@ std::vector<CorpusEntry> KeylessCorpus(uint8_t version, const char* service,
     std::vector<CorpusEntry> corpus;
     uint8_t salt[kSaltLen] = {}, nonce[kNonceLen] = {}, ct[kCiphertextLen] = {}, tag[kTagLen] = {}, fp[kFingerprintLen] = {};
     std::vector<uint8_t> payload(kTotalLen);
-    SerializeWrappedDek(version, provider_type, kCurrentKeyId, salt, nonce, ct, tag, fp, payload.data());
+    SerializeWrappedDek(version, provider_type, kCurrentKeyId, salt, 0, nonce, ct, tag, fp, payload.data());
     const uint8_t other = version == kFormatVersion2 ? kFormatVersion1 : kFormatVersion2;
 
     corpus.push_back({"empty payload", service, {}, HKDFGUARD_ERR_PAYLOAD_MALFORMED});

@@ -124,7 +124,7 @@ namespace hkdfguard::delivery {
     // ---- Exposed for the tests ------------------------------------------
 
     // Seals a 64-byte seed under the service's version 2 KEK, under the
-    // delivery-key label (sp800_108.h): the 164-byte wrapped seed.
+    // delivery-key label (sp800_108.h): the 172-byte wrapped seed.
     void SealSeed(const std::string &service, std::span<const uint8_t, kKemSeedLen> seed,
                   std::span<uint8_t, kWrappedSeedLen> out);
 

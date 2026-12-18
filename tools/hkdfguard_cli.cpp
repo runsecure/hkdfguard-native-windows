@@ -124,12 +124,15 @@
 #include "delivery_format.h" // Hex, SignerPubkeyFromFile, the envelope's sizes
 #include "delivery_host.h"   // WrapFromEnvelope, PlaintextDeliveryAllowed, the delivery key
 #include "delivery_seal.h"   // SealUnsigned, SignEnvelope, AttachSignature
+#include "delivery_store.h"  // RenameThroughHandle - rewrap's replacement of the key file
 #include "service_name.h"    // NormalizeService
 #include "wire_format.h"     // kTotalLen
 #include "hkdf_errors.h"  // hkdfguard::HkdfGuardError
 #include "kek_v2.h"  // InspectV2Kek, DeleteV2Kek
 #include "key_acl.h" // IsOverBroadSid, IsHostLocalAccountDomain - the --group check
 #include "policy.h"  // LoadPayloadVersionPolicy
+#include "event_log.h" // LogOperationFailure - rewrap's failures, as hkdfguard_rewrap_dek audits them
+#include "rewrap.h"    // RewrapCore - rewrap, the library's own re-wrap
 
 #include <windows.h>
 #include <aclapi.h> // SetSecurityInfo - protecting the key file's DACL on its handle
@@ -292,6 +295,11 @@ namespace {
         std::string serviceName;
     };
 
+    struct RewrapArgs {
+        std::string keyFilePath;
+        std::string serviceName;
+    };
+
     // Where decrypt's value comes from. Unlike a DEK it may be an argument:
     // it is ciphertext.
     enum class ValueSource { Argument, Stdin, File };
@@ -336,6 +344,7 @@ namespace {
             L"  %ls retire --service-name|-sn <name> (--fingerprint|-fp <hex> | --corrupt)\n"
             L"       [--provider tpm|software] [--version 1|2]\n"
             L"  %ls status --service-name|-sn <name>\n"
+            L"  %ls rewrap --key-file-path|-kf <path> --service-name|-sn <name>\n"
             L"  %ls decrypt --key-file-path|-kf <path> --service-name|-sn <name> --algorithm|-alg aesgcm256|chachapoly\n"
             L"       (--value|-v <base64> | --value-stdin | --value-file <path>)\n"
             L"       (--secret-name|-sid <name> [--purpose configuration|cache] | --purpose none | --aad-hex <hex>)\n"
@@ -370,6 +379,10 @@ namespace {
             L"status     reports the payload version, whether the service has a KEK, which provider\n"
             L"           holds it, and its fingerprint, and lists every other key under its name.\n"
             L"           Read-only: never creates or deletes anything.\n"
+            L"rewrap     re-wraps a key file's DEK under the service's current KEK, in place: same\n"
+            L"           DEK, same dek_created_at, new salt and nonce. For KEK rotation and provider\n"
+            L"           migration. The file is replaced atomically, readable by its owner and the\n"
+            L"           one group that could read it before. Who may run it is wrap's rule.\n"
             L"decrypt    decrypts one value written by hkdfguard_encrypt or by a .NET, Go, Java, Node\n"
             L"           or Python port, and prints the plaintext and a newline (--raw: the exact\n"
             L"           bytes; --base64: base64 of them and a newline). The value is bare base64:\n"
@@ -417,6 +430,7 @@ namespace {
             L"  icacls C:\\HkdfGuardKeys /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F\n"
             L"         *S-1-5-32-545:(OI)(CI)RX\n"
             L"  %ls status -sn svc\n"
+            L"  %ls rewrap -kf C:\\HkdfGuardKeys\\app\\key.bin -sn svc\n"
             L"  %ls retire -sn svc -fp <fingerprint printed by provision>\n"
             L"  %ls decrypt -kf C:\\HkdfGuardKeys\\app\\key.bin -sn svc -alg aesgcm256 -sid ConnectionStrings:Db\n"
             L"         -v ($value -replace '^enc::v\\d+::', '')\n"
@@ -428,13 +442,14 @@ namespace {
             L"program that needs it instead.\n",
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
-            kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName);
+            kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
+            kProgramName);
     }
 
     // The subcommand list every "missing/unknown subcommand" error names.
     // The other platforms' tools word it the same way (tests/test_cli.ps1).
     constexpr char kSubcommandList[] =
-        "`provision`, `wrap`, `retire`, `status` or `decrypt`, or a delivery command (`delivery-key`, "
+        "`provision`, `wrap`, `rewrap`, `retire`, `status` or `decrypt`, or a delivery command (`delivery-key`, "
         "`delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`)";
 
     // Stores a flag's value, refusing a second one rather than letting the
@@ -744,6 +759,37 @@ namespace {
             throw CliError(flag + " requires a value, but the next argument starts with '-'");
         }
         return value;
+    }
+
+    // rewrap (docs/specs/aead-sessions-v1.md section 17.6): every flag at
+    // most once, no value starting with '-', wrap's own flags refused by
+    // name - rewrap keeps the key file's DEK and its readers.
+    ParseOutcome ParseRewrapArgs(int argc, char *argv[], RewrapArgs &out) {
+        std::optional<std::string> keyFilePath;
+        std::optional<std::string> serviceName;
+        for (int i = 2; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                return ParseOutcome::Help;
+            }
+            if (arg == "--service-name" || arg == "-sn") {
+                SetOnce(serviceName, "--service-name", DecryptFlagValue(argc, argv, i, arg, "--service-name"));
+            } else if (arg == "--key-file-path" || arg == "-kf") {
+                SetOnce(keyFilePath, "--key-file-path", DecryptFlagValue(argc, argv, i, arg, "--key-file-path"));
+            } else if (arg == "--dek-stdin" || arg == "--dek-file" || arg == "--dek-envelope-stdin" ||
+                       arg == "--dek-envelope-file" || arg == "--force" || arg == "-f" || arg == "--group" ||
+                       arg == "-g" || arg == "--fingerprint" || arg == "-fp") {
+                throw CliError(arg + " is not valid for `rewrap`: it re-wraps the key file's own DEK, in place, "
+                                     "keeping its readers");
+            } else {
+                throw CliError("unrecognized argument for `rewrap`: " + arg);
+            }
+        }
+        if (!keyFilePath) throw CliError("rewrap: missing required --key-file-path|-kf");
+        if (!serviceName) throw CliError("rewrap: missing required --service-name|-sn");
+        out.keyFilePath = *keyFilePath;
+        out.serviceName = *serviceName;
+        return ParseOutcome::Run;
     }
 
     // Even-length hex, either case, as bytes; nullopt for anything else. An
@@ -1210,6 +1256,8 @@ namespace {
             case HKDFGUARD_ERR_CIPHERTEXT_MALFORMED: return "HKDFGUARD_ERR_CIPHERTEXT_MALFORMED";
             case HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED: return "HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED";
             case HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED: return "HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED";
+            case HKDFGUARD_ERR_KEY_ROTATION_REQUIRED: return "HKDFGUARD_ERR_KEY_ROTATION_REQUIRED";
+            case HKDFGUARD_ERR_PAYLOAD_EXPIRED: return "HKDFGUARD_ERR_PAYLOAD_EXPIRED";
             case HKDFGUARD_ERR_DELIVERY_UNSUPPORTED: return "HKDFGUARD_ERR_DELIVERY_UNSUPPORTED";
             case HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND: return "HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND";
             case HKDFGUARD_ERR_ENVELOPE_MALFORMED: return "HKDFGUARD_ERR_ENVELOPE_MALFORMED";
@@ -1240,7 +1288,7 @@ namespace {
             case HKDFGUARD_ERR_INTERNAL_ERROR: return "an internal error occurred in HkdfGuard.dll";
             case HKDFGUARD_ERR_PROCESS_HARDENING_FAILED: return "could not harden this process against memory disclosure (crash-report heap, same-user debugging and code injection)";
             case HKDFGUARD_ERR_INVALID_SERVICE_NAME: return "service name is missing or malformed (ASCII letters, digits and '.' only, 1-128 bytes, not starting with '.', no \"..\")";
-            case HKDFGUARD_ERR_POLICY_INVALID: return "invalid machine policy: HKLM\\Software\\Policies\\HkdfGuard\\KeyStoragePolicy is not 0, 1 or 2, or SecurityModel or ClassicalMode is not 0 or 1";
+            case HKDFGUARD_ERR_POLICY_INVALID: return "invalid machine policy: HKLM\\Software\\Policies\\HkdfGuard\\KeyStoragePolicy is not 0, 1 or 2, SecurityModel or ClassicalMode is not 0 or 1, a Session* value is out of range, or PayloadEncryptMaxAgeSeconds / PayloadMaxAgeSeconds is not 60..315360000 or the encrypt limit is above the other";
             case HKDFGUARD_ERR_WIN_GROUP_INVALID: return "a KeyUseGroups or DeployerGroups policy entry is unresolvable, not a group, over-broad, or not host-local (or a deployer group's members could not be read)";
             case HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH: return "wrapped payload was not produced under this service's current KEK";
             case HKDFGUARD_ERR_KEK_NOT_FOUND: return "no KEK is provisioned for this service";
@@ -1261,6 +1309,8 @@ namespace {
             case HKDFGUARD_ERR_CIPHERTEXT_MALFORMED: return kValueMalformed;
             case HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED: return "the value failed authentication: wrong key file, service, secret name, purpose or algorithm, or the value was altered";
             case HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED: return "the session's keys could not be locked into memory as the SessionRequireLockedMemory policy requires (event 2005 in the Application log says why)";
+            case HKDFGUARD_ERR_KEY_ROTATION_REQUIRED: return "the DEK is older than the policy's PayloadEncryptMaxAgeSeconds: encrypt with a new DEK; values it made still decrypt";
+            case HKDFGUARD_ERR_PAYLOAD_EXPIRED: return "the DEK is older than the policy's PayloadMaxAgeSeconds, or dated more than 300 seconds ahead of this host's clock while an age limit is set, and can't be used (event 2014 in the Application log gives its dek_created_at and which limit)";
             case HKDFGUARD_ERR_DELIVERY_UNSUPPORTED: return "envelope delivery is unavailable here: this Windows has no CNG ML-KEM-1024 and ML-DSA-87 (Windows 11 24H2 or Windows Server 2025 and later), or ClassicalMode is 1";
             case HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND: return "the service has no delivery key; run `hkdfguard delivery-key create` first";
             case HKDFGUARD_ERR_ENVELOPE_MALFORMED: return "not a delivery envelope this version understands";
@@ -3716,6 +3766,253 @@ namespace {
         Printf(stdout, "delivered in envelope %s, signed by %s\n", envelopeId.c_str(), signer.c_str());
     }
 
+    // MARK: - Run: rewrap
+
+    // Seconds since the Unix epoch as RFC 3339 UTC, e.g. 2026-12-16T09:30:00Z
+    // (Howard Hinnant's civil_from_days).
+    std::string Rfc3339Utc(uint64_t secs) {
+        const int64_t days = static_cast<int64_t>(secs / 86400);
+        const uint64_t rem = secs % 86400;
+        const int64_t z = days + 719468;
+        const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+        const int64_t doe = z - era * 146097;
+        const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        const int64_t mp = (5 * doy + 2) / 153;
+        const int64_t day = doy - (153 * mp + 2) / 5 + 1;
+        const int64_t month = mp < 10 ? mp + 3 : mp - 9;
+        const int64_t year = yoe + era * 400 + (month <= 2 ? 1 : 0);
+        char text[32];
+        std::snprintf(text, sizeof(text), "%04lld-%02lld-%02lldT%02llu:%02llu:%02lluZ", static_cast<long long>(year),
+                      static_cast<long long>(month), static_cast<long long>(day),
+                      static_cast<unsigned long long>(rem / 3600), static_cast<unsigned long long>(rem % 3600 / 60),
+                      static_cast<unsigned long long>(rem % 60));
+        return text;
+    }
+
+    // Whether `sid` is the well-known SID `type`.
+    bool IsWellKnown(PSID sid, WELL_KNOWN_SID_TYPE type) {
+        BYTE buffer[SECURITY_MAX_SID_SIZE];
+        DWORD size = sizeof(buffer);
+        return CreateWellKnownSid(type, nullptr, buffer, &size) && EqualSid(sid, buffer);
+    }
+
+    // The one reader a key file grants besides its owner, as wrap --group
+    // wrote it, read from the file's own DACL through `file`. Allow ACEs for
+    // the file's owner, this process's owner, SYSTEM and Administrators
+    // don't count: the new file grants this process's owner itself. More
+    // than one other principal is not a file wrap wrote, and is refused
+    // rather than guessed at.
+    std::optional<std::vector<BYTE>> KeyFileReader(HANDLE file, const std::string &path,
+                                                   const std::vector<BYTE> &processOwner) {
+        PSID owner = nullptr;
+        PACL dacl = nullptr;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        const DWORD rc = GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                         &owner, nullptr, &dacl, nullptr, &sd);
+        if (rc != ERROR_SUCCESS) {
+            throw CliError("could not read the access list of " + path + ": " + FormatWin32Error(rc));
+        }
+        std::optional<std::vector<BYTE>> reader;
+        std::string error;
+        for (DWORD i = 0; dacl != nullptr && i < dacl->AceCount && error.empty(); ++i) {
+            void *raw = nullptr;
+            if (!GetAce(dacl, i, &raw)) {
+                continue;
+            }
+            const auto *header = static_cast<const ACE_HEADER *>(raw);
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE || (header->AceFlags & INHERIT_ONLY_ACE) != 0) {
+                continue;
+            }
+            PSID sid = &static_cast<ACCESS_ALLOWED_ACE *>(raw)->SidStart;
+            if ((owner != nullptr && EqualSid(sid, owner)) ||
+                EqualSid(sid, const_cast<BYTE *>(processOwner.data())) || IsWellKnown(sid, WinLocalSystemSid) ||
+                IsWellKnown(sid, WinBuiltinAdministratorsSid)) {
+                continue;
+            }
+            if (reader.has_value() && EqualSid(sid, reader->data())) {
+                continue;
+            }
+            if (reader.has_value()) {
+                error = path + " grants access to more than one account or group besides its owner, so it is not a "
+                               "key file wrap wrote; nothing was changed";
+                break;
+            }
+            reader.emplace(GetLengthSid(sid));
+            CopySid(static_cast<DWORD>(reader->size()), reader->data(), sid);
+        }
+        LocalFree(sd);
+        if (!error.empty()) {
+            throw CliError(error);
+        }
+        return reader;
+    }
+
+    // Reads up to `out.size()` bytes from the start of `file`; returns how
+    // many.
+    size_t ReadAllFrom(HANDLE file, std::span<uint8_t> out) {
+        size_t total = 0;
+        while (total < out.size()) {
+            DWORD got = 0;
+            if (!ReadFile(file, out.data() + total, static_cast<DWORD>(out.size() - total), &got, nullptr)) {
+                throw CliError("read failed: " + FormatWin32Error(GetLastError()));
+            }
+            if (got == 0) {
+                break;
+            }
+            total += got;
+        }
+        return total;
+    }
+
+    // rewrap (docs/specs/aead-sessions-v1.md section 17.6): the key file's
+    // DEK moved by the library's own re-wrap (rewrap.h) to the service's
+    // current KEK, then written over the file atomically - a new file
+    // beside it with wrap's access list, flushed, and renamed over it
+    // through the folder's handle. Any failure leaves the original as it was
+    // and removes the new file.
+    void RunRewrap(RewrapArgs &args) {
+        const std::string service = DeliveryService(args.serviceName); // charset, then normalized
+        const std::string &path = args.keyFilePath;
+        RequireExactPathNames(path, "--key-file-path " + path);
+        RequireLocalDrivePath(path, path);
+        if (!ValidateOutputPathIsReal(path)) {
+            throw CliError(path + " does not exist; rewrap replaces an existing key file");
+        }
+
+        // 1. Authorized as wrap is: only a deployer may persist a key file.
+        RequireMayPersistKeyFiles();
+
+        // 2. The key file, with every hkdfguard_open_file check.
+        std::array<uint8_t, HKDFGUARD_WRAPPED_MAX_LEN> old{};
+        int oldLen = static_cast<int>(old.size());
+        if (const int rc = hkdfguard_open_file(path.c_str(), old.data(), &oldLen); rc != HKDFGUARD_OK) {
+            throw CliError(path + ": " + StatusName(rc) + ": " + DescribeStatus(rc));
+        }
+
+        // Its readers, from the file reached by the walk, for the new one.
+        const std::string full = FullPath(path);
+        const std::vector<BYTE> processOwner = GetProcessOwnerSid();
+        std::optional<std::vector<BYTE>> reader;
+        {
+            hkdfguard_nofollow::FolderChain chain = WalkToParent(full, path);
+            hkdfguard_nofollow::Handle leaf;
+            DWORD err = 0;
+            if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, READ_CONTROL | FILE_READ_ATTRIBUTES,
+                                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+                                                  FILE_NON_DIRECTORY_FILE, nullptr, leaf, err)) {
+                throw CliError("failed to open " + path + ": " + FormatWin32Error(err));
+            }
+            RequireRealObjectAtExpectedPath(leaf.get(), full, path, /*allowDirectory=*/false);
+            reader = KeyFileReader(leaf.get(), path, processOwner);
+        }
+        const bool hasReader = reader.has_value();
+        const KeyFileSecurity security(processOwner, std::move(reader));
+
+        // 3. The re-wrap, in the library's code: the DEK never leaves it.
+        std::array<uint8_t, hkdfguard::kTotalLen> fresh{};
+        hkdfguard::RewrapResult result;
+        const std::wstring keyFileWide = Utf8ToWide(path);
+        try {
+            result = hkdfguard::RewrapCore(service, std::span<const uint8_t>(old.data(), static_cast<size_t>(oldLen)),
+                                           fresh, &keyFileWide);
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            hkdfguard::LogOperationFailure(hkdfguard::AuditOp::Rewrap, service, e.code());
+            if (e.code() == HKDFGUARD_ERR_KEK_NOT_FOUND) {
+                throw CliError("no KEK is provisioned for service \"" + service + "\"; run `" + kProgramNameNarrow +
+                               " provision --service-name " + service + "` first; nothing was changed");
+            }
+            throw CliError(path + ": " + StatusName(e.code()) + ": " + DescribeStatus(e.code()) +
+                           "; nothing was changed");
+        }
+
+        // 4. Replaced atomically. The new file is staged beside the old one
+        // under a random name, with wrap's protected access list, flushed;
+        // then, if the old file still holds the bytes that were re-wrapped,
+        // renamed over it through the folder's handle.
+        hkdfguard_nofollow::FolderChain chain = WalkToParent(full, path);
+        RequireTrustedKeyFileFolders(chain, path);
+        std::vector<BYTE> random(8);
+        FillRandom(random);
+        std::wstring temp = L"." + chain.leaf + L".rewrap.";
+        for (const uint8_t byte : random) {
+            temp.push_back(L"0123456789abcdef"[byte >> 4]);
+            temp.push_back(L"0123456789abcdef"[byte & 0x0F]);
+        }
+        SECURITY_ATTRIBUTES sa = security.attributes();
+        hkdfguard_nofollow::Handle staged;
+        DWORD err = 0;
+        if (!hkdfguard_nofollow::OpenRelative(chain.parent(), temp, GENERIC_WRITE | DELETE | WRITE_DAC, 0, FILE_CREATE,
+                                              FILE_NON_DIRECTORY_FILE, sa.lpSecurityDescriptor, staged, err)) {
+            throw CliError("could not create a new key file beside " + path + ": " + FormatWin32Error(err) +
+                           "; nothing was changed");
+        }
+        bool published = false;
+        auto discard = [&]() noexcept {
+            if (!published) {
+                FILE_DISPOSITION_INFO disposition{};
+                disposition.DeleteFile = TRUE;
+                SetFileInformationByHandle(staged.get(), FileDispositionInfo, &disposition, sizeof(disposition));
+            }
+        };
+        try {
+            const DWORD protectError = SetSecurityInfo(
+                staged.get(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                nullptr, nullptr, security.Dacl(), nullptr);
+            if (protectError != ERROR_SUCCESS) {
+                throw CliError("failed to protect the new key file's access list: " + FormatWin32Error(protectError));
+            }
+            DWORD written = 0;
+            if (!WriteFile(staged.get(), fresh.data(), static_cast<DWORD>(fresh.size()), &written, nullptr) ||
+                written != fresh.size()) {
+                throw CliError("failed to write the new key file: " + FormatWin32Error(GetLastError()));
+            }
+            if (!FlushFileBuffers(staged.get())) {
+                throw CliError("failed to flush the new key file: " + FormatWin32Error(GetLastError()));
+            }
+
+            // The file at the path must still be the one re-wrapped: a
+            // change since it was read is not overwritten.
+            {
+                hkdfguard_nofollow::Handle current;
+                if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                                                      FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr,
+                                                      current, err)) {
+                    throw CliError("failed to open " + path + " again: " + FormatWin32Error(err));
+                }
+                RequireRealObjectAtExpectedPath(current.get(), full, path, /*allowDirectory=*/false);
+                std::array<uint8_t, HKDFGUARD_WRAPPED_MAX_LEN + 1> now{};
+                const size_t nowLen = ReadAllFrom(current.get(), now);
+                if (std::cmp_not_equal(nowLen, oldLen) || !std::equal(old.begin(), old.begin() + oldLen, now.begin())) {
+                    throw CliError(path + " changed while it was being re-wrapped");
+                }
+            }
+
+            // Renamed relative to the folder's handle: the name is replaced
+            // in that folder, whatever its path now names.
+            const DWORD renameError =
+                hkdfguard::delivery::RenameThroughHandle(staged.get(), chain.parent(), chain.leaf, /*replace=*/true);
+            if (renameError != ERROR_SUCCESS) {
+                throw CliError("failed to replace " + path + ": " + FormatWin32Error(renameError));
+            }
+            published = true;
+        } catch (...) {
+            discard();
+            SecureZeroMemory(fresh.data(), fresh.size());
+            throw;
+        }
+
+        // 5. One line.
+        std::string access = hasReader ? "owner read/write + one group read-only" : "owner read/write";
+        Printf(stdout, "re-wrapped %s (service \"%s\", %s): old KEK %s, new KEK %s, dek_created_at %s\n",
+               path.c_str(), service.c_str(), access.c_str(),
+               hkdfguard::delivery::Hex(std::span<const uint8_t>(result.old_fingerprint)).c_str(),
+               hkdfguard::delivery::Hex(std::span<const uint8_t>(result.wrapped.fingerprint)).c_str(),
+               Rfc3339Utc(result.wrapped.dek_created_at).c_str());
+        SecureZeroMemory(fresh.data(), fresh.size());
+        SecureZeroMemory(old.data(), old.size());
+    }
+
     // MARK: - Run: decrypt
 
     // Most text a value may be, from stdin or a file (section 15.2).
@@ -4910,6 +5207,9 @@ int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): pr
     }
     if (command == "decrypt") {
         return Dispatch<DecryptArgs>(argc, argv.data(), ParseDecryptArgs, RunDecrypt);
+    }
+    if (command == "rewrap") {
+        return Dispatch<RewrapArgs>(argc, argv.data(), ParseRewrapArgs, RunRewrap);
     }
     if (command == "delivery-key") {
         return Dispatch<DeliveryKeyArgs>(argc, argv.data(), ParseDeliveryKeyArgs, RunDeliveryKey);

@@ -15,7 +15,7 @@
 //   - The argument checks answer in the documented order: out_len, the
 //     capacity's sign, the service name, the size (BUFFER_TOO_SMALL reports
 //     32, and only below it), `out`.
-//   - A payload that isn't 132 bytes of a known version and shape gets its
+//   - A payload that isn't 140 bytes of a known version and shape gets its
 //     documented refusal, before any key is touched.
 //   - Never INTERNAL_ERROR.
 //

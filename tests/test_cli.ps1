@@ -194,9 +194,9 @@ try {
     # ---- 3. An unrecognized top-level command. ----
     $r = Invoke-Cli @("frobnicate")
     Check ($r.ExitCode -eq 2) "unrecognized command exits 2"
-    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "an unknown subcommand gets the other platforms' wording, naming every subcommand"
+    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `rewrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "an unknown subcommand gets the other platforms' wording, naming every subcommand"
     $r = Invoke-Cli @()
-    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "a missing subcommand gets the other platforms' wording, naming every subcommand"
+    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `rewrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "a missing subcommand gets the other platforms' wording, naming every subcommand"
     Check ($r.StdErr -match "--dek-stdin \| --dek-file <path>") "the usage text shows both DEK sources"
     $r = Invoke-Cli @("provision", "--service-name", "svc", "--force")
     Check (($r.ExitCode -eq 2) -and ($r.StdErr -match 'is not valid for `provision`; it belongs to `wrap`')) "provision refuses wrap-only flags, as on Linux"
@@ -211,6 +211,28 @@ try {
         $r = Invoke-Cli $case[0]
         Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "give $($case[1]) at most once")) "a repeated $($case[1]) is a usage error ($($case[0] -join ' '))"
     }
+
+    # rewrap (docs/specs/aead-sessions-v1.md section 17.6): usage errors exit 2,
+    # before any file or key is touched.
+    foreach ($case in @(
+            @(@("rewrap", "-sn", "svc"), "rewrap: missing required --key-file-path"),
+            @(@("rewrap", "-kf", "a.key"), "rewrap: missing required --service-name"),
+            @(@("rewrap", "-kf", "a.key", "-kf", "b.key", "-sn", "svc"), "give --key-file-path at most once"),
+            @(@("rewrap", "-kf", "a.key", "-sn", "a", "-sn", "b"), "give --service-name at most once"),
+            @(@("rewrap", "-kf", "-sn", "svc"), "requires a value, but the next argument starts with '-'"),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--force"), 'is not valid for `rewrap`'),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--dek-stdin"), 'is not valid for `rewrap`'),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--group", "x"), 'is not valid for `rewrap`'),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--bogus"), 'unrecognized argument for `rewrap`'))) {
+        $r = Invoke-Cli $case[0]
+        Check (($r.ExitCode -eq 2) -and ($r.StdErr.Contains($case[1]))) "rewrap usage error: $($case[0] -join ' ')"
+    }
+    $r = Invoke-Cli @("rewrap", "--help")
+    Check (($r.ExitCode -eq 0) -and ($r.StdErr -match "rewrap --key-file-path\|-kf <path> --service-name\|-sn <name>")) "rewrap --help prints the usage, naming rewrap"
+    # The usage text names no flag that takes a time: dek_created_at is
+    # only ever the library's (spec 17.8).
+    $r = Invoke-Cli @("--help")
+    Check (-not ($r.StdErr -match "--created|--dek-created|--time|--date")) "no command takes a DEK creation time"
 
     # An over-long service name is refused by the CLI, before the library sees it.
     $r = Invoke-Cli @("provision", "-sn", ("a" * 129))
@@ -535,7 +557,7 @@ try {
         "wrap", "--key-file-path", $unicodeKeyFile, "--service-name", $neverProvisionedService, "--dek-stdin") -StdIn $validB64
     Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "no KEK is provisioned for service")) "wrap: a non-ASCII key-file path passes the path checks and reaches the KEK lookup"
     Check (-not (Test-Path -LiteralPath $unicodeKeyFile)) "wrap: a non-ASCII key-file path against a never-provisioned service creates no file"
-    [System.IO.File]::WriteAllBytes($unicodeKeyFile, (New-Object byte[] 132))
+    [System.IO.File]::WriteAllBytes($unicodeKeyFile, (New-Object byte[] 140))
     $r = Invoke-Cli @(
         "wrap", "--key-file-path", $unicodeKeyFile, "--service-name", $neverProvisionedService, "--dek-stdin") -StdIn $validB64
     Check (($r.ExitCode -eq 1) -and ($r.StdErr -match [regex]::Escape($unicodeKeyFile)) -and ($r.StdErr -match "already exists")) "wrap: an existing file at a non-ASCII path is refused under exactly the path typed"
@@ -918,7 +940,7 @@ try {
         $ru = Invoke-Cli @("wrap", "--key-file-path", $unicodeWrapFile, "--service-name", $serviceName, "--dek-stdin") -StdIn $dekB64
         Check ($ru.ExitCode -eq 0) "full wrap to a non-ASCII key-file path succeeds (elevated)"
         if ($ru.ExitCode -ne 0) { Write-Host "    stderr: $($ru.StdErr)" }
-        Check ((Test-Path -LiteralPath $unicodeWrapFile) -and ((Get-Item -LiteralPath $unicodeWrapFile).Length -eq 132)) "the key file exists under exactly the non-ASCII name given, holding a 132-byte payload"
+        Check ((Test-Path -LiteralPath $unicodeWrapFile) -and ((Get-Item -LiteralPath $unicodeWrapFile).Length -eq 140)) "the key file exists under exactly the non-ASCII name given, holding a 140-byte payload"
 
         $ownerOnlyFile = Join-Path $workDir "owner-only.key"
         $ro = Invoke-Cli @(
@@ -931,13 +953,13 @@ try {
             Check ($ro.StdOut -match "owner read/write, service") "without --group, the success line says owner read/write only"
             # The library's own key-file trust rule accepts it.
             $roBytes = [System.IO.File]::ReadAllBytes($ownerOnlyFile)
-            Check ($roBytes.Length -eq 132) "the owner-only key file holds a 132-byte payload"
+            Check ($roBytes.Length -eq 140) "the owner-only key file holds a 140-byte payload"
         }
 
         $providerName = $null
         if ($r.ExitCode -eq 0) {
             $bytes = [System.IO.File]::ReadAllBytes($happyKeyFile)
-            Check ($bytes.Length -eq 132) "CLI-produced wrapped file is 132 bytes"
+            Check ($bytes.Length -eq 140) "CLI-produced wrapped file is 140 bytes"
             $embedded = -join ($bytes[100..131] | ForEach-Object { $_.ToString("x2") })
             Check ($embedded -eq $kekFingerprint) "the fingerprint provision printed is the one embedded in the payload (bytes 100..131)"
 

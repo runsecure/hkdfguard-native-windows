@@ -68,6 +68,7 @@ jobs:
           - fuzz_decrypt
           - fuzz_encrypt_round_trip
           - fuzz_aead_threads
+          - fuzz_wrapped
           - fuzz_cli_decrypt
           - fuzz_kek_dacl
           - fuzz_v2_kdf

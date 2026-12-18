@@ -546,11 +546,37 @@ namespace hkdfguard {
         constexpr wchar_t kSessionMaxSessionsValue[] = L"SessionMaxSessions";
         constexpr wchar_t kSessionRequireLockedMemoryValue[] = L"SessionRequireLockedMemory";
         constexpr wchar_t kSessionUseVbsEnclaveValue[] = L"SessionUseVbsEnclave";
+        constexpr wchar_t kSessionMaxWrappedSessionsValue[] = L"SessionMaxWrappedSessions";
+        constexpr wchar_t kPayloadEncryptMaxAgeSecondsValue[] = L"PayloadEncryptMaxAgeSeconds";
+        constexpr wchar_t kPayloadMaxAgeSecondsValue[] = L"PayloadMaxAgeSeconds";
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
         SRWLOCK g_testSessionPolicyLock = SRWLOCK_INIT;
         std::optional<SessionPolicy> g_testSessionPolicyOverride;
+        SRWLOCK g_testPayloadAgeLock = SRWLOCK_INIT;
+        std::optional<PayloadAgePolicy> g_testPayloadAgeOverride;
 #endif
+
+        // A missing policy key means "never configured": every value takes
+        // its default. One that exists but can't be opened may hold
+        // anything, so it fails closed.
+        enum class PolicyKeyState { Present, Absent, Unreadable };
+
+        PolicyKeyState ProbePolicyKey() noexcept
+        {
+            HKEY probe = nullptr;
+            const LONG openStatus = OpenPolicyKey(probe);
+            if (openStatus == ERROR_SUCCESS)
+            {
+                RegCloseKey(probe);
+                return PolicyKeyState::Present;
+            }
+            if (openStatus == ERROR_FILE_NOT_FOUND || openStatus == ERROR_PATH_NOT_FOUND)
+            {
+                return PolicyKeyState::Absent;
+            }
+            return PolicyKeyState::Unreadable;
+        }
     } // namespace
 
     bool SessionPolicyValid(const SessionPolicy &p) noexcept
@@ -559,7 +585,8 @@ namespace hkdfguard {
                p.max_refresh_failures <= 100 &&
                (p.max_refresh_failures != 0 || p.allow_fail_open) &&
                p.idle_seconds >= 1 && p.idle_seconds <= 86400 &&
-               p.max_sessions >= 1 && p.max_sessions <= kMaxSessionsCeiling;
+               p.max_sessions >= 1 && p.max_sessions <= kMaxSessionsCeiling &&
+               p.max_wrapped_sessions >= 1 && p.max_wrapped_sessions <= kMaxWrappedSessionsCeiling;
     }
 
     std::optional<uint32_t> ParseSessionDword(bool found, bool readable, unsigned long type, unsigned long value,
@@ -603,18 +630,14 @@ namespace hkdfguard {
         // As LoadEffectivePolicy: a missing policy key means "never
         // configured", and every value takes its default; a key that exists
         // but can't be opened may hold anything, so it fails closed.
-        HKEY probe = nullptr;
-        const LONG openStatus = OpenPolicyKey(probe);
-        if (openStatus == ERROR_SUCCESS)
+        switch (ProbePolicyKey())
         {
-            RegCloseKey(probe);
-        }
-        else if (openStatus == ERROR_FILE_NOT_FOUND || openStatus == ERROR_PATH_NOT_FOUND)
-        {
+        case PolicyKeyState::Present:
+            break;
+        case PolicyKeyState::Absent:
             return SessionPolicy{};
-        }
-        else
-        {
+        case PolicyKeyState::Unreadable:
+        default:
             return std::nullopt;
         }
 
@@ -644,11 +667,91 @@ namespace hkdfguard {
         policy.allow_fail_open = read(kSessionAllowFailOpenValue, 0, 1, defaults.allow_fail_open ? 1 : 0) == 1;
         policy.idle_seconds = read(kSessionIdleSecondsValue, 1, 86400, defaults.idle_seconds);
         policy.max_sessions = read(kSessionMaxSessionsValue, 1, kMaxSessionsCeiling, defaults.max_sessions);
+        policy.max_wrapped_sessions =
+            read(kSessionMaxWrappedSessionsValue, 1, kMaxWrappedSessionsCeiling, defaults.max_wrapped_sessions);
         policy.require_locked_memory =
             read(kSessionRequireLockedMemoryValue, 0, 1, defaults.require_locked_memory ? 1 : 0) == 1;
         policy.use_vbs_enclave = read(kSessionUseVbsEnclaveValue, 0, 1, defaults.use_vbs_enclave ? 1 : 0) == 1;
 
         if (!valid || !SessionPolicyValid(policy))
+        {
+            return std::nullopt;
+        }
+        return policy;
+    }
+
+    bool PayloadAgePolicyValid(const PayloadAgePolicy &p) noexcept
+    {
+        const auto in_range = [](const std::optional<uint32_t> &v) {
+            return !v.has_value() || (*v >= kPayloadAgeMin && *v <= kPayloadAgeMax);
+        };
+        if (!in_range(p.encrypt_max_age_seconds) || !in_range(p.max_age_seconds))
+        {
+            return false;
+        }
+        // The encrypt limit may not exceed the other.
+        return !p.encrypt_max_age_seconds.has_value() || !p.max_age_seconds.has_value() ||
+               *p.encrypt_max_age_seconds <= *p.max_age_seconds;
+    }
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    void SetTestPayloadAgePolicyOverride(std::optional<PayloadAgePolicy> policy)
+    {
+        AcquireSRWLockExclusive(&g_testPayloadAgeLock);
+        g_testPayloadAgeOverride = policy;
+        ReleaseSRWLockExclusive(&g_testPayloadAgeLock);
+    }
+#endif
+
+    std::optional<PayloadAgePolicy> LoadPayloadAgePolicy() noexcept
+    {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        {
+            AcquireSRWLockShared(&g_testPayloadAgeLock);
+            const std::optional<PayloadAgePolicy> overridden = g_testPayloadAgeOverride;
+            ReleaseSRWLockShared(&g_testPayloadAgeLock);
+            if (overridden.has_value())
+            {
+                return PayloadAgePolicyValid(*overridden) ? overridden : std::nullopt;
+            }
+        }
+#endif
+        switch (ProbePolicyKey())
+        {
+        case PolicyKeyState::Present:
+            break;
+        case PolicyKeyState::Absent:
+            return PayloadAgePolicy{};
+        case PolicyKeyState::Unreadable:
+        default:
+            return std::nullopt;
+        }
+
+        bool valid = true;
+        auto read = [&valid](const wchar_t *name) -> std::optional<uint32_t> {
+            const PolicyDword dword = ReadPolicyDword(name);
+            if (!dword.opened())
+            {
+                valid = false;
+                return std::nullopt;
+            }
+            if (dword.queryStatus == ERROR_FILE_NOT_FOUND)
+            {
+                return std::nullopt; // absent: no limit
+            }
+            const std::optional<uint32_t> parsed = ParseSessionDword(
+                true, dword.readable(), dword.type, dword.value, kPayloadAgeMin, kPayloadAgeMax, 0);
+            if (!parsed.has_value())
+            {
+                valid = false;
+            }
+            return parsed;
+        };
+
+        PayloadAgePolicy policy;
+        policy.encrypt_max_age_seconds = read(kPayloadEncryptMaxAgeSecondsValue);
+        policy.max_age_seconds = read(kPayloadMaxAgeSecondsValue);
+        if (!valid || !PayloadAgePolicyValid(policy))
         {
             return std::nullopt;
         }

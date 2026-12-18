@@ -559,7 +559,7 @@ namespace hkdfguard {
             }
         };
         // The fingerprint, and a wrap context with a header of every byte
-        // value 0..39.
+        // value 0..47.
         const std::string service = "hkdfguard.kat";
         uint8_t kat_header[kHeaderLen];
         for (size_t i = 0; i < kHeaderLen; ++i) {

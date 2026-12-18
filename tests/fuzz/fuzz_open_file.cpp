@@ -11,12 +11,12 @@
 // Properties, beyond "no crash":
 //   - What is a key file is decided the same way by hkdfguard_open_file, by
 //     the plaintext-key detector and by an independent restatement of the
-//     payload's shape: exactly 132 bytes that parse are returned unchanged;
+//     payload's shape: exactly 140 bytes that parse are returned unchanged;
 //     anything else gets its documented refusal.
 //   - A file that another account may write is refused as untrusted,
 //     whatever it holds, and before its contents matter.
 //   - Every failure zeroes the caller's declared buffer; a refused file's
-//     length never comes back through BUFFER_TOO_SMALL, which reports 132
+//     length never comes back through BUFFER_TOO_SMALL, which reports 140
 //     and only below it.
 //   - No arbitrary path opens as a key file; an empty or non-UTF-8 path is
 //     INVALID_ARGUMENT.
@@ -122,7 +122,7 @@ void Contents(In& in, int version) {
         FUZZ_CHECK(ret.out_len == HKDFGUARD_WRAPPED_MAX_LEN, "open_file: OK with *out_len %d", ret.out_len.value_or(-1));
         FUZZ_CHECK(std::equal(content.begin(), content.end(), ret.buf.begin()), "open_file: OK, but not the file's bytes");
         FUZZ_CHECK(std::all_of(ret.buf.begin() + HKDFGUARD_WRAPPED_MAX_LEN, ret.buf.end(), [](uint8_t b) { return b == kFill; }),
-                   "open_file: OK wrote past the 132 bytes of the payload");
+                   "open_file: OK wrote past the 140 bytes of the payload");
     }
 }
 
@@ -139,7 +139,7 @@ void Path(In& in) {
     });
     if (CheckArguments(ret, path_ok, call)) return;
     // Nothing the fuzzer can name is a key file: the harness's own is gone
-    // by now, and anything else on the machine would have to be 132 bytes
+    // by now, and anything else on the machine would have to be 140 bytes
     // that parse, in a folder chain only trusted accounts can change.
     FUZZ_CHECK(ret.rc != HKDFGUARD_OK, "open_file: an arbitrary path opened as a key file");
     // INVALID_ARGUMENT is still a possible answer: text that is valid UTF-8

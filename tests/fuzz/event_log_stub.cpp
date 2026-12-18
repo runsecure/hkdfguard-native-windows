@@ -64,65 +64,99 @@ namespace hkdfguard {
         return L"(fuzz)";
     }
 
-    void LogSessionOpened(AuditOp op, const std::string &service, const std::wstring &keyFile, uint8_t providerType,
+    void LogSessionOpened(AuditOp op, const std::string &service, const SessionSource &source, uint8_t providerType,
                           uint8_t payloadVersion, const uint8_t *kekFingerprint, const uint8_t *payload,
-                          size_t payloadLen, uint32_t refreshSeconds, uint32_t maxRefreshFailures,
+                          size_t payloadLen, uint64_t dekCreatedAt, uint32_t refreshSeconds,
+                          uint32_t maxRefreshFailures,
                           uint32_t idleSeconds, uint32_t memoryProtection) noexcept {
         Touch(service.data(), service.size());
-        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(source.fields.data(), source.fields.size() * sizeof(wchar_t));
         Touch(kekFingerprint, 32);
         Touch(payload, payloadLen);
-        g_sink += static_cast<uint64_t>(op) + providerType + payloadVersion + refreshSeconds + maxRefreshFailures +
+        g_sink += static_cast<uint64_t>(op) + providerType + payloadVersion + dekCreatedAt + refreshSeconds +
+                  maxRefreshFailures +
                   idleSeconds + memoryProtection;
     }
 
-    void LogSessionResumed(const std::string &service, const std::wstring &keyFile, uint32_t failures) noexcept {
+    void LogSessionResumed(const std::string &service, const SessionSource &source, uint32_t failures) noexcept {
         Touch(service.data(), service.size());
-        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(source.fields.data(), source.fields.size() * sizeof(wchar_t));
         g_sink += failures;
     }
 
-    void LogEncryptionBudgetWarning(AuditOp op, const std::string &service, const std::wstring &keyFile,
+    void LogEncryptionBudgetWarning(AuditOp op, const std::string &service, const SessionSource &source,
                                     int algorithm, uint64_t count, uint64_t limit) noexcept {
         Touch(service.data(), service.size());
-        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(source.fields.data(), source.fields.size() * sizeof(wchar_t));
         g_sink += static_cast<uint64_t>(op) + static_cast<uint64_t>(algorithm) + count + limit;
     }
 
-    void LogSessionMemoryUnlocked(AuditOp op, const std::string &service, const std::wstring &keyFile,
+    void LogSessionMemoryUnlocked(AuditOp op, const std::string &service, const SessionSource &source,
                                   unsigned long win32Error) noexcept {
         Touch(service.data(), service.size());
-        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(source.fields.data(), source.fields.size() * sizeof(wchar_t));
         g_sink += static_cast<uint64_t>(op) + win32Error;
     }
 
-    void LogSessionSuspended(AuditOp op, const std::string &service, const std::wstring &keyFile, bool expired,
+    void LogSessionSuspended(AuditOp op, const std::string &service, const SessionSource &source, bool expired,
                              uint32_t failures, const wchar_t *lastResult) noexcept {
         Touch(service.data(), service.size());
-        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(source.fields.data(), source.fields.size() * sizeof(wchar_t));
         if (lastResult != nullptr) {
             Touch(lastResult, 2);
         }
         g_sink += static_cast<uint64_t>(op) + (expired ? 1u : 0u) + failures;
     }
 
-    void LogEncryptionLimitReached(AuditOp op, const std::string &service, const std::wstring &keyFile,
+    void LogEncryptionLimitReached(AuditOp op, const std::string &service, const SessionSource &source,
                                    int algorithm, uint64_t limit) noexcept {
         Touch(service.data(), service.size());
-        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(source.fields.data(), source.fields.size() * sizeof(wchar_t));
         g_sink += static_cast<uint64_t>(op) + static_cast<uint64_t>(algorithm) + limit;
     }
 
-    void LogDecryptAuthFailures(const std::string &service, const std::wstring &keyFile, int algorithm,
+    void LogDecryptAuthFailures(const std::string &service, const SessionSource &source, int algorithm,
                                 uint64_t failures) noexcept {
         Touch(service.data(), service.size());
-        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(source.fields.data(), source.fields.size() * sizeof(wchar_t));
         g_sink += static_cast<uint64_t>(algorithm) + failures;
     }
 
-    void LogRefreshDekMismatch(const std::string &service, const std::wstring &keyFile) noexcept {
+    void LogRefreshDekMismatch(const std::string &service, const SessionSource &source) noexcept {
         Touch(service.data(), service.size());
-        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(source.fields.data(), source.fields.size() * sizeof(wchar_t));
+    }
+
+    SessionSource KeyFileSource(const std::wstring &keyFile) {
+        return {false, keyFile};
+    }
+
+    SessionSource PayloadSource(const uint8_t *payload, size_t payloadLen) {
+        Touch(payload, payloadLen);
+        return {true, L"payload"};
+    }
+
+    void LogDekAgeLimit(AuditOp op, const std::string &service, const std::wstring &sourceFields,
+                        uint64_t dekCreatedAt, const wchar_t *limitName, bool future) noexcept {
+        Touch(service.data(), service.size());
+        Touch(sourceFields.data(), sourceFields.size() * sizeof(wchar_t));
+        Touch(limitName, 2);
+        g_sink += static_cast<uint64_t>(op) + dekCreatedAt + (future ? 1u : 0u);
+    }
+
+    void LogDekRewrapped(const std::string &service, const uint8_t *oldPayload, size_t oldPayloadLen,
+                         const uint8_t *payload, size_t payloadLen, const uint8_t oldKekFingerprint[32],
+                         const uint8_t kekFingerprint[32], uint8_t providerType, uint64_t dekCreatedAt,
+                         const std::wstring *keyFile) noexcept {
+        Touch(service.data(), service.size());
+        Touch(oldPayload, oldPayloadLen);
+        Touch(payload, payloadLen);
+        Touch(oldKekFingerprint, 32);
+        Touch(kekFingerprint, 32);
+        if (keyFile != nullptr) {
+            Touch(keyFile->data(), keyFile->size() * sizeof(wchar_t));
+        }
+        g_sink += providerType + dekCreatedAt;
     }
 
     void LogSessionKeyFileRefused(AuditOp op, const std::wstring &keyFile, int32_t code) noexcept {
@@ -130,10 +164,10 @@ namespace hkdfguard {
         g_sink += static_cast<uint64_t>(op) + static_cast<uint64_t>(code);
     }
 
-    void LogMemoryProtectionFailed(AuditOp op, const std::string &service, const std::wstring &keyFile,
+    void LogMemoryProtectionFailed(AuditOp op, const std::string &service, const SessionSource &source,
                                    const std::wstring &reason) noexcept {
         Touch(service.data(), service.size());
-        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+        Touch(source.fields.data(), source.fields.size() * sizeof(wchar_t));
         Touch(reason.data(), reason.size() * sizeof(wchar_t));
         g_sink += static_cast<uint64_t>(op);
     }

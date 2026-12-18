@@ -4,12 +4,14 @@
 #include "aead_cache.h"
 #include "aead_format.h"
 #include "ct_classify.h"   // CtEqualBytes
+#include "dek_age.h"       // ComputeDeadlines, NoteAgeLimit
 #include "event_log.h"
 #include "hkdf_errors.h"
 #include "key_file.h"      // ReadWrappedKeyFile
 #include "policy.h"
 #include "reveal_core.h"   // UnwrapCore
 #include "reveal_staging.h"
+#include "wall_clock.h"    // WallClockNow
 
 #include <windows.h>
 
@@ -96,7 +98,7 @@ namespace hkdfguard::aead {
 
         void LogSuspension(Session &s, const std::optional<Suspension> &suspension) noexcept {
             if (suspension.has_value()) {
-                LogSessionSuspended(AuditOp::SessionRefresh, s.service, s.path_wide, false, suspension->failures,
+                LogSessionSuspended(AuditOp::SessionRefresh, s.service, s.source, false, suspension->failures,
                                     suspension->last_result);
             }
         }
@@ -233,9 +235,18 @@ namespace hkdfguard::aead {
             Tick(*static_cast<Session *>(context));
         }
 
+        // What an attempt produced, beyond its status code.
+        struct AttemptOutcome {
+            bool file_changed = false; // a key file's bytes or identity changed: end (spec 5.4 step 2.3)
+            bool expired = false;      // the DEK is past PayloadMaxAgeSeconds: end (spec 17.4)
+            bool mismatch = false;     // the reveal produced another DEK (spec 5.6)
+            DekDeadlines deadlines;    // from the policy just read, installed on success
+        };
+
         // Spec 5.4 step 3: what an attempt that has returned does with its
         // result, under `sched`.
-        void FinishAttempt(Session &s, int32_t code, bool file_changed, bool mismatch) noexcept {
+        void FinishAttempt(Session &s, int32_t code, const AttemptOutcome &outcome) noexcept {
+            const bool mismatch = outcome.mismatch;
             bool end = false;
             bool resumed = false;
             uint32_t failures_before = 0;
@@ -253,9 +264,10 @@ namespace hkdfguard::aead {
 
                 if (discard) {
                     // Abandoned: whatever it produced is wiped unused.
-                } else if (file_changed) {
-                    // A different DEK, or a different file, at the path: the
-                    // session ends (spec 5.4 step 2.3); the next call opens anew.
+                } else if (outcome.file_changed || outcome.expired) {
+                    // A different DEK, or a different file, at the path (spec
+                    // 5.4 step 2.3), or a DEK past its age limit (17.4): the
+                    // session ends; the next call opens anew.
                     if (!s.end_requested) {
                         s.end_requested = true;
                         end = true;
@@ -274,6 +286,8 @@ namespace hkdfguard::aead {
                     failures_before = s.failures;
                     s.failures = 0;
                     s.last_reveal.store(s.attempt_start);
+                    s.encrypt_deadline.store(outcome.deadlines.encrypt);
+                    s.use_deadline.store(outcome.deadlines.use);
                 } else {
                     suspension = CountFailureLocked(s, mismatch ? kDekMismatchName : AuditCodeName(code));
                 }
@@ -286,7 +300,7 @@ namespace hkdfguard::aead {
                 staging.Wipe();
             }
             if (resumed) {
-                LogSessionResumed(s.service, s.path_wide, failures_before);
+                LogSessionResumed(s.service, s.source, failures_before);
             }
             LogSuspension(s, suspension);
             if (end) {
@@ -301,8 +315,7 @@ namespace hkdfguard::aead {
             Session &s = *session;
             const Impersonation as_opener(s.token.get());
             int32_t code = HKDFGUARD_OK;
-            bool file_changed = false;
-            bool mismatch = false;
+            AttemptOutcome outcome;
 
             // The staging region: only this attempt (at most one in flight)
             // and FinishAttempt change which region that is.
@@ -330,22 +343,46 @@ namespace hkdfguard::aead {
                     s.refresh_seconds.store(policy->refresh_seconds);
                     s.max_failures.store(policy->max_refresh_failures);
                     s.idle_seconds.store(policy->idle_seconds);
-
-                    // 2. The key file, with every hkdfguard_open_file check.
-                    std::array<uint8_t, kTotalLen> payload{};
-                    FILE_ID_INFO file_id{};
-                    try {
-                        NoteKeyFileRead();
-                        ReadWrappedKeyFile(s.path.c_str(), payload.data(), &file_id);
-                    } catch (const HkdfGuardError &e) {
-                        LogSessionKeyFileRefused(AuditOp::SessionRefresh, s.path_wide, e.code());
-                        throw;
+                    const std::optional<PayloadAgePolicy> age = LoadPayloadAgePolicy();
+                    if (!age.has_value()) {
+                        throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "payload age policy invalid");
                     }
 
-                    // 3. Changed: end the session, reveal nothing.
-                    if (payload != s.payload || std::memcmp(&file_id, &s.file_id, sizeof(file_id)) != 0) {
-                        file_changed = true;
-                    } else {
+                    // 2. The key file, with every hkdfguard_open_file check -
+                    // or, for a wrapped-key session, the stored payload: no
+                    // file, and no change to detect (spec 16.5).
+                    std::array<uint8_t, kTotalLen> payload = s.payload;
+                    if (s.kind == SessionKind::KeyFile) {
+                        FILE_ID_INFO file_id{};
+                        try {
+                            NoteKeyFileRead();
+                            ReadWrappedKeyFile(s.path.c_str(), payload.data(), &file_id);
+                        } catch (const HkdfGuardError &e) {
+                            LogSessionKeyFileRefused(AuditOp::SessionRefresh, s.path_wide, e.code());
+                            throw;
+                        }
+                        // 3. Changed: end the session, reveal nothing.
+                        outcome.file_changed =
+                            payload != s.payload || std::memcmp(&file_id, &s.file_id, sizeof(file_id)) != 0;
+                    }
+
+                    // The DEK's age under the policy just read (spec 17.4):
+                    // past PayloadMaxAgeSeconds, or dated ahead while a limit
+                    // is set, ends the session rather than counting a
+                    // failure. The payload is the one authenticated at open.
+                    if (!outcome.file_changed && age->any()) {
+                        const uint64_t wall = WallClockNow();
+                        outcome.deadlines = ComputeDeadlines(*age, s.dek_created_at);
+                        const bool future = s.dek_created_at > wall + kFutureToleranceSeconds;
+                        if (future || wall > outcome.deadlines.use) {
+                            outcome.expired = true;
+                            NoteAgeLimit(AgeSubject{AuditOp::SessionRefresh, s.service, s.payload.data(),
+                                                    s.payload.size(), s.source.fields},
+                                         s.dek_created_at, AgeLimit::Max, future);
+                        }
+                    }
+
+                    if (!outcome.file_changed && !outcome.expired) {
                         // 4. The reveal, into staging (spec 7.4).
                         Staging work(staging.scratch());
                         NoteReveal();
@@ -376,7 +413,7 @@ namespace hkdfguard::aead {
                             same = true; // abandoned: FinishAttempt discards it
                         }
                         if (!same) {
-                            mismatch = true;
+                            outcome.mismatch = true;
                         } else {
                             DeriveKChacha(work, staging.dek(), staging.k_chacha());
                         }
@@ -392,10 +429,10 @@ namespace hkdfguard::aead {
             // open-file failure, with op=session_refresh, impersonating.
             if (code != HKDFGUARD_OK) {
                 LogOperationFailure(AuditOp::SessionRefresh, s.service, code);
-            } else if (mismatch) {
-                LogRefreshDekMismatch(s.service, s.path_wide);
+            } else if (outcome.mismatch) {
+                LogRefreshDekMismatch(s.service, s.source);
             }
-            FinishAttempt(s, code, file_changed, mismatch);
+            FinishAttempt(s, code, outcome);
         }
 
         std::mutex g_pin_lock;

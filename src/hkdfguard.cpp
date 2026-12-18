@@ -20,6 +20,9 @@
 #include "service_name.h"   // NormalizeService, ServiceToWide
 #include "wire_format.h"
 #include "wrap_core.h"      // WrapPayload - shared with hkdfguard.exe's envelope path
+#include "dek_age.h"        // EnforceMaxAge - hkdfguard_unwrap_dek's age limit
+#include "rewrap.h"         // RewrapCore - hkdfguard_rewrap_dek, shared with hkdfguard.exe rewrap
+#include "wall_clock.h"     // FirstWrapTime, WallClockNow
 
 // bcrypt.h: BCryptGenRandom for hkdfguard_generate_and_wrap_dek's new DEK.
 #include <windows.h>
@@ -164,9 +167,10 @@ namespace {
         // The payload version this host writes (ClassicalMode), then the wrap
         // itself (wrap_core.h) - the same code hkdfguard.exe's envelope path
         // runs - straight into the caller's buffer.
+        // A first wrap: stamped with the wall clock, which must be set.
         const WrapResult wrapped = WrapPayload(RequirePayloadVersion(), normalized_service,
                                                std::span<const uint8_t, 32>(dek, HKDFGUARD_DEK_LEN),
-                                               std::span<uint8_t, kTotalLen>(out, kTotalLen));
+                                               FirstWrapTime(), std::span<uint8_t, kTotalLen>(out, kTotalLen));
         *out_len = static_cast<int32_t>(kTotalLen);
 
         // Audit: who wrapped, for which service, in which version, under
@@ -372,6 +376,13 @@ extern "C" HKDFGUARD_API int hkdfguard_unwrap_dek(
         // transient secrets go in a staging area on this stack frame, wiped
         // when it returns or throws; the DEK is decrypted straight into the
         // caller's buffer, with no intermediate plaintext copy.
+        // The age limits (docs/specs/aead-sessions-v1.md section 17.4) are
+        // read first, so an unusable value fails before any provider work.
+        const std::optional<PayloadAgePolicy> age = LoadPayloadAgePolicy();
+        if (!age.has_value()) {
+            return Audit(AuditOp::Unwrap, service, fail(HKDFGUARD_ERR_POLICY_INVALID));
+        }
+
         ParsedWrappedDek parsed{};
         {
             StackStaging<kRevealStagingBytes> staging;
@@ -379,6 +390,14 @@ extern "C" HKDFGUARD_API int hkdfguard_unwrap_dek(
                 normalized_service, std::span(wrapped, static_cast<size_t>(wrapped_len)), staging.get(),
                 std::span<uint8_t, HKDFGUARD_DEK_LEN>(out, HKDFGUARD_DEK_LEN));
         } // staging is wiped here.
+
+        // The payload has authenticated, so its dek_created_at is the one
+        // it was wrapped with: past PayloadMaxAgeSeconds, or dated ahead
+        // while a limit is set, the DEK is refused and `out` zeroed (by
+        // `fail`, below). The encrypt limit can't apply here: the library
+        // doesn't know what the caller does with the DEK.
+        EnforceMaxAge(*age, parsed.dek_created_at, WallClockNow(),
+                      AgeSubject{AuditOp::Unwrap, normalized_service, wrapped, static_cast<size_t>(wrapped_len), {}});
 
         // `out` holds the only copy of the recovered plaintext DEK.
         *out_len = HKDFGUARD_DEK_LEN;
@@ -577,5 +596,116 @@ extern "C" HKDFGUARD_API int hkdfguard_decrypt(
             SecureZero(out, static_cast<size_t>(*out_len));
         }
         return HKDFGUARD_ERR_INTERNAL_ERROR;
+    }
+}
+
+// Wrapped-key sessions (docs/specs/aead-sessions-v1.md section 16;
+// ADR-0005), in aead.cpp with the key-file sessions, under the same rule.
+extern "C" HKDFGUARD_API int hkdfguard_encrypt_wrapped(
+    const char *service,
+    const uint8_t *payload, int payload_len,
+    int algorithm,
+    const uint8_t *aad, int aad_len,
+    const uint8_t *plaintext, int plaintext_len,
+    char *out, int *out_len) {
+    try {
+        return aead::EncryptWrappedImpl(service, payload, payload_len, algorithm, aad, aad_len, plaintext,
+                                        plaintext_len, out, out_len);
+    } catch (...) {
+        if (out_len != nullptr && out != nullptr && *out_len > 0) {
+            SecureZero(out, static_cast<size_t>(*out_len));
+        }
+        return HKDFGUARD_ERR_INTERNAL_ERROR;
+    }
+}
+
+extern "C" HKDFGUARD_API int hkdfguard_decrypt_wrapped(
+    const char *service,
+    const uint8_t *payload, int payload_len,
+    int algorithm,
+    const uint8_t *aad, int aad_len,
+    const char *value, int value_len,
+    uint8_t *out, int *out_len) {
+    try {
+        return aead::DecryptWrappedImpl(service, payload, payload_len, algorithm, aad, aad_len, value, value_len,
+                                        out, out_len);
+    } catch (...) {
+        if (out_len != nullptr && out != nullptr && *out_len > 0) {
+            SecureZero(out, static_cast<size_t>(*out_len));
+        }
+        return HKDFGUARD_ERR_INTERNAL_ERROR;
+    }
+}
+
+extern "C" HKDFGUARD_API int hkdfguard_wrapped_key_release(
+    const char *service,
+    const uint8_t *payload, int payload_len) {
+    try {
+        return aead::WrappedKeyReleaseImpl(service, payload, payload_len);
+    } catch (...) {
+        return HKDFGUARD_ERR_INTERNAL_ERROR;
+    }
+}
+
+// The re-wrap (docs/specs/aead-sessions-v1.md section 17.5): arguments,
+// service and capacity here, in the normative order; the rest in
+// rewrap.cpp, which hkdfguard.exe's rewrap command shares.
+extern "C" HKDFGUARD_API int hkdfguard_rewrap_dek(
+    const char *service,
+    const uint8_t *payload, int payload_len,
+    uint8_t *out, int *out_len) {
+    // 1. Arguments. Nothing is written for any of them.
+    if (payload == nullptr || payload_len < 1 || out_len == nullptr) {
+        return HKDFGUARD_ERR_INVALID_ARGUMENT;
+    }
+    const int32_t capacity = *out_len;
+    if (capacity < 0 || (out == nullptr && capacity > 0)) {
+        return HKDFGUARD_ERR_INVALID_ARGUMENT;
+    }
+    if (out != nullptr && capacity > 0) {
+        const auto po = reinterpret_cast<uintptr_t>(out);
+        const auto pp = reinterpret_cast<uintptr_t>(payload);
+        if (po < pp + static_cast<size_t>(payload_len) && pp < po + static_cast<size_t>(capacity)) {
+            return HKDFGUARD_ERR_INVALID_ARGUMENT;
+        }
+    }
+    auto fail = [&](int32_t code) {
+        if (out != nullptr && capacity > 0) {
+            SecureZero(out, static_cast<size_t>(capacity));
+        }
+        return code;
+    };
+
+    std::string normalized_service;
+    try {
+        // 2. The service.
+        normalized_service = NormalizeService(service);
+    } catch (const HkdfGuardError &e) {
+        return e.code(); // a caller mistake: not audited, nothing written
+    } catch (...) {
+        return HKDFGUARD_ERR_INTERNAL_ERROR;
+    }
+
+    // 3. Capacity: answered at once, nothing parsed, no provider.
+    if (capacity < HKDFGUARD_WRAPPED_MAX_LEN) {
+        *out_len = HKDFGUARD_WRAPPED_MAX_LEN;
+        return HKDFGUARD_ERR_BUFFER_TOO_SMALL;
+    }
+
+    try {
+        (void)RewrapCore(normalized_service, std::span(payload, static_cast<size_t>(payload_len)),
+                         std::span<uint8_t, kTotalLen>(out, kTotalLen), nullptr);
+        *out_len = static_cast<int>(kTotalLen);
+        return HKDFGUARD_OK;
+    } catch (const HkdfGuardError &e) {
+        // Zeroed before the event, as unwrap does; audited as the matching
+        // unwrap or wrap failure, with op=hkdfguard_rewrap_dek.
+        const int32_t code = fail(e.code());
+        LogOperationFailure(AuditOp::Rewrap, normalized_service, code);
+        return code;
+    } catch (...) {
+        const int32_t code = fail(HKDFGUARD_ERR_INTERNAL_ERROR);
+        LogOperationFailure(AuditOp::Rewrap, normalized_service, code);
+        return code;
     }
 }

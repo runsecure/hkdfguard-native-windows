@@ -9,6 +9,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // What is logged, and why:
@@ -128,6 +129,7 @@ namespace hkdfguard {
         constexpr DWORD kEvtDeliveryKeyCreated = 1013;
         constexpr DWORD kEvtDeliveryKeyChanged = 1014;
         constexpr DWORD kEvtDekWrappedFromEnvelope = 1015;
+        constexpr DWORD kEvtDekRewrapped = 1016;
         constexpr DWORD kEvtAccessDenied = 2000;
         constexpr DWORD kEvtKekAclInvalid = 2002;
         constexpr DWORD kEvtIntegrityFailure = 2003;
@@ -141,6 +143,7 @@ namespace hkdfguard {
         constexpr DWORD kEvtDecryptAuthFailures = 2011;
         constexpr DWORD kEvtEnvelopeRefused = 2012;
         constexpr DWORD kEvtPlaintextDeliveryRefused = 2013;
+        constexpr DWORD kEvtDekAgeLimit = 2014;
 
         const wchar_t *CodeName(int32_t code) noexcept {
             switch (code) {
@@ -178,6 +181,8 @@ namespace hkdfguard {
                 case HKDFGUARD_ERR_CIPHERTEXT_MALFORMED: return L"HKDFGUARD_ERR_CIPHERTEXT_MALFORMED";
                 case HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED: return L"HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED";
                 case HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED: return L"HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED";
+                case HKDFGUARD_ERR_KEY_ROTATION_REQUIRED: return L"HKDFGUARD_ERR_KEY_ROTATION_REQUIRED";
+                case HKDFGUARD_ERR_PAYLOAD_EXPIRED: return L"HKDFGUARD_ERR_PAYLOAD_EXPIRED";
                 case HKDFGUARD_ERR_DELIVERY_UNSUPPORTED: return L"HKDFGUARD_ERR_DELIVERY_UNSUPPORTED";
                 case HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND: return L"HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND";
                 case HKDFGUARD_ERR_ENVELOPE_MALFORMED: return L"HKDFGUARD_ERR_ENVELOPE_MALFORMED";
@@ -203,6 +208,9 @@ namespace hkdfguard {
                 case AuditOp::Unwrap: return L"hkdfguard_unwrap_dek";
                 case AuditOp::Encrypt: return L"hkdfguard_encrypt";
                 case AuditOp::Decrypt: return L"hkdfguard_decrypt";
+                case AuditOp::EncryptWrapped: return L"hkdfguard_encrypt_wrapped";
+                case AuditOp::DecryptWrapped: return L"hkdfguard_decrypt_wrapped";
+                case AuditOp::Rewrap: return L"hkdfguard_rewrap_dek";
                 case AuditOp::SessionRefresh: return L"session_refresh";
                 case AuditOp::WrapEnvelope: return L"wrap_envelope";
                 case AuditOp::DeliveryKeyCreate: return L"delivery_key_create";
@@ -250,6 +258,19 @@ namespace hkdfguard {
                 return L"(unavailable)";
             }
             return Hex(digest, sizeof(digest));
+        }
+
+        // " dek_created_at=<seconds>" read from a payload of this build's
+        // layout (wire_format.h), or nothing for any other length.
+        std::wstring DekCreatedAtField(const uint8_t *payload, size_t len) {
+            if (payload == nullptr || len != kTotalLen) {
+                return {};
+            }
+            uint64_t created = 0;
+            for (size_t i = 0; i < kDekCreatedAtLen; ++i) {
+                created |= uint64_t{payload[kDekCreatedAtOffset + i]} << (8 * i);
+            }
+            return L" dek_created_at=" + std::to_wstring(created);
         }
 
         // The acting user's SID: the thread's impersonation token if there is
@@ -379,7 +400,8 @@ namespace hkdfguard {
                     std::wstring(OpName(op)) + L" succeeded: DEK " + (unwrap ? L"unwrapped" : L"wrapped") +
                     L" for service '" + Widen(service) + L"' using the KEK on " + ProviderLabel(providerType) +
                     L". Payload " + format + Hex(kekFingerprint, kFingerprintLen) +
-                    L". Wrapped payload SHA-256: " + Sha256Hex(payload, payloadLen) + L".";
+                    L". Wrapped payload SHA-256: " + Sha256Hex(payload, payloadLen) + L"." +
+                    DekCreatedAtField(payload, payloadLen);
             // A DEK the caller supplied (hkdfguard_wrap_dek, whoever calls
             // it) says so, as the delivery spec's section 11 requires: a DEK
             // delivered in an envelope is recorded as 1015 instead, and a
@@ -419,10 +441,12 @@ namespace hkdfguard {
                 case HKDFGUARD_ERR_PAYLOAD_MALFORMED:
                 case HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED:
                 case HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED:
-                    // Only calls that unwrap a payload: unwrap itself, and an
-                    // encrypt/decrypt session's open and refresh.
+                    // Only calls that unwrap a payload: unwrap itself, an
+                    // encrypt/decrypt session's open and refresh, and a
+                    // re-wrap.
                     if (op != AuditOp::Unwrap && op != AuditOp::Encrypt && op != AuditOp::Decrypt &&
-                        op != AuditOp::SessionRefresh && op != AuditOp::WrapEnvelope) {
+                        op != AuditOp::EncryptWrapped && op != AuditOp::DecryptWrapped &&
+                        op != AuditOp::SessionRefresh && op != AuditOp::WrapEnvelope && op != AuditOp::Rewrap) {
                         return;
                     }
                     eventId = kEvtIntegrityFailure;
@@ -449,8 +473,10 @@ namespace hkdfguard {
                     meaning = code == HKDFGUARD_ERR_POLICY_INVALID
                                   ? L"a value under HKLM\\Software\\Policies\\HkdfGuard is present but invalid "
                                     L"(KeyStoragePolicy not a REG_DWORD 0, 1 or 2, SecurityModel or "
-                                    L"ClassicalMode not a REG_DWORD 0 or 1, or a Session* value of the wrong type, "
-                                    L"out of range, or SessionMaxRefreshFailures 0 without SessionAllowFailOpen 1); "
+                                    L"ClassicalMode not a REG_DWORD 0 or 1, a Session* value of the wrong type, "
+                                    L"out of range, or SessionMaxRefreshFailures 0 without SessionAllowFailOpen 1, "
+                                    L"or a Payload*MaxAgeSeconds value of the wrong type, out of range, or "
+                                    L"PayloadEncryptMaxAgeSeconds above PayloadMaxAgeSeconds); "
                                     L"every call that reads it fails "
                                     L"closed until it is fixed"
                                   : L"an entry in HKLM\\Software\\Policies\\HkdfGuard\\KeyUseGroups is "
@@ -562,8 +588,8 @@ namespace hkdfguard {
         }
 
         // The common fields of every session event.
-        std::wstring SessionFields(const std::string &service, const std::wstring &keyFile) {
-            return L"service='" + Widen(service) + L"' key_file=\"" + keyFile + L"\"";
+        std::wstring SessionFields(const std::string &service, const SessionSource &source) {
+            return L"service='" + Widen(service) + L"' " + source.fields;
         }
 
         std::wstring Win32Name(unsigned long error) {
@@ -586,15 +612,24 @@ namespace hkdfguard {
         return CodeName(code);
     }
 
+    SessionSource KeyFileSource(const std::wstring &keyFile) {
+        return {false, L"key_file=\"" + keyFile + L"\""};
+    }
+
+    SessionSource PayloadSource(const uint8_t *payload, size_t payloadLen) {
+        return {true, L"key_source=payload payload_sha256=" + Sha256Hex(payload, payloadLen)};
+    }
+
     void LogSessionOpened(
         AuditOp op,
         const std::string &service,
-        const std::wstring &keyFile,
+        const SessionSource &source,
         uint8_t providerType,
         uint8_t payloadVersion,
         const uint8_t *kekFingerprint,
         const uint8_t *payload,
         size_t payloadLen,
+        uint64_t dekCreatedAt,
         uint32_t refreshSeconds,
         uint32_t maxRefreshFailures,
         uint32_t idleSeconds,
@@ -603,11 +638,13 @@ namespace hkdfguard {
             std::wstring protection = L"0x";
             protection.push_back(HexDigit(memoryProtection >> 4));
             protection.push_back(HexDigit(memoryProtection));
+            // A wrapped-key session's source already carries payload_sha256.
             const std::wstring fields =
-                SessionFields(service, keyFile) + L" provider='" + ProviderLabel(providerType) +
+                SessionFields(service, source) + L" provider='" + ProviderLabel(providerType) +
                 L"' payload_version=" + std::to_wstring(payloadVersion) +
                 L" kek_fingerprint=" + Hex(kekFingerprint, kFingerprintLen) +
-                L" payload_sha256=" + Sha256Hex(payload, payloadLen) +
+                (source.payload ? std::wstring() : L" payload_sha256=" + Sha256Hex(payload, payloadLen)) +
+                L" dek_created_at=" + std::to_wstring(dekCreatedAt) +
                 L" refresh_seconds=" + std::to_wstring(refreshSeconds) +
                 L" max_refresh_failures=" + std::to_wstring(maxRefreshFailures) +
                 L" idle_seconds=" + std::to_wstring(idleSeconds) +
@@ -626,10 +663,10 @@ namespace hkdfguard {
         }
     }
 
-    void LogSessionResumed(const std::string &service, const std::wstring &keyFile, uint32_t failures) noexcept {
+    void LogSessionResumed(const std::string &service, const SessionSource &source, uint32_t failures) noexcept {
         try {
             Write(EVENTLOG_INFORMATION_TYPE, kEvtSessionResumed,
-                  L"session_refresh resumed a suspended session: " + SessionFields(service, keyFile) +
+                  L"session_refresh resumed a suspended session: " + SessionFields(service, source) +
                   L" failures=" + std::to_wstring(failures) + L".");
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
@@ -637,12 +674,12 @@ namespace hkdfguard {
     }
 
     void LogEncryptionBudgetWarning(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, int algorithm,
+        AuditOp op, const std::string &service, const SessionSource &source, int algorithm,
         uint64_t count, uint64_t limit) noexcept {
         try {
             Write(EVENTLOG_WARNING_TYPE, kEvtEncryptionBudgetWarning,
                   std::wstring(OpName(op)) + L": a key reached its encryption warning threshold in this process: " +
-                  SessionFields(service, keyFile) + L" algorithm=" + AlgorithmName(algorithm) +
+                  SessionFields(service, source) + L" algorithm=" + AlgorithmName(algorithm) +
                   L" count=" + std::to_wstring(count) + L" limit=" + std::to_wstring(limit) +
                   L". Plan to rotate the DEK: at the limit, encryption with it stops in this process.");
         } catch (...) {
@@ -651,7 +688,7 @@ namespace hkdfguard {
     }
 
     void LogSessionMemoryUnlocked(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, unsigned long win32Error) noexcept {
+        AuditOp op, const std::string &service, const SessionSource &source, unsigned long win32Error) noexcept {
         static std::atomic<bool> logged{false};
         if (logged.exchange(true)) {
             return;
@@ -660,7 +697,7 @@ namespace hkdfguard {
             Write(EVENTLOG_WARNING_TYPE, kEvtSessionMemoryUnlocked,
                   std::wstring(OpName(op)) + L": session key memory could not be locked into RAM, and "
                   L"SessionRequireLockedMemory 0 allows that, so the keys may be paged out: " +
-                  SessionFields(service, keyFile) + L" reason=" + Win32Name(win32Error) +
+                  SessionFields(service, source) + L" reason=" + Win32Name(win32Error) +
                   L". Raise the process's minimum working set (see docs/admin-guide.md). Logged once per process.");
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
@@ -668,12 +705,12 @@ namespace hkdfguard {
     }
 
     void LogSessionSuspended(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, bool expired,
+        AuditOp op, const std::string &service, const SessionSource &source, bool expired,
         uint32_t failures, const wchar_t *lastResult) noexcept {
         try {
             Write(EVENTLOG_ERROR_TYPE, kEvtSessionSuspended,
                   std::wstring(OpName(op)) + L" suspended an encrypt/decrypt session and wiped its keys: " +
-                  SessionFields(service, keyFile) + L" reason=" + (expired ? L"expired" : L"refresh_failures") +
+                  SessionFields(service, source) + L" reason=" + (expired ? L"expired" : L"refresh_failures") +
                   L" failures=" + std::to_wstring(failures) + L" last_result=" +
                   (lastResult != nullptr ? lastResult : L"(none)") +
                   L". Calls return HKDFGUARD_ERR_SESSION_SUSPENDED until a refresh succeeds.");
@@ -683,11 +720,11 @@ namespace hkdfguard {
     }
 
     void LogEncryptionLimitReached(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, int algorithm, uint64_t limit) noexcept {
+        AuditOp op, const std::string &service, const SessionSource &source, int algorithm, uint64_t limit) noexcept {
         try {
             Write(EVENTLOG_ERROR_TYPE, kEvtEncryptionLimitReached,
                   std::wstring(OpName(op)) + L": a key reached its encryption limit in this process: " +
-                  SessionFields(service, keyFile) + L" algorithm=" + AlgorithmName(algorithm) +
+                  SessionFields(service, source) + L" algorithm=" + AlgorithmName(algorithm) +
                   L" limit=" + std::to_wstring(limit) +
                   L". Encryption with it now fails with HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED; decryption still "
                   L"works. Rotate the DEK.");
@@ -697,11 +734,12 @@ namespace hkdfguard {
     }
 
     void LogDecryptAuthFailures(
-        const std::string &service, const std::wstring &keyFile, int algorithm, uint64_t failures) noexcept {
+        const std::string &service, const SessionSource &source, int algorithm, uint64_t failures) noexcept {
         try {
             Write(EVENTLOG_WARNING_TYPE, kEvtDecryptAuthFailures,
-                  L"hkdfguard_decrypt: values failed authentication (tampered with, truncated, wrong associated "
-                  L"data, wrong algorithm, or encrypted under another DEK): " + SessionFields(service, keyFile) +
+                  std::wstring(source.payload ? L"hkdfguard_decrypt_wrapped" : L"hkdfguard_decrypt") +
+                  L": values failed authentication (tampered with, truncated, wrong associated "
+                  L"data, wrong algorithm, or encrypted under another DEK): " + SessionFields(service, source) +
                   L" algorithm=" + AlgorithmName(algorithm) + L" failures=" + std::to_wstring(failures) +
                   L". Rate-limited: at most one such event per session per 60 seconds.");
         } catch (...) {
@@ -709,11 +747,12 @@ namespace hkdfguard {
         }
     }
 
-    void LogRefreshDekMismatch(const std::string &service, const std::wstring &keyFile) noexcept {
+    void LogRefreshDekMismatch(const std::string &service, const SessionSource &source) noexcept {
         try {
             Write(EVENTLOG_WARNING_TYPE, kEvtIntegrityFailure,
-                  L"session_refresh failed for service '" + Widen(service) + L"': INTEGRITY_FAILURE - the key file \"" +
-                  keyFile + L"\" is unchanged, but it now unwraps to a different DEK, so the KEK or the key "
+                  L"session_refresh failed for service '" + Widen(service) + L"': INTEGRITY_FAILURE - the " +
+                  (source.payload ? L"session's payload" : L"key file") + L" (" + source.fields +
+                  L") is unchanged, but it now unwraps to a different DEK, so the KEK or the key "
                   L"storage provider is not the one that wrapped it. The new DEK was wiped and not used.");
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
@@ -744,16 +783,60 @@ namespace hkdfguard {
     }
 
     void LogMemoryProtectionFailed(
-        AuditOp op, const std::string &service, const std::wstring &keyFile, const std::wstring &reason) noexcept {
+        AuditOp op, const std::string &service, const SessionSource &source, const std::wstring &reason) noexcept {
         try {
             Write(EVENTLOG_ERROR_TYPE, kEvtOperationFailed,
-                  std::wstring(OpName(op)) + L" failed: " + SessionFields(service, keyFile) + L": " +
+                  std::wstring(OpName(op)) + L" failed: " + SessionFields(service, source) + L": " +
                   CodeName(HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED) + L" (" +
                   std::to_wstring(HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED) + L") - " + reason + L".");
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
         }
     }
+    void LogDekAgeLimit(AuditOp op, const std::string &service, const std::wstring &sourceFields,
+                        uint64_t dekCreatedAt, const wchar_t *limitName, bool future) noexcept {
+        try {
+            const bool encrypt = std::wstring_view(limitName) == L"encrypt";
+            std::wstring text = std::wstring(OpName(op)) + L": a DEK was refused by an age limit: service='" +
+                                Widen(service) + L"' " + sourceFields + L" dek_created_at=" +
+                                std::to_wstring(dekCreatedAt) + L" limit=" + limitName;
+            if (future) {
+                text += L" future=true";
+            }
+            text += future ? L". The payload is dated more than 300 seconds ahead of this host's clock, and an age "
+                             L"limit is set, so it can't be used: check the clock of the host that wrapped it"
+                           : encrypt ? L". It is older than PayloadEncryptMaxAgeSeconds: encrypt with a new DEK "
+                                       L"(HKDFGUARD_ERR_KEY_ROTATION_REQUIRED); it still decrypts"
+                                     : L". It is older than PayloadMaxAgeSeconds and can't be used "
+                                       L"(HKDFGUARD_ERR_PAYLOAD_EXPIRED)";
+            Write(EVENTLOG_WARNING_TYPE, kEvtDekAgeLimit, text + L". Logged once per payload and limit per process.");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
+    void LogDekRewrapped(const std::string &service, const uint8_t *oldPayload, size_t oldPayloadLen,
+                         const uint8_t *payload, size_t payloadLen, const uint8_t oldKekFingerprint[32],
+                         const uint8_t kekFingerprint[32], uint8_t providerType, uint64_t dekCreatedAt,
+                         const std::wstring *keyFile) noexcept {
+        try {
+            std::wstring text = L"hkdfguard_rewrap_dek succeeded: DEK re-wrapped for service='" + Widen(service) +
+                                L"'";
+            if (keyFile != nullptr) {
+                text += L" key_file=\"" + *keyFile + L"\"";
+            }
+            text += L" old_payload_sha256=" + Sha256Hex(oldPayload, oldPayloadLen) + L" payload_sha256=" +
+                    Sha256Hex(payload, payloadLen) + L" old_kek_fingerprint=" +
+                    Hex(oldKekFingerprint, kFingerprintLen) + L" kek_fingerprint=" +
+                    Hex(kekFingerprint, kFingerprintLen) + L" provider='" + ProviderLabel(providerType) +
+                    L"' dek_created_at=" + std::to_wstring(dekCreatedAt) +
+                    L". The DEK and its age are unchanged; only its wrapping is new.";
+            Write(EVENTLOG_INFORMATION_TYPE, kEvtDekRewrapped, text);
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
     // ---- Envelope delivery.
     namespace {
         std::wstring Quoted(const std::string &s) {
@@ -833,7 +916,8 @@ namespace hkdfguard {
                   L" result=OK service=" + Quoted(service) + L" delivery=envelope " + EnvelopeFieldsText(envelope) +
                   L" provider=" + ProviderShortName(providerType) + L" payload_version=" +
                   std::to_wstring(payloadVersion) + L" kek_fingerprint=" + Hex(kekFingerprint, kFingerprintLen) +
-                  L" payload_sha256=" + Sha256Hex(payload, payloadLen) + L".");
+                  L" payload_sha256=" + Sha256Hex(payload, payloadLen) + DekCreatedAtField(payload, payloadLen) +
+                  L".");
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
         }
