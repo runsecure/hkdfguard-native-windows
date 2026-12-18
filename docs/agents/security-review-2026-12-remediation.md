@@ -85,6 +85,27 @@ Ask these before starting group 6. They are not engineering calls.
 5. **INST-1.** Use the minimal fix now and the durable fix later, or go straight to the
    durable one?
 
+### Decisions (2026-12-18)
+
+| # | Decision |
+|---|---|
+| INST-1 | Both: ship the minimal fix (`icacls /L`) first, then the durable handle-based fix as a follow-up. |
+| KEY-1 | (b): group SIDs stop counting as trusted writers on key files. A key file needs a protected DACL whose writers are SYSTEM, Administrators or its owner. Deployer groups stay trusted for folder create rights only. The admin-guide recipe deploys with `wrap` instead of copying. |
+| KEY-2 | Keep the level-1 lookup and correct SecurityAssumptions §16 (DOC-3). Look up the fixed group as `<COMPUTERNAME>\HkdfGuardDeployers`, and consider a short membership cache. |
+| KEY-5 | Refuse key files on `DRIVE_REMOVABLE` and `DRIVE_CDROM`, for reads and CLI writes. |
+| KEK-8 | Fall back to software at creation only on an allow-list of "no usable TPM" statuses. Any other TPM error fails with `PROVIDER_ERROR`. |
+
+Two further decisions cover the Linux remediation items this brief doesn't list
+(`hkdfguard-native-linux/docs/specs/security-review-2026-12-remediation.md` F1, F7, F9).
+The shared spec's §17.6 and §17.7 require them here too.
+
+| Item | Decision |
+|---|---|
+| F7 | Event 1016 gains `old_provider` and is a Warning when it differs from `provider`. Also, one warning per process the first time a Software KSP payload is unwrapped or re-wrapped for a service that also has a TPM KEK. No new blocking policy. |
+| `rewrap` ownership | The re-wrapped file is owned by the caller, as with `wrap`: the Windows equivalent of §17.6's owner and mode rules. With CLI-5, refuse an original with Deny ACEs, an extra ACE that isn't `wrap --group`'s read-only grant, or an over-broad principal. F1 (`--fingerprint`, no-op refusal) and F9 (1016 only after the file is replaced) apply as the shared spec says. |
+
+The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
+
 ---
 
 ## Group 1: INST, Installer and release pipeline

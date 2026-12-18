@@ -9,7 +9,8 @@ Windows implements it, and where Windows differs.
 **Amends:** [ADR-0003](0003-native-aead-sessions.md) decisions 1 and 2; the wrapped-payload
 layout of [ADR-0001](0001-post-quantum-payload-version-2.md)
 **Specification:** [docs/specs/aead-sessions-v1.md](../specs/aead-sessions-v1.md) §16
-(wrapped-key sessions) and §17 (DEK age and re-wrapping)
+(wrapped-key sessions) and §17 (DEK age and re-wrapping); the Windows payload layout and
+other Windows specifics in [aead-sessions-v1-windows.md](../specs/aead-sessions-v1-windows.md)
 
 ## Context
 

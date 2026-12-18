@@ -225,17 +225,21 @@ HKDFGUARD_API int hkdfguard_kek_exists(
 /*
  * Writes the fingerprint of the KEK `service` currently resolves to under
  * the KeyStoragePolicy - the KEK hkdfguard_wrap_dek would use - to `out`:
- * SHA-256 of its public key's raw X || Y coordinates (64 bytes, no 0x04
- * prefix), the same value embedded in every payload wrapped under it (bytes
- * 100..131). Public-key material, not a secret. Lets an operator record which
- * KEK a service uses after provisioning, and confirm it before retiring it
- * (hkdfguard.exe retire). Never creates a KEK, and is not slowed by the setup
- * floor: it opens the KEK exactly as hkdfguard_wrap_dek does.
+ * the same value embedded in every payload wrapped under it (payload bytes
+ * 108..139; docs/specs/aead-sessions-v1-windows.md section 2). Under payload
+ * version 2, the default, it is a fixed PRF output of the KEK (SP 800-108,
+ * label "hkdfguard-kek-fingerprint-v1"); under version 1 it is SHA-256 of the
+ * KEK's public key's raw X || Y coordinates (64 bytes, no 0x04 prefix).
+ * Either way it identifies the KEK without revealing it: not a secret. Lets
+ * an operator record which KEK a service uses after provisioning, and confirm
+ * it before retiring it (hkdfguard.exe retire). Never creates a KEK, and is
+ * not slowed by the setup floor: it opens the KEK exactly as
+ * hkdfguard_wrap_dek does.
  *
  * Shared with the Linux and macOS builds (same name and signature; on
- * Windows the buffer contract is the one every function here follows). Those
- * hash the uncompressed SEC1 encoding (0x04 || X || Y) rather than X || Y, so
- * the values are only ever compared on the host that produced them.
+ * Windows the buffer contract is the one every function here follows). Their
+ * fingerprints are computed differently, so the values are only ever
+ * compared on the host that produced them.
  *
  * service - see hkdfguard_wrap_dek.
  * out     - caller-owned output buffer. May be NULL only if *out_len is 0, to
@@ -250,9 +254,11 @@ HKDFGUARD_API int hkdfguard_kek_exists(
  * Returns HKDFGUARD_OK, or a negative HKDFGUARD_ERR_* code - notably
  * HKDFGUARD_ERR_KEK_NOT_FOUND if no KEK is provisioned for the service,
  * HKDFGUARD_ERR_KEK_ACCESS_DENIED if the calling account may not open it, and
- * HKDFGUARD_ERR_PROVIDER_ERROR if a key exists under the service's name but
- * fails the same property checks hkdfguard_wrap_dek applies (not a
- * non-exportable P-256 ECDH key with the expected usage).
+ * and, if a key exists under the service's name but fails the same property
+ * checks hkdfguard_wrap_dek applies, HKDFGUARD_ERR_KEK_INVALID under payload
+ * version 2 (not a non-exportable HMAC key of the expected kind) or
+ * HKDFGUARD_ERR_PROVIDER_ERROR under version 1 (not a non-exportable P-256
+ * ECDH key with the expected usage).
  */
 HKDFGUARD_API int hkdfguard_kek_fingerprint(
     const char* service,
@@ -335,12 +341,16 @@ HKDFGUARD_API int hkdfguard_create_kek(
     const char* service);
 
 /*
- * Wraps a 32-byte DEK into a self-contained, versioned payload.
+ * Wraps a 32-byte DEK into a self-contained, versioned payload of
+ * HKDFGUARD_WRAPPED_MAX_LEN bytes, stamped with the time of this first wrap
+ * (dek_created_at; docs/specs/aead-sessions-v1-windows.md section 3).
  *
- * The wrapping key is derived from ECDH between the KEK's *private* key and
- * a point hashed from a random per-payload salt, so only an account
+ * The wrapping key is derived with the KEK's secret part for each payload's
+ * random salt: under payload version 2, the default, as an SP 800-108 PRF
+ * output keyed by the KEK; under version 1, from ECDH between the KEK's
+ * private key and a point hashed from the salt. Either way only an account
  * authorized to use the KEK can create a payload that hkdfguard_unwrap_dek
- * accepts - knowing the KEK's public key is not enough. For a TPM-backed KEK
+ * accepts - nothing public about the KEK is enough. For a TPM-backed KEK
  * that makes every wrap a TPM operation (around 10 ms).
  *
  * service   - null-terminated UTF-8 string identifying which persistent KEK
