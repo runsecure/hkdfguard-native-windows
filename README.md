@@ -1543,13 +1543,19 @@ scripts\build-msi.bat -Arch x64 -Version 0.9.1 -Sign
 ```
 
 `scripts\Build-Msi.ps1` clean-builds Release via `Build-Dist.ps1`, signs both binaries
-*before* packaging and then the MSI itself, and writes
-`dist\hkdfguard-native-windows-<version>-win-<arch>.msi`. `-Arch` is `x64` or `ARM64`.
-`-Version` must increase with every release, or the upgrade won't replace the installed
-copy. Omitting `-Sign` produces an unsigned MSI, which is for local testing only.
-Afterwards the script reads the built MSI's own tables back and fails if the
-package doesn't install exactly what's described below. The WiX toolset (5.0.2) is
-pinned in `dotnet-tools.json` and restored automatically; only the .NET SDK is required.
+*before* packaging, and writes `dist\hkdfguard-native-windows-<version>-win-<arch>.msi`.
+`-Arch` is `x64` or `ARM64`. `-Version` must increase with every release, or the upgrade
+won't replace the installed copy. Omitting `-Sign` produces an unsigned MSI, which is for
+local testing only.
+
+Before it signs the MSI, the script reads the built MSI's own tables back. It also checks
+that the files in the MSI's cabinet are byte for byte the staged binaries. If the package
+doesn't install exactly what's described below, the script fails and nothing is signed.
+`-CheckExisting` runs only these checks on an MSI already in `dist`.
+
+The WiX toolset 5.0.2 and its Util extension are downloaded from nuget.org on first use.
+They are pinned by version and SHA-256, cached in `%LOCALAPPDATA%\HkdfGuard\wix`, and
+re-checked on every run. Only a .NET 6 or newer runtime is required.
 
 **Installing** (elevated; deployable as-is through Intune, SCCM or Group Policy):
 

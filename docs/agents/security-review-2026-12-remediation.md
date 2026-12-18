@@ -247,6 +247,36 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
     credentials, then sign the binaries and the MSI in jobs that run no third-party tools.
 - **Done when:** no third-party build tool runs in a job that holds signing credentials,
   and nothing is signed before the gate passes.
+- **Status (2026-12-18):** done in code; the first tagged release will be the first run.
+  - `Build-Msi.ps1`:
+    - The content gate runs before the MSI is signed. An MSI that fails is not signed.
+    - The gate also extracts the embedded cabinet and requires each file to be byte for
+      byte the staged binary. Without this, a WiX that had been tampered with, in a job
+      without credentials, could put other files into an MSI the signing job then signs.
+    - WiX and `WixToolset.Util.wixext` 5.0.2 are pinned by SHA-256. The SHA-512 of each
+      was checked against nuget.org's catalog. The packages are cached in
+      `%LOCALAPPDATA%\HkdfGuard\wix`, re-hashed on every run, and run from a fresh
+      extraction. `dotnet-tools.json` and `wix extension add` are gone, so the NuGet and
+      `.wix` caches are no longer trusted.
+    - New switches:
+      - `-RequireSignedBinaries`: package only binaries that are already signed, and
+        sign nothing.
+      - `-CheckExisting`: run the gate on an MSI already built.
+      - `-SignExisting -Sign`: the gate, then signing, with no WiX.
+  - `release.yml`:
+    - The jobs are now `version`, `sign-binaries`, `msi` (no credentials, the only job
+      that runs WiX), `sign-msi` (re-checks with `-SignExisting`, then signs and attests)
+      and `publish`.
+    - The pinned plugin step moved to `.github/actions/artifact-signing-plugin`, which
+      both signing jobs share.
+  - Tested locally: unsigned x64 builds, checks and refusals, plus three cases that must
+    fail and did:
+    - a staged binary that differs from the one in the MSI;
+    - a tampered cached package;
+    - unsigned binaries under `-RequireSignedBinaries`.
+  - Not tested here: the workflow itself, and `-Sign` (needs Azure).
+  - Operational: if the `release` environment requires a reviewer, a release now asks for
+    approval twice.
 
 ---
 

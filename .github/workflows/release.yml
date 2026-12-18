@@ -5,16 +5,26 @@
 # stable download URL rather than an ephemeral workflow artifact.
 #
 # Triggered by pushing a version tag (vX.Y.Z). Uses the repository's own
-# scripts/ rather than duplicating their logic. Three jobs:
+# scripts/ rather than duplicating their logic. No third-party build tool
+# runs in a job that holds the signing credentials, and nothing is signed
+# before it has been checked. The jobs:
 #
-#   build    build.yml, the same reusable workflow ci.yml runs: per
-#            architecture, build, test, stage the UNSIGNED binaries.
-#            Holds no signing access at all.
-#   sign     one x64 job, in the "release" environment: signs all four
-#            binaries with scripts/ArtifactSigning.ps1 (the same code as a
-#            local `scripts\build-dist-signed.bat`), builds and signs both
-#            MSIs, zips, and attests provenance of the signed files.
-#   publish  creates the GitHub Release from the sign job's output.
+#   build          build.yml, the same reusable workflow ci.yml runs: per
+#                  architecture, build, test, stage the UNSIGNED binaries.
+#                  Holds no signing access at all.
+#   version        checks the tag against CMakeLists.txt.
+#   sign-binaries  "release" environment: signs all four binaries with
+#                  scripts/ArtifactSigning.ps1 (the same code as a local
+#                  `scripts\build-dist-signed.bat`).
+#   msi            no signing access: builds both MSIs from the signed
+#                  binaries with WiX (pinned by SHA-256) and checks them.
+#   sign-msi       "release" environment: checks each MSI again against the
+#                  signed binaries, without WiX, then signs it; zips, and
+#                  attests provenance of the signed files.
+#   publish        creates the GitHub Release from sign-msi's output.
+#
+# If the "release" environment requires a reviewer, a release asks for that
+# approval twice: once for sign-binaries and once for sign-msi.
 #
 # Before tagging: run the suite on a machine with a TPM (see README.md,
 # "TPM tests are the developer's and maintainer's responsibility") - this
@@ -68,40 +78,21 @@ jobs:
     permissions:
       contents: read
 
-  sign:
-    needs: build
+  # The tag must be a version MSI accepts and the project() VERSION in
+  # CMakeLists.txt, which the binaries' version resources carry. Checked
+  # before anything is signed; the MSI jobs take the version from here.
+  version:
     runs-on: windows-2022
-    # Signing a handful of files takes minutes; a hang should fail the run
-    # long before GitHub's 6-hour job limit.
-    timeout-minutes: 60
-    # The Entra app's federated credential trusts this environment (see the
-    # header). Restrict the environment to v* tags in the repository settings.
-    environment: release
     permissions:
       contents: read
-      id-token: write     # Azure sign-in (OIDC) and build provenance attestation
-      attestations: write # build provenance attestation (storage)
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
-      - name: Download the unsigned x64 binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: unsigned-win-x64
-          path: dist/win-x64
-
-      - name: Download the unsigned ARM64 binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: unsigned-win-arm64
-          path: dist/win-arm64
-
-      # The MSI ProductVersion is the tag without its "v"; it must fit MSI's
-      # major.minor.build limits, and equal the project() VERSION in
-      # CMakeLists.txt, which the binaries' version resources carry.
       - name: Determine the release version
         id: version
         shell: powershell
@@ -121,6 +112,38 @@ jobs:
           }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+  # Signs the four binaries. Runs only Microsoft's signing tools: no build
+  # tool, no WiX.
+  sign-binaries:
+    needs: [build, version]
+    runs-on: windows-2022
+    # Signing a handful of files takes minutes; a hang should fail the run
+    # long before GitHub's 6-hour job limit.
+    timeout-minutes: 30
+    # The Entra app's federated credential trusts this environment (see the
+    # header). Restrict the environment to v* tags in the repository settings.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # Azure sign-in (OIDC)
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download the unsigned x64 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-win-x64
+          path: dist/win-x64
+
+      - name: Download the unsigned ARM64 binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-win-arm64
+          path: dist/win-arm64
+
       # Federated (OIDC) sign-in: GitHub's short-lived token is exchanged for
       # an Azure token for AZURE_CLIENT_ID - no stored Azure secret. Leaves
       # the Azure CLI signed in, which the signing plugin uses.
@@ -131,45 +154,9 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      # The signtool plugin for Artifact Signing (Azure.CodeSigning.Dlib.dll),
-      # taken from Microsoft's NuGet package rather than the client tools
-      # MSI, which installs the same files but can hang in InstallFinalize on
-      # hosted runners. signtool itself comes from the runner's Windows SDK.
-      #
-      # Pinned by version and by the package's SHA-256, and the plugin must
-      # carry a valid Microsoft Authenticode signature. To move to a newer
-      # version, update both, check the new package's plugin the same way,
-      # and update the same pins (plus the plugin's own SHA-256) in
-      # scripts/ArtifactSigning.ps1, which local signing uses.
       - name: Get the Artifact Signing plugin
-        shell: powershell
+        uses: ./.github/actions/artifact-signing-plugin
         timeout-minutes: 10
-        run: |
-          $ErrorActionPreference = "Stop"
-          # Windows PowerShell's progress display makes Invoke-WebRequest
-          # many times slower on larger downloads.
-          $ProgressPreference = "SilentlyContinue"
-          $version = "1.0.146"
-          $sha256 = "7761E5D8F31E54B764DA21D33CD8B0A2940E1B05526C7DFCB5E94B0431426F70"
-          $pkg = Join-Path $env:RUNNER_TEMP "microsoft.artifactsigning.client.$version.zip"
-          $dir = Join-Path $env:RUNNER_TEMP "ArtifactSigningClient"
-          function Step([string]$what) { Write-Host ("[{0:HH:mm:ss}] {1}" -f (Get-Date), $what) }
-          Step "Downloading Microsoft.ArtifactSigning.Client $version"
-          Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$version/microsoft.artifactsigning.client.$version.nupkg" -OutFile $pkg
-          $actual = (Get-FileHash -Path $pkg -Algorithm SHA256).Hash
-          if ($actual -ne $sha256) {
-            throw "Microsoft.ArtifactSigning.Client $version has SHA-256 $actual, not the pinned $sha256."
-          }
-          Step "Package matches the pinned SHA-256; extracting"
-          Expand-Archive -Path $pkg -DestinationPath $dir -Force
-          $dlib = Join-Path $dir "bin\x64\Azure.CodeSigning.Dlib.dll"
-          if (-not (Test-Path $dlib)) { throw "bin\x64\Azure.CodeSigning.Dlib.dll is missing from the package" }
-          $sig = Get-AuthenticodeSignature -FilePath $dlib
-          if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "O=Microsoft Corporation") {
-            throw "The Artifact Signing plugin is not validly signed by Microsoft ($($sig.Status): $($sig.SignerCertificate.Subject))."
-          }
-          Step "Artifact Signing plugin: $dlib"
-          "HKDFGUARD_SIGNING_DLIB=$dlib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       # Same helper and metadata (scripts/signing/metadata.json) as local
       # signing. Fails unless every file ends up validly signed AND
@@ -186,25 +173,118 @@ jobs:
             "dist\win-arm64\HkdfGuard.dll",
             "dist\win-arm64\hkdfguard.exe")
 
-      # Packages the signed binaries (already signed, so not re-signed), then
-      # signs each MSI and checks its contents.
-      - name: Build and sign the MSI installers
+      - name: Upload the signed binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-binaries
+          path: |
+            dist/win-x64/
+            dist/win-arm64/
+          if-no-files-found: error
+          retention-days: 3
+
+  # Builds both MSIs from the signed binaries and checks them
+  # (scripts/Build-Msi.ps1). WiX, a third-party tool fetched from nuget.org
+  # (pinned by SHA-256), runs here, in a job with no signing access and no
+  # OIDC token. The MSIs it uploads are unsigned.
+  msi:
+    needs: [sign-binaries, version]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download the signed binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed-binaries
+          path: dist
+
+      - name: Build and check the MSI installers
         shell: powershell
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
           foreach ($arch in "x64", "ARM64") {
             & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Msi.ps1 `
-              -Arch $arch -Version $env:VERSION -SkipBuild -Sign
+              -Arch $arch -Version $env:VERSION -SkipBuild -RequireSignedBinaries
             if ($LASTEXITCODE -ne 0) { throw "Build-Msi.ps1 -Arch $arch failed (exit $LASTEXITCODE)" }
+          }
+
+      - name: Upload the unsigned MSIs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-msi
+          path: dist/*.msi
+          if-no-files-found: error
+          retention-days: 3
+
+  # Checks each MSI again, here, against the signed binaries (the same
+  # gate, including a byte-for-byte comparison of the files it installs),
+  # and only then signs it. Runs no third-party build tool: Build-Msi.ps1
+  # -SignExisting skips the build and WiX. Then packages the release
+  # assets and attests their provenance.
+  sign-msi:
+    needs: [msi, version]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write     # Azure sign-in (OIDC) and build provenance attestation
+      attestations: write # build provenance attestation (storage)
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Download the signed binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: signed-binaries
+          path: dist
+
+      - name: Download the unsigned MSIs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-msi
+          path: dist
+
+      - name: Sign in to Azure
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get the Artifact Signing plugin
+        uses: ./.github/actions/artifact-signing-plugin
+        timeout-minutes: 10
+
+      - name: Check and sign the MSI installers
+        shell: powershell
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($arch in "x64", "ARM64") {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Msi.ps1 `
+              -Arch $arch -Version $env:VERSION -SignExisting -Sign
+            if ($LASTEXITCODE -ne 0) { throw "Build-Msi.ps1 -Arch $arch -SignExisting failed (exit $LASTEXITCODE)" }
           }
 
       - name: Package the release assets
         shell: powershell
         env:
           TAG: ${{ github.ref_name }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
           $tag = $env:TAG
@@ -246,7 +326,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: sign
+    needs: sign-msi
     runs-on: windows-2022 # only needs the `gh` CLI (preinstalled), not the build toolchain
     permissions:
       contents: write # required for the "Create GitHub Release" step below
