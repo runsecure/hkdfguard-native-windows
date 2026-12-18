@@ -170,10 +170,19 @@
       on repair (which is how an administrator resets these ACLs), and never
       removed on uninstall: the sealed delivery keys and replay state stay,
       like the KEKs themselves.
+
+      The icacls on state carries /L. This runs as LocalSystem, and a
+      deployer may modify state, so a deployer can empty it and turn it into
+      a junction. A grant that followed the junction would give deployers
+      Modify on its target (the install folder, say) at the next repair or
+      upgrade. /L makes icacls act on the junction itself, whatever its
+      default for that kind of link, and the library refuses a junction
+      there. scripts/Build-Msi.ps1 pins this command: review any change
+      against INST-1 in docs/agents/security-review-2026-12-remediation.md.
     -->
     <SetProperty
         Id="CreateHkdfGuardDeliveryDirs"
-        Value="&quot;[System64Folder]cmd.exe&quot; /d /c &quot;(if not exist &quot;[HkdfGuardRootDir]Delivery\state&quot; mkdir &quot;[HkdfGuardRootDir]Delivery\state&quot;) &amp;&amp; &quot;[System64Folder]icacls.exe&quot; &quot;[HkdfGuardRootDir]Delivery&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F HkdfGuardDeployers:(OI)(CI)RX &amp;&amp; &quot;[System64Folder]icacls.exe&quot; &quot;[HkdfGuardRootDir]Delivery\state&quot; /grant:r HkdfGuardDeployers:(OI)(CI)M&quot;"
+        Value="&quot;[System64Folder]cmd.exe&quot; /d /c &quot;(if not exist &quot;[HkdfGuardRootDir]Delivery\state&quot; mkdir &quot;[HkdfGuardRootDir]Delivery\state&quot;) &amp;&amp; &quot;[System64Folder]icacls.exe&quot; &quot;[HkdfGuardRootDir]Delivery&quot; /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F HkdfGuardDeployers:(OI)(CI)RX &amp;&amp; &quot;[System64Folder]icacls.exe&quot; &quot;[HkdfGuardRootDir]Delivery\state&quot; /grant:r HkdfGuardDeployers:(OI)(CI)M /L&quot;"
         Before="CreateHkdfGuardDeliveryDirs"
         Sequence="execute"
         Condition="NOT REMOVE" />

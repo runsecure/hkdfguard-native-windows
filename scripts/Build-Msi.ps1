@@ -280,19 +280,25 @@ Expect ($null -ne $msgFileRow -and $null -ne $typesRow) "registers the hkdfguard
 # msidbCustomActionTypeInScript (0x400) + NoImpersonate (0x800) = deferred,
 # as LocalSystem; ContinueOnReturn (0x40) must be clear so a failure fails
 # the install.
-foreach ($group in 'HkdfGuardUsers', 'HkdfGuardDeployers') {
-    $ca = Get-Rows "SELECT ``Action``, ``Type`` FROM ``CustomAction`` WHERE ``Action``='Create${group}Group'" 2
+foreach ($action in 'CreateHkdfGuardUsersGroup', 'CreateHkdfGuardDeployersGroup', 'CreateHkdfGuardDeliveryDirs') {
+    $ca = Get-Rows "SELECT ``Action``, ``Type`` FROM ``CustomAction`` WHERE ``Action``='$action'" 2
     $caType = if ($ca.Count -eq 1) { [int]$ca[0][1] } else { 0 }
-    Expect ($ca.Count -eq 1 -and ($caType -band 0xC00) -eq 0xC00 -and ($caType -band 0x40) -eq 0) "creates $group in a deferred, non-impersonated, checked custom action"
+    Expect ($ca.Count -eq 1 -and ($caType -band 0xC00) -eq 0xC00 -and ($caType -band 0x40) -eq 0) "runs $action as a deferred, non-impersonated, checked custom action"
 }
 
 # Nothing else runs at install time. WiX and its Util extension come from
 # NuGet pinned by version only, so a poisoned package could add an action,
 # change the commands above, or swap the helper DLL they run in - which runs
 # as LocalSystem on every machine the signed MSI reaches. So the MSI must
-# hold exactly these tables, exactly these four custom actions (commands
+# hold exactly these tables, exactly these six custom actions (commands
 # included), and one embedded binary: WiX's own helper, signed by the WiX
 # Toolset. A new WiX version or a change to the .wxs updates these lists.
+#
+# The delivery command runs as LocalSystem on a folder (Delivery\state) that
+# HkdfGuardDeployers may modify, so a deployer can turn it into a junction.
+# Its icacls must carry /L, so it acts on the junction itself and never on its
+# target (INST-1 in docs/agents/security-review-2026-12-remediation.md).
+# Review any change to it against that finding.
 $expectedTables = 'AdminExecuteSequence', 'AdminUISequence', 'AdvtExecuteSequence', 'Binary', 'Component', 'CustomAction',
     'Directory', 'Feature', 'FeatureComponents', 'File', 'InstallExecuteSequence', 'InstallUISequence', 'LaunchCondition',
     'Media', 'Property', 'Registry', 'Upgrade', '_Validation'
@@ -304,8 +310,15 @@ $expectedActions = foreach ($group in 'HkdfGuardUsers', 'HkdfGuardDeployers') {
     "SetCreate${group}Group|51|Create${group}Group|`"[System64Folder]cmd.exe`" /d /c `"`"[System64Folder]net.exe`" localgroup $group >nul 2>&1 || `"[System64Folder]net.exe`" localgroup $group /add`""
     "Create${group}Group|3073|$caBinary|WixQuietExec"
 }
+$expectedActions += 'SetCreateHkdfGuardDeliveryDirs|51|CreateHkdfGuardDeliveryDirs|"[System64Folder]cmd.exe" /d /c "(if not exist "[HkdfGuardRootDir]Delivery\state" mkdir "[HkdfGuardRootDir]Delivery\state") && "[System64Folder]icacls.exe" "[HkdfGuardRootDir]Delivery" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F HkdfGuardDeployers:(OI)(CI)RX && "[System64Folder]icacls.exe" "[HkdfGuardRootDir]Delivery\state" /grant:r HkdfGuardDeployers:(OI)(CI)M /L"'
+$expectedActions += "CreateHkdfGuardDeliveryDirs|3073|$caBinary|WixQuietExec"
 $actualActions = (Get-Rows "SELECT ``Action``, ``Type``, ``Source``, ``Target`` FROM ``CustomAction``" 4) | ForEach-Object { $_ -join '|' }
-Expect ((($actualActions | Sort-Object) -join "`n") -ceq (($expectedActions | Sort-Object) -join "`n")) "runs exactly the four expected custom actions, with the expected commands"
+$actionsMatch = (($actualActions | Sort-Object) -join "`n") -ceq (($expectedActions | Sort-Object) -join "`n")
+Expect $actionsMatch "runs exactly the six expected custom actions, with the expected commands"
+if (-not $actionsMatch) {
+    $actualActions | Where-Object { $expectedActions -cnotcontains $_ } | ForEach-Object { Write-Host "  unexpected: $_" }
+    $expectedActions | Where-Object { $actualActions -cnotcontains $_ } | ForEach-Object { Write-Host "  missing:    $_" }
+}
 
 $binaries = (Get-Rows "SELECT ``Name`` FROM ``Binary``" 1) | ForEach-Object { $_[0] }
 $caPath = Join-Path ([IO.Path]::GetTempPath()) "hkdfguard-msi-$([guid]::NewGuid())-$caBinary.dll"

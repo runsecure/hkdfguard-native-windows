@@ -176,6 +176,23 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
   the repair either fails or leaves the junction untouched.
 - **Done when:** the repro no longer changes any ACL outside `Delivery`, and INST-2's gate
   pins the new command.
+- **Status (2026-12-18):**
+  - Minimal fix applied: `/L` is now on the `state` `icacls` in the `.wxs` and
+    `HowToCreate`, and in the `dek-delivery-v1-windows.md` §7 listing.
+  - Tests:
+    - `Build-Msi.ps1` pins the command (INST-2). It failed on the old `.wxs`, and only
+      on the missing `/L`.
+    - `test_cli_delivery.ps1` (elevated part) checks the printed fix. It passed
+      elevated on 2026-12-18.
+  - Local observation, unelevated, Windows 11 26300:
+    - `icacls <junction> /grant:r ...` *without* `/L` changed the junction's own DACL,
+      not its target's.
+    - A directory symbolic link could not be made unelevated, so the follow behaviour
+      for symlinks was not checked. A deployer could not make one either.
+    - So step 4 of the repro may not grant anything on `v1` even before the fix.
+  - Still to do: the VM repro, as SYSTEM through an MSI repair, to decide whether to
+    downgrade. The durable fix stays planned either way: the `(OI)(CI)M` on the
+    `state` object itself is still wrong, and so is INST-3.
 
 ### INST-2 · Low · Verified: the MSI content gate is stale and does not cover the delivery custom action
 
@@ -196,6 +213,12 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
   - Do not paste whatever the MSI currently contains into the expected list without
     reviewing it against INST-1.
 - **Done when:** `Build-Msi.ps1` passes with the INST-1 command pinned.
+- **Status (2026-12-18):** done.
+  - The gate lists the two delivery rows with the INST-1 minimal command, checks
+    `CreateHkdfGuardDeliveryDirs` is deferred, non-impersonated and checked, and prints
+    any unexpected or missing row.
+  - `Build-Msi.ps1` (unsigned, x64) passes.
+  - The durable INST-1 fix changes the command, and must update this list.
 
 ### INST-3 · Info · Reported: a repair does not fully reset the Delivery ACLs
 

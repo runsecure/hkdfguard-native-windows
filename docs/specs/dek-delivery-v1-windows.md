@@ -193,9 +193,13 @@ install and repair, the action:
 mkdir "%ProgramFiles%\HkdfGuard\Delivery\state"        (if missing)
 icacls "%ProgramFiles%\HkdfGuard\Delivery" /inheritance:r
        /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F HkdfGuardDeployers:(OI)(CI)RX
-icacls "%ProgramFiles%\HkdfGuard\Delivery\state" /grant:r HkdfGuardDeployers:(OI)(CI)M
+icacls "%ProgramFiles%\HkdfGuard\Delivery\state" /grant:r HkdfGuardDeployers:(OI)(CI)M /L
 ```
 
+- `/L` on `state` is required. Deployers may modify `state`, so one can turn it into a
+  junction. The action runs as LocalSystem, and a grant that followed the junction would
+  give deployers Modify on its target. `/L` makes `icacls` change only the junction, which
+  the library refuses as a reparse point. `scripts/Build-Msi.ps1` pins this command.
 - A repair therefore resets these ACLs.
 - Uninstall leaves both folders and their files, as it leaves KEKs.
 - A `DeliveryKeyDir` elsewhere must be prepared with the same commands.

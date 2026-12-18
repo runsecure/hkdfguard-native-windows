@@ -80,14 +80,17 @@ namespace hkdfguard::delivery {
         }
 
         // The commands that create the delivery directory and its state
-        // directory as the MSI does.
+        // directory as the MSI does. HkdfGuardDeployers may modify state, so
+        // a deployer can turn it into a junction; /L makes icacls change the
+        // junction itself, never what it points at, so an administrator
+        // running this can't grant deployers Modify on the target.
         std::string HowToCreate(const std::wstring &dir) {
             const std::string d = Utf8(dir);
             return "Reinstall or repair HkdfGuard, which creates it, or create both as an administrator: mkdir \"" + d +
                    "\\state\" && icacls \"" + d +
                    "\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "
                    "HkdfGuardDeployers:(OI)(CI)RX && icacls \"" + d +
-                   "\\state\" /grant:r HkdfGuardDeployers:(OI)(CI)M";
+                   "\\state\" /grant:r HkdfGuardDeployers:(OI)(CI)M /L";
         }
 
         // `handle` is a regular file, not a folder and not a reparse point

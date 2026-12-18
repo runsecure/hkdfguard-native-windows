@@ -249,6 +249,17 @@ try {
         if ($r.Out -match "fingerprint: ([0-9a-f]{64})") { $kekFp = $Matches[1] }
         HostCheck (($r.ExitCode -eq 0) -and $kekFp) "host: provision a version 2 KEK on the software key store"
 
+        # A missing delivery directory: the refusal prints the installer's
+        # commands, and the one on state carries /L, so an administrator who
+        # runs it on a state folder a deployer has turned into a junction
+        # acts on the junction, never its target (INST-1).
+        $missingDir = Join-Path $testRoot "NoDelivery"
+        Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $missingDir
+        $r = Run-Cli @("delivery-key", "create", "-sn", $service, "--public-key-out", (Join-Path $workDir "never.ek"))
+        $stateFix = 'icacls "' + $missingDir + '\state" /grant:r HkdfGuardDeployers:(OI)(CI)M /L'
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "does not exist") -and $r.Err.Contains($stateFix)) "host: a missing delivery directory is refused with the commands that create it, /L on state"
+        Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $deliveryDir
+
         $hostEk = Join-Path $workDir "host-real.ek"
         $r = Run-Cli @("delivery-key", "create", "-sn", $service, "--public-key-out", $hostEk)
         $dkFp = $r.Out.Trim()
