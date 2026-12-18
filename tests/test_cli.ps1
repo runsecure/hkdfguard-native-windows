@@ -351,6 +351,20 @@ try {
     # ---- 5. wrap: an unrecognized argument. ----
     $r = Invoke-Cli @("wrap", "--key-file-path", $keyFile, "--bogus-flag", "x")
     Check ($r.ExitCode -eq 2) "wrap unrecognized argument exits 2"
+    Check ($r.StdErr -match 'unrecognized argument for `wrap`: "--bogus-flag"') "an unrecognized flag is named in the error"
+
+    # ---- 5a. A DEK passed positionally is never echoed (CLI-4). ----
+    $strayBytes = New-Object byte[] 32
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($strayBytes)
+    $strayDek = [Convert]::ToBase64String($strayBytes)
+    $strayHex = -join ($strayBytes | ForEach-Object { $_.ToString("x2") })
+    foreach ($stray in @($strayDek, $strayHex)) {
+        $r = Invoke-Cli @("wrap", "--key-file-path", $keyFile, "--service-name", "svc", $stray)
+        Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "not shown in case it is a secret") -and
+               -not $r.StdErr.Contains($stray) -and -not $r.StdOut.Contains($stray)) "wrap: a stray positional value ($($stray.Length) characters) is not echoed"
+        $r = Invoke-Cli @($stray)
+        Check (($r.ExitCode -eq 2) -and -not $r.StdErr.Contains($stray)) "an unknown subcommand that looks like a DEK ($($stray.Length) characters) is not echoed"
+    }
 
     # ---- 6. provision: missing the required --service-name. ----
     $r = Invoke-Cli @("provision")
@@ -980,6 +994,56 @@ try {
                 "wrap", "--key-file-path", $happyKeyFile, "--service-name", $serviceName, "--dek-stdin",
                 "--group", $narrowGroup, "--force") -StdIn $dekB64_2
             Check ($r2.ExitCode -eq 0) "--force overwrites an existing wrapped-key file"
+
+            # ---- 13a. --force replaces the key file in one step (CLI-1): ----
+            #           the path always holds a whole key file, old or new.
+            $happyDir = Split-Path -Parent $happyKeyFile
+            $happyLeaf = Split-Path -Leaf $happyKeyFile
+            $stagedLeft = { @(Get-ChildItem -LiteralPath $happyDir -Force -Filter ".$happyLeaf.wrap.*") }
+            $wrapForce = {
+                $b = New-Object byte[] 32
+                [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+                Invoke-Cli @("wrap", "--key-file-path", $happyKeyFile, "--service-name", $serviceName, "--dek-stdin",
+                    "--group", $narrowGroup, "--force") -StdIn ([Convert]::ToBase64String($b))
+            }
+            # A reader holding the old file open, sharing delete: the new file
+            # still replaces it, and the path is never left empty.
+            $before = [IO.File]::ReadAllBytes($happyKeyFile)
+            $holder = [IO.File]::Open($happyKeyFile, 'Open', 'Read', 'ReadWrite, Delete')
+            try {
+                $r = & $wrapForce
+            } finally {
+                $holder.Dispose()
+            }
+            $after = if (Test-Path -LiteralPath $happyKeyFile) { [IO.File]::ReadAllBytes($happyKeyFile) } else { $null }
+            Check (($r.ExitCode -eq 0) -and $after -and $after.Length -eq 140 -and
+                   [Convert]::ToBase64String($after) -ne [Convert]::ToBase64String($before)) "wrap --force replaces a key file another process holds open (sharing delete), and the new one stays once it lets go"
+            if ($r.ExitCode -ne 0) { Write-Host "    stderr: $($r.StdErr)" }
+            # A reader holding it without sharing delete: the replacement fails,
+            # and the old file is left exactly as it was.
+            $before = [IO.File]::ReadAllBytes($happyKeyFile)
+            $holder = [IO.File]::Open($happyKeyFile, 'Open', 'Read', 'Read')
+            try {
+                $r = & $wrapForce
+            } finally {
+                $holder.Dispose()
+            }
+            $after = [IO.File]::ReadAllBytes($happyKeyFile)
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "the existing key file was left unchanged") -and
+                   [Convert]::ToBase64String($after) -eq [Convert]::ToBase64String($before)) "wrap --force that can't replace the key file leaves the old one whole and says so"
+            Check ((& $stagedLeft).Count -eq 0) "wrap --force leaves no staged file behind, whether it replaced the key file or not"
+
+            # ---- 13b. --force refuses to replace anything far larger than a ----
+            #           key file (CLI-3), leaving it untouched.
+            $bigFile = Join-Path $happyDir "not-a-key.bin"
+            [IO.File]::WriteAllBytes($bigFile, (New-Object byte[] 5000))
+            $b = New-Object byte[] 32
+            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+            $r = Invoke-Cli @("wrap", "--key-file-path", $bigFile, "--service-name", $serviceName, "--dek-stdin",
+                "--group", $narrowGroup, "--force") -StdIn ([Convert]::ToBase64String($b))
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "far larger than a key file") -and
+                   ((Get-Item -LiteralPath $bigFile).Length -eq 5000)) "wrap --force refuses to replace a 5000-byte file, leaving it untouched"
+            Remove-Item -LiteralPath $bigFile -Force -ErrorAction SilentlyContinue
 
             $providerType = $bytes[1]
             $providerName = switch ($providerType) {

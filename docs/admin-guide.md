@@ -278,7 +278,11 @@ $dek = New-Object byte[] 32
     --dek-stdin --group App_1234 --force
 ```
 
-`--force` overwrites an existing key file. The wrapped file is always 140 bytes, and records,
+`--force` replaces an existing key file in one step: the new file is written beside it and
+renamed over it, so the path always holds one whole key file, old or new. If the
+replacement fails, the old file is left as it was. The old file's contents are then
+overwritten before it is removed. A file at the path larger than 4 KiB is not a key file,
+and `--force` refuses to replace it. The wrapped file is always 140 bytes, and records,
 authenticated, when its DEK was first wrapped (see [Payload age limits](#payload-age-limits)).
 The key
 file must be on a real local path. Symbolic links, junctions, SUBST drives, mapped network

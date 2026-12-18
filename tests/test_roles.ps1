@@ -287,9 +287,9 @@ try {
     $r = Invoke-As $dep $probe @("unwrap", $service, $keyFile)
     Check ($r.StdOut -match "open=0 unwrap=0") "deployer: may unwrap the key file it deployed"
 
-    # The next release: the deployer replaces its own key file in place with
-    # `wrap --force` - which overwrites, then deletes, the old file before
-    # writing the new one - not elevated, as a deployer runs it.
+    # The next release: the deployer replaces its own key file with
+    # `wrap --force` - which stages the new file beside it and renames it
+    # over the old one - not elevated, as a deployer runs it.
     $nextDek = New-Object byte[] 32
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($nextDek)
     $r = Invoke-As $dep $cli @("wrap", "-kf", $keyFile, "-sn", $service, "--dek-stdin", "-g", "HkdfGuardUsers", "--force") -StdIn ([Convert]::ToBase64String($nextDek))

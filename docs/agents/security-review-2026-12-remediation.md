@@ -878,7 +878,6 @@ Start this group only once owner decisions 1 to 3 have been answered.
     ACE names the group.
 - **Test:** the confirm steps, added to `tests/test_roles.ps1`.
 - **Status (2026-12-18):** done (decision (b)); the elevated `roundtrip` and `roles` runs pass.
-  `roles` runs have not passed yet.
   - `ResolveDeployerPrincipals` returns two tiers: `groups` and `members`. Under
     production, only SYSTEM, Administrators, TrustedInstaller and direct members may
     own anything or hold write rights. A deployer group may hold only
@@ -1013,6 +1012,23 @@ Start this group only once owner decisions 1 to 3 have been answered.
   still wanted, scrub the displaced file afterwards.
 - **Test:** the confirm steps, added to `tests\test_cli.ps1`. The old file must survive
   a failed write.
+- **Status (2026-12-18):** done; the elevated `cli` run passes.
+  - `ReplaceWrappedKeyFile`:
+    1. Opens and vets the old file and holds it (for writing if it can).
+    2. Stages the new file beside it with the protected ACL, then writes and flushes it.
+    3. Renames the new file over the old with `FileRenameInformationEx`
+       (`REPLACE_IF_EXISTS | POSIX_SEMANTICS`), retrying briefly on a sharing
+       violation.
+    4. Only then scrubs the displaced file through the handle from step 1.
+  - Any failure before step 4 leaves the old file whole and removes the staged file.
+    A scrub failure is a warning.
+  - On a volume without POSIX rename, it falls back to a plain replacing rename,
+    without the scrub.
+  - `SecureOverwriteAndRemoveIfExists` and `DeleteViaHandle` are removed. This matches
+    the Linux CLI's stage, rename and shred design.
+  - Tests: `test_cli.ps1` 13a, elevated. A holder sharing delete no longer blocks the
+    replace, and the new file survives its close. A holder not sharing delete makes the
+    replace fail, with the old bytes unchanged and no staged file left.
 
 ### CLI-2 · Low · Verified: two by-name file operations follow junctions
 
@@ -1029,6 +1045,14 @@ Start this group only once owner decisions 1 to 3 have been answered.
   - Delete through the handle `WriteNewFile` created, which already has `DELETE`, using
     `SetFileInformationByHandle(FileDispositionInfo)`. Alternatively, write the public
     key first.
+- **Status (2026-12-18):** done.
+  - `RequireFreeOutput` probes through `WalkToParent` + `OpenRelative`.
+  - `WriteNewFile` returns its handle. `RemoveCreatedFile` zeroes the seed, flushes it
+    and deletes it through that handle.
+  - Tests: `test_cli_delivery.ps1`, both passing unelevated. A junction above
+    `--public-key-out` is refused as a link and nothing is written; the old code
+    followed it and reported "already exists". When the public key can't be created,
+    the signing key is removed.
 
 ### CLI info items (reported)
 
@@ -1037,6 +1061,21 @@ Start this group only once owner decisions 1 to 3 have been answered.
 | CLI-3 | `tools/hkdfguard_cli.cpp:2300`, `:2317` | `--force` reads the whole existing file into memory and truncates its size to a `DWORD`: at 4 GiB or more, only the remainder is overwritten. | Refuse `--force` when the existing file is larger than a small bound, such as 4 KiB. |
 | CLI-4 | `tools/hkdfguard_cli.cpp:494`, `:588`, `:4653` and similar | "unrecognized argument" echoes the stray value, so a DEK passed positionally lands in stderr and CI logs. | Do not echo arguments that are not flags. |
 | CLI-5 | `tools/hkdfguard_cli.cpp:3806-3849` | `rewrap` turns any single non-owner allow ACE into `FILE_GENERIC_READ`, drops Deny ACEs, and does not re-check the SID with `IsOverBroadSid`. | Require exactly the ACE shape `wrap --group` writes; refuse a file with Deny ACEs. |
+
+- **Status (2026-12-18):**
+  - **CLI-3:** done. `wrap --force` refuses to replace a file over 4 KiB, before
+    anything is written. It reads only that file's size, never its contents. The scrub
+    is bounded by the same size. Test: `test_cli.ps1` 13b, elevated.
+  - **CLI-4:** done.
+    - `ShownArgument` echoes an argument only if it is at most 32 characters of letters,
+      digits and `-`. Every DEK text form is longer.
+    - It covers every "unrecognized argument" message, the unknown subcommand and the
+      three unknown-action messages.
+    - Test: `test_cli.ps1` 5a, which passes unelevated: a base64 or hex DEK given
+      positionally is never echoed.
+    - The Linux CLI still echoes such arguments; worth raising there.
+  - **CLI-5:** left for the rewrap group, with F7, F9 and F1 (decision "Caller owns +
+    exact shape").
 
 ---
 

@@ -153,6 +153,37 @@ try {
     $r = Run-Cli @("signer-key", "create", "--private-key-out", $signKey, "--public-key-out", (Join-Path $workDir "other.pub"))
     Check (($r.ExitCode -eq 1) -and ($r.Err -match "already exists; this command never replaces a file")) "signer-key create never replaces a file"
 
+    # CLI-2: whether an output exists is asked through the walk, never by
+    # name. A junction above --public-key-out is refused as a link - not
+    # followed to find the file in its target "already exists" - and
+    # nothing is written.
+    $junctionReal = Join-Path $workDir "junction-real"
+    $junctionLink = Join-Path $workDir "junction-link"
+    New-Item -ItemType Directory -Force -Path $junctionReal | Out-Null
+    [IO.File]::WriteAllBytes((Join-Path $junctionReal "s.pub"), [byte[]](1, 2, 3))
+    New-Item -ItemType Junction -Path $junctionLink -Target $junctionReal | Out-Null
+    $viaJunctionKey = Join-Path $workDir "via-junction.key"
+    $r = Run-Cli @("signer-key", "create", "--private-key-out", $viaJunctionKey, "--public-key-out", (Join-Path $junctionLink "s.pub"))
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "reparse point|resolves through") -and ($r.Err -notmatch "already exists") -and
+           -not (Test-Path -LiteralPath $viaJunctionKey)) "signer-key create refuses a junction above an output as a link, without following it, and writes nothing"
+    if ($r.ExitCode -ne 1 -or $r.Err -notmatch "reparse point|resolves through") { Write-Host "    stderr: $($r.Err)" }
+    (Get-Item -LiteralPath $junctionLink).Delete()
+
+    # CLI-2: when the public key can't be written after the signing key
+    # was, the signing key is removed through the handle that created it.
+    # Here the public key's folder lets this account read it but not
+    # create files in it.
+    $noCreate = Join-Path $workDir "no-create"
+    New-Item -ItemType Directory -Force -Path $noCreate | Out-Null
+    $meSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    & icacls $noCreate /deny "*${meSid}:(WD)" | Out-Null
+    $orphanKey = Join-Path $workDir "orphan.key"
+    $r = Run-Cli @("signer-key", "create", "--private-key-out", $orphanKey, "--public-key-out", (Join-Path $noCreate "s.pub"))
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "the signing key was removed again") -and
+           -not (Test-Path -LiteralPath $orphanKey)) "signer-key create removes the signing key again when its public key can't be written"
+    if ($r.Err -notmatch "the signing key was removed again") { Write-Host "    stderr: $($r.Err)" }
+    & icacls $noCreate /remove:d "*${meSid}" | Out-Null
+
     # ---- seal-dek. ----
     $env1 = Join-Path $workDir "one.envelope"
     $r = Run-Cli @("seal-dek", "-sn", "Com.Company.Orders", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "15m", "--dek-stdin", "--out", $env1, "--sign-key", $signKey) -StdIn $dekBytes

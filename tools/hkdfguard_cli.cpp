@@ -91,13 +91,13 @@
 // which principals may use the KEK is a machine-level registry policy
 // (KeyUseGroups; see include/hkdfguard.h), not a command-line option.
 //
-// With --force against a pre-existing file, that file's old contents are
-// securely overwritten in place (8 alternating all-zero/random passes,
-// each flushed before the next starts) and deleted before the new file is
-// created - see SecureOverwriteAndRemoveIfExists/WriteWrappedKeyFile below
-// for the exact sequence and its one intentional fallback. Without --force,
-// an existing file is never touched (WriteWrappedKeyFile's FILE_CREATE fails
-// instead).
+// With --force against a pre-existing file, the new file is staged beside
+// it and renamed over it in one step, so the path never lacks a whole key
+// file; only then are the displaced file's old contents overwritten (8
+// alternating all-zero/random passes, each flushed before the next starts) -
+// see ReplaceWrappedKeyFile below for the exact sequence and its fallbacks.
+// Without --force, an existing file is never touched (WriteWrappedKeyFile's
+// FILE_CREATE fails instead).
 //
 // The wrapped-key path must be a real file reached through real directories:
 // a symbolic link, junction, or other reparse point at the path or anywhere
@@ -148,6 +148,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef> // offsetof - the rename information buffer
 #include <cstring>
 #include <cwchar> // std::swprintf
 #include <exception>
@@ -162,6 +163,12 @@
 #pragma comment(lib, "ncrypt.lib")
 #pragma comment(lib, "advapi32.lib")
 
+
+// ntdll's, documented (ntifs.h) but not declared by winternl.h: wrap
+// --force's replacing rename (RenameReplacingPosix).
+extern "C" NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock,
+                                                        PVOID FileInformation, ULONG Length,
+                                                        FILE_INFORMATION_CLASS FileInformationClass);
 namespace {
     constexpr wchar_t kProgramName[] = L"hkdfguard";
     // Narrow twin of kProgramName, for the tool's narrow (std::string)
@@ -206,8 +213,9 @@ namespace {
     // library-reported size on HKDFGUARD_ERR_BUFFER_TOO_SMALL, so this is a
     // common case, not an upper bound.
     constexpr int32_t kInitialWrappedCapacity = 512;
-    // Secure-overwrite passes on a pre-existing file before deletion:
-    // all-zero and random-bytes, alternating, four times each.
+    // Overwrite passes on the key file `wrap --force` displaced, after the
+    // new one is in place: all-zero and random-bytes, alternating, four
+    // times each.
     constexpr size_t kSecureOverwritePassCount = 8;
 
     // This tool's operational-error type. Not the DLL's HkdfGuardError
@@ -446,6 +454,23 @@ namespace {
             kProgramName);
     }
 
+    // An argument as an error message may show it: as given if it could be
+    // a flag, subcommand or action - at most 32 characters, each a letter,
+    // digit or '-' - and otherwise only by its length. A value given where a
+    // flag was expected may be a secret (a DEK passed positionally, every
+    // text form of which is longer), and an error message ends up in
+    // terminals and CI logs.
+    std::string ShownArgument(const std::string &arg) {
+        const bool wordLike = !arg.empty() && arg.size() <= 32 && std::ranges::all_of(arg, [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+        });
+        if (wordLike) {
+            return "\"" + arg + "\"";
+        }
+        return "(an argument of " + std::to_string(arg.size()) +
+               " characters, not shown in case it is a secret)";
+    }
+
     // The subcommand list every "missing/unknown subcommand" error names.
     // The other platforms' tools word it the same way (tests/test_cli.ps1).
     constexpr char kSubcommandList[] =
@@ -491,7 +516,7 @@ namespace {
                        arg == "-f" || arg == "--group" || arg == "-g") {
                 throw CliError(arg + " is not valid for `provision`; it belongs to `wrap`");
             } else {
-                throw CliError("unrecognized argument for `provision`: " + arg);
+                throw CliError("unrecognized argument for `provision`: " + ShownArgument(arg));
             }
         }
 
@@ -585,7 +610,7 @@ namespace {
                 }
                 SetOnce(groupName, "--group", value);
             } else {
-                throw CliError("unrecognized argument for `wrap`: " + arg);
+                throw CliError("unrecognized argument for `wrap`: " + ShownArgument(arg));
             }
         }
 
@@ -674,7 +699,7 @@ namespace {
                 }
                 corrupt = true;
             } else {
-                throw CliError("unrecognized argument for `retire`: " + arg);
+                throw CliError("unrecognized argument for `retire`: " + ShownArgument(arg));
             }
         }
 
@@ -727,7 +752,7 @@ namespace {
             if (arg == "--service-name" || arg == "-sn") {
                 SetOnce(serviceName, "--service-name", FlagValue(argc, argv, i, arg, "--service-name"));
             } else {
-                throw CliError("unrecognized argument for `status`: " + arg);
+                throw CliError("unrecognized argument for `status`: " + ShownArgument(arg));
             }
         }
         if (!serviceName) throw CliError("status: missing required --service-name|-sn");
@@ -782,7 +807,7 @@ namespace {
                 throw CliError(arg + " is not valid for `rewrap`: it re-wraps the key file's own DEK, in place, "
                                      "keeping its readers");
             } else {
-                throw CliError("unrecognized argument for `rewrap`: " + arg);
+                throw CliError("unrecognized argument for `rewrap`: " + ShownArgument(arg));
             }
         }
         if (!keyFilePath) throw CliError("rewrap: missing required --key-file-path|-kf");
@@ -916,7 +941,7 @@ namespace {
                        arg == "--version") {
                 throw CliError(arg + " is not valid for `decrypt`; it belongs to `retire`");
             } else {
-                throw CliError("unrecognized argument for `decrypt`: " + arg);
+                throw CliError("unrecognized argument for `decrypt`: " + ShownArgument(arg));
             }
         }
 
@@ -1574,11 +1599,12 @@ namespace {
                 throw CliError("InitializeAcl failed: " + FormatWin32Error(GetLastError()));
             }
             // DELETE too, so the owner can replace its own key file with the
-            // next release's (`wrap --force` overwrites it, then deletes it
-            // through that handle). Without it a deployer - who, by the
-            // recommended folder grant, has Modify on the key folder but not
-            // "delete subfolders and files" - couldn't, since this DACL is
-            // protected and inherits nothing from the folder.
+            // next release's (`wrap --force` renames a new file over it,
+            // which needs DELETE on the file replaced). Without it a
+            // deployer - who, by the recommended folder grant, may only
+            // create entries in the key folder, not "delete subfolders and
+            // files" - couldn't, since this DACL is protected and inherits
+            // nothing from the folder.
             // FILE_GENERIC_READ and FILE_GENERIC_WRITE both include
             // STANDARD_RIGHTS_* and SYNCHRONIZE, so their expansions overlap;
             // the mask is intended.
@@ -2221,7 +2247,7 @@ namespace {
     // (RequireTrustedKeyFileFolders), and if something already exists at the
     // leaf it must pass checks (1)-(4). Returns whether something exists there. The
     // authoritative checks are still the ones made on the actual
-    // write/overwrite handles later (SecureOverwriteAndRemoveIfExists /
+    // write/replace handles later (ReplaceWrappedKeyFile /
     // WriteWrappedKeyFile) - this is the friendly early exit, not the
     // security boundary, since a path can always change between a
     // pre-check and a later open.
@@ -2244,133 +2270,212 @@ namespace {
         return err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
     }
 
-    // Marks the file behind an open handle for deletion when its last handle
-    // closes. Deleting through the handle that was just inspected - rather
-    // than by path via DeleteFile - means nothing can be swapped in at that
-    // path between the inspection and the delete. The handle must have been
-    // opened with DELETE access.
-    void DeleteViaHandle(HANDLE file, const std::string &path) {
-        FILE_DISPOSITION_INFO disposition{};
-        disposition.DeleteFile = TRUE;
-        if (!SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition))) {
-            throw CliError("failed to remove " + path + ": " + FormatWin32Error(GetLastError()));
-        }
+    void WriteWrappedKeyFile(const std::string &path, const std::vector<uint8_t> &bytes,
+                             const KeyFileSecurity &security); // below
+
+    // The largest file `wrap --force` replaces: a key file is 140 bytes, so
+    // anything far larger is not one, and is refused rather than read.
+    constexpr LONGLONG kMaxReplacedKeyFileLen = 4096;
+
+    // Renames the staged file open as `staged` over `name` in the folder
+    // open as `folder`, in one step, with POSIX semantics
+    // (FileRenameInformationEx, FILE_RENAME_REPLACE_IF_EXISTS |
+    // FILE_RENAME_POSIX_SEMANTICS): the replaced file is unlinked, but a
+    // handle already open on it - opened sharing delete - stays valid, so
+    // its old contents can still be overwritten afterwards. A Win32 error,
+    // or ERROR_SUCCESS.
+    DWORD RenameReplacingPosix(HANDLE staged, HANDLE folder, const std::wstring &name) {
+        constexpr ULONG kFileRenameInformationEx = 65; // FILE_INFORMATION_CLASS, ntifs.h
+        constexpr ULONG kReplaceIfExists = 0x00000001;  // FILE_RENAME_REPLACE_IF_EXISTS
+        constexpr ULONG kPosixSemantics = 0x00000002;   // FILE_RENAME_POSIX_SEMANTICS
+        struct RenameInformationEx {
+            ULONG Flags;
+            HANDLE RootDirectory;
+            ULONG FileNameLength;
+            WCHAR FileName[1];
+        };
+        const size_t name_bytes = name.size() * sizeof(wchar_t);
+        std::vector<uint8_t> buffer(offsetof(RenameInformationEx, FileName) + name_bytes + sizeof(WCHAR), 0);
+        auto *info = reinterpret_cast<RenameInformationEx *>(buffer.data());
+        info->Flags = kReplaceIfExists | kPosixSemantics;
+        info->RootDirectory = folder;
+        info->FileNameLength = static_cast<ULONG>(name_bytes);
+        std::memcpy(info->FileName, name.data(), name_bytes);
+        IO_STATUS_BLOCK io{};
+        const NTSTATUS status = NtSetInformationFile(staged, &io, info, static_cast<ULONG>(buffer.size()),
+                                                     static_cast<FILE_INFORMATION_CLASS>(kFileRenameInformationEx));
+        return status < 0 ? RtlNtStatusToDosError(status) : ERROR_SUCCESS;
     }
 
-    // Before a --force overwrite is allowed to destroy an existing wrapped-key
-    // file, this overwrites its *current* contents in place -
+    // Overwrites the first `size` bytes of the file open as `file` -
     // kSecureOverwritePassCount (8) alternating all-zero/random passes, each
-    // flushed to the storage medium before the next pass starts so they're
-    // genuinely sequential rather than coalesced by the page cache - and only
-    // then deletes it. Called only with --force.
+    // flushed to the storage medium before the next starts, so they are
+    // genuinely sequential rather than coalesced by the page cache. False if
+    // a pass fails.
     //
-    // The file is reached by the walk (WalkToParent), opened relative to its
-    // folder without following a reparse point, and vetted by
-    // RequireRealObjectAtExpectedPath before a single byte is written, and is
-    // deleted through that same handle (DeleteViaHandle) rather than by
-    // path - see the section comment above for why. A symlink or junction
-    // at or above the path is refused, never followed.
+    // Caveat: on SSDs generally (wear leveling) and on any filesystem that
+    // does copy-on-write or transparent compression, writing new bytes to a
+    // file's logical offsets does not guarantee they land on the physical
+    // cells the old bytes occupied. A best-effort measure against casual
+    // recovery, not a guarantee against an attacker with the raw storage.
+    bool ScrubFileContents(HANDLE file, size_t size) {
+        std::vector<BYTE> buffer(size, 0);
+        for (size_t pass = 0; pass < kSecureOverwritePassCount; ++pass) {
+            if (pass % 2 == 0) {
+                std::ranges::fill(buffer, static_cast<BYTE>(0));
+            } else {
+                FillRandom(buffer);
+            }
+            LARGE_INTEGER zero{};
+            if (!SetFilePointerEx(file, zero, nullptr, FILE_BEGIN)) {
+                return false;
+            }
+            DWORD total = 0;
+            while (total < buffer.size()) {
+                DWORD written = 0;
+                if (!WriteFile(file, buffer.data() + total, static_cast<DWORD>(buffer.size() - total), &written,
+                               nullptr) ||
+                    written == 0) {
+                    return false;
+                }
+                total += written;
+            }
+            if (!FlushFileBuffers(file)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // `wrap --force`: replaces the key file at `path` with one holding
+    // `bytes` and `security`'s ACL, so that at every moment the path holds
+    // either the old key file, whole, or the new one, whole.
     //
-    // If the file doesn't exist, this is a no-op. If it exists but can't be
-    // opened for writing (ERROR_ACCESS_DENIED, or ERROR_SHARING_VIOLATION if
-    // another process has it open) the overwrite passes are skipped entirely
-    // and this falls back to a delete-only open, by design: destroying the
-    // old bytes first is worth attempting, but not
-    // worth failing the whole command over when this process isn't even
-    // allowed to write to the file it's about to replace. That fallback is
-    // vetted the same way before it deletes anything.
+    //   1. The existing file is opened through the walk, vetted
+    //      (RequireRealObjectAtExpectedPath) and held - for writing if this
+    //      account may, sharing everything so nothing else is blocked. One
+    //      over kMaxReplacedKeyFileLen is refused: it is no key file.
+    //   2. The new file is staged beside it under a random name, with its
+    //      protected ACL, written and flushed.
+    //   3. The staged file is renamed over the old one through the folder's
+    //      handle (RenameReplacingPosix). A failure up to here leaves the old
+    //      file exactly as it was, and removes the staged one.
+    //   4. Only then are the displaced file's old contents overwritten
+    //      (ScrubFileContents), through the handle held since step 1; it
+    //      goes when that handle closes. A failure here is reported, not
+    //      fatal: the new key file is already in place.
     //
-    // Caveat: on SSDs generally (wear leveling) and on any filesystem that does
-    // copy-on-write or transparent compression, writing new bytes to a file's
-    // logical offsets does not guarantee those bytes land on the same physical
-    // storage cells the old bytes occupied - the old bytes can persist in
-    // already-remapped blocks until the medium itself reclaims them. This is a
-    // best-effort measure against casual recovery, not a cryptographic
-    // guarantee against a determined attacker with access to the raw storage.
-    void SecureOverwriteAndRemoveIfExists(const std::string &path) {
+    // With no file at the path, this is WriteWrappedKeyFile.
+    void ReplaceWrappedKeyFile(const std::string &path, const std::vector<uint8_t> &bytes,
+                               const KeyFileSecurity &security) {
         const std::string full = FullPath(path);
         hkdfguard_nofollow::FolderChain chain = WalkToParent(full, path);
-        RequireTrustedKeyFileFolders(chain, path); // re-checked on these handles, before anything is destroyed
-        hkdfguard_nofollow::Handle file;
+        RequireTrustedKeyFileFolders(chain, path); // re-checked on these handles
+        constexpr ULONG kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+        // 1. The file being replaced.
+        hkdfguard_nofollow::Handle old;
+        bool scrub = false;
         DWORD err = 0;
-        if (!hkdfguard_nofollow::OpenRelative(
-                chain.parent(), chain.leaf, GENERIC_WRITE | DELETE, 0 /* exclusive access for the duration of the passes */,
-                FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr, file, err)) {
-            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-                return; // nothing to overwrite or delete
-            }
-            if (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION) {
-                // Can't write to it - skip the overwrite passes and go
-                // straight to removing it, still through a vetted handle.
-                hkdfguard_nofollow::Handle del;
-                DWORD delErr = 0;
-                if (!hkdfguard_nofollow::OpenRelative(
-                        chain.parent(), chain.leaf, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr, del, delErr)) {
-                    if (delErr == ERROR_FILE_NOT_FOUND || delErr == ERROR_PATH_NOT_FOUND) {
-                        return;
-                    }
-                    throw CliError("failed to remove " + path + ": " + FormatWin32Error(delErr));
-                }
-                RequireRealObjectAtExpectedPath(del.get(), full, path, /*allowDirectory=*/false);
-                DeleteViaHandle(del.get(), path);
-                return;
-            }
-            throw CliError("failed to open " + path + " for secure overwrite: " + FormatWin32Error(err));
+        if (hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_WRITE_DATA, kShareAll, FILE_OPEN,
+                                             FILE_NON_DIRECTORY_FILE, nullptr, old, err)) {
+            scrub = true;
+        } else if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND &&
+                   !hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, 0, kShareAll, FILE_OPEN,
+                                                     FILE_NON_DIRECTORY_FILE, nullptr, old, err) &&
+                   err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            throw CliError("failed to open " + path + " to replace it: " + FormatWin32Error(err));
         }
-
-        // Vet the handle before writing anything through it.
-        RequireRealObjectAtExpectedPath(file.get(), full, path, /*allowDirectory=*/false);
-
+        if (!old.valid()) {
+            WriteWrappedKeyFile(path, bytes, security);
+            return;
+        }
+        RequireRealObjectAtExpectedPath(old.get(), full, path, /*allowDirectory=*/false);
         LARGE_INTEGER sizeField{};
-        if (!GetFileSizeEx(file.get(), &sizeField)) {
+        if (!GetFileSizeEx(old.get(), &sizeField)) {
             throw CliError("failed to get size of " + path + ": " + FormatWin32Error(GetLastError()));
         }
-        const auto fileSize = std::bit_cast<LONGLONG>(sizeField); // the whole union, not one member
-
-        if (fileSize > 0) {
-            std::vector<BYTE> buffer(static_cast<size_t>(fileSize), 0);
-
-            for (size_t pass = 0; pass < kSecureOverwritePassCount; ++pass) {
-                if (pass % 2 == 0) {
-                    std::ranges::fill(buffer, static_cast<BYTE>(0)); // all-zero pass
-                } else {
-                    FillRandom(buffer); // random pass, via the OS CSPRNG
-                }
-
-                LARGE_INTEGER zero{};
-                if (!SetFilePointerEx(file.get(), zero, nullptr, FILE_BEGIN)) {
-                    throw CliError(
-                        "failed to seek " + path + " during secure-overwrite pass " + std::to_string(pass + 1) +
-                        ": " + FormatWin32Error(GetLastError()));
-                }
-
-                DWORD totalWritten = 0;
-                const DWORD bufferSize = static_cast<DWORD>(buffer.size());
-                while (totalWritten < bufferSize) {
-                    DWORD written = 0;
-                    if (!WriteFile(file.get(), buffer.data() + totalWritten, bufferSize - totalWritten, &written,
-                                   nullptr)) {
-                        throw CliError(
-                            "failed to write secure-overwrite pass " + std::to_string(pass + 1) + " to " + path +
-                            ": " + FormatWin32Error(GetLastError()));
-                    }
-                    totalWritten += written;
-                }
-
-                if (!FlushFileBuffers(file.get())) {
-                    throw CliError(
-                        "failed to flush " + path + " during secure-overwrite pass " + std::to_string(pass + 1) +
-                        ": " + FormatWin32Error(GetLastError()));
-                }
-            }
-
-            SecureZeroMemory(buffer.data(), buffer.size());
+        const auto oldSize = std::bit_cast<LONGLONG>(sizeField);
+        if (oldSize > kMaxReplacedKeyFileLen) {
+            throw CliError(path + " is " + std::to_string(oldSize) + " bytes, far larger than a key file (" +
+                           std::to_string(HKDFGUARD_WRAPPED_MAX_LEN) +
+                           " bytes); --force replaces only a key file, so it was left unchanged");
         }
 
-        // Delete through the very handle that was vetted and overwritten -
-        // the file disappears when its handle closes on return.
-        DeleteViaHandle(file.get(), path);
+        // 2. The new file, staged beside it.
+        std::vector<BYTE> random(8);
+        FillRandom(random);
+        std::wstring temp = L"." + chain.leaf + L".wrap.";
+        for (const uint8_t byte : random) {
+            temp.push_back(L"0123456789abcdef"[byte >> 4]);
+            temp.push_back(L"0123456789abcdef"[byte & 0x0F]);
+        }
+        SECURITY_ATTRIBUTES sa = security.attributes();
+        hkdfguard_nofollow::Handle staged;
+        if (!hkdfguard_nofollow::OpenRelative(chain.parent(), temp, GENERIC_WRITE | DELETE | WRITE_DAC, 0, FILE_CREATE,
+                                              FILE_NON_DIRECTORY_FILE, sa.lpSecurityDescriptor, staged, err)) {
+            throw CliError("could not create the new key file beside " + path + ": " + FormatWin32Error(err) +
+                           "; the existing key file was left unchanged");
+        }
+        auto discard = [&staged](const std::string &message) {
+            FILE_DISPOSITION_INFO disposition{};
+            disposition.DeleteFile = TRUE;
+            SetFileInformationByHandle(staged.get(), FileDispositionInfo, &disposition, sizeof(disposition));
+            throw CliError(message + "; the existing key file was left unchanged");
+        };
+        const DWORD protectError =
+            SetSecurityInfo(staged.get(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                            nullptr, nullptr, security.Dacl(), nullptr);
+        if (protectError != ERROR_SUCCESS) {
+            discard("failed to protect the new key file's ACL: " + FormatWin32Error(protectError));
+        }
+        DWORD total = 0;
+        while (total < bytes.size()) {
+            DWORD written = 0;
+            if (!WriteFile(staged.get(), bytes.data() + total, static_cast<DWORD>(bytes.size() - total), &written,
+                           nullptr) ||
+                written == 0) {
+                discard("failed to write the new key file: " + FormatWin32Error(GetLastError()));
+            }
+            total += written;
+        }
+        if (!FlushFileBuffers(staged.get())) {
+            discard("failed to flush the new key file to storage: " + FormatWin32Error(GetLastError()));
+        }
+
+        // 3. Renamed over the old one. A reader that has the old file open
+        // without sharing delete (hkdfguard_open_file, for a moment) makes
+        // the rename fail; it is retried briefly. A volume without POSIX
+        // rename semantics gets a plain replacing rename, which needs the
+        // old file's handle closed first, so its contents can't be
+        // overwritten afterwards.
+        DWORD renameError = ERROR_SUCCESS;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            renameError = RenameReplacingPosix(staged.get(), chain.parent(), chain.leaf);
+            if (renameError == ERROR_INVALID_PARAMETER || renameError == ERROR_NOT_SUPPORTED) {
+                old.reset();
+                scrub = false;
+                renameError =
+                    hkdfguard::delivery::RenameThroughHandle(staged.get(), chain.parent(), chain.leaf, /*replace=*/true);
+            }
+            if (renameError != ERROR_ACCESS_DENIED && renameError != ERROR_SHARING_VIOLATION) {
+                break;
+            }
+            Sleep(50);
+        }
+        if (renameError != ERROR_SUCCESS) {
+            discard("failed to replace " + path + ": " + FormatWin32Error(renameError));
+        }
+
+        // 4. The displaced file's old contents.
+        if (!scrub) {
+            Printf(stderr,
+                   "warning: the replaced key file's old contents were not overwritten before it was removed (this "
+                   "account could not open it for writing, or the volume can't keep it open across the rename)\n");
+        } else if (oldSize > 0 && !ScrubFileContents(old.get(), static_cast<size_t>(oldSize))) {
+            Printf(stderr, "warning: the replaced key file's old contents could not be fully overwritten: %s\n",
+                   FormatWin32Error(GetLastError()).c_str());
+        }
     }
 
     // Creates `path` fresh (FILE_CREATE atomically fails if it already
@@ -3735,10 +3840,10 @@ namespace {
         RequireMayPersistKeyFiles();
 
         if (args.force) {
-            SecureOverwriteAndRemoveIfExists(args.keyFilePath);
+            ReplaceWrappedKeyFile(args.keyFilePath, wrapped, security);
+        } else {
+            WriteWrappedKeyFile(args.keyFilePath, wrapped, security);
         }
-
-        WriteWrappedKeyFile(args.keyFilePath, wrapped, security);
 
         const std::string access =
                 args.groupName ? "owner read/write + " + *args.groupName + " read-only" : std::string("owner read/write");
@@ -3778,9 +3883,10 @@ namespace {
 
         const std::vector<uint8_t> wrapped(payload.begin(), payload.end());
         if (args.force) {
-            SecureOverwriteAndRemoveIfExists(args.keyFilePath);
+            ReplaceWrappedKeyFile(args.keyFilePath, wrapped, security);
+        } else {
+            WriteWrappedKeyFile(args.keyFilePath, wrapped, security);
         }
-        WriteWrappedKeyFile(args.keyFilePath, wrapped, security);
 
         try {
             pending->Commit();
@@ -4485,7 +4591,7 @@ namespace {
         } else if (*action == "show") {
             out.action = DeliveryKeyAction::Show;
         } else {
-            throw CliError("unknown action \"" + *action + "\" for `delivery-key`: expected " + kActions);
+            throw CliError("unknown action " + ShownArgument(*action) + " for `delivery-key`: expected " + kActions);
         }
         const std::string command = "delivery-key " + *action;
         const bool retire = out.action == DeliveryKeyAction::Retire;
@@ -4510,7 +4616,7 @@ namespace {
                 TakeOnce(fingerprint, argc, argv, i, arg, "--fingerprint");
             } else {
                 std::string message = "unrecognized argument for `";
-                message.append(command).append("`: ").append(arg);
+                message.append(command).append("`: ").append(ShownArgument(arg));
                 throw CliError(message);
             }
         }
@@ -4545,7 +4651,7 @@ namespace {
         const std::optional<std::string> action = TakeAction(argc, argv, "delivery-signer", "`fingerprint`");
         if (!action) return ParseOutcome::Help;
         if (*action != "fingerprint") {
-            throw CliError("unknown action \"" + *action + "\" for `delivery-signer`: expected `fingerprint`");
+            throw CliError("unknown action " + ShownArgument(*action) + " for `delivery-signer`: expected `fingerprint`");
         }
         std::optional<std::string> publicKey;
         for (int i = 3; i < argc; ++i) {
@@ -4558,7 +4664,7 @@ namespace {
             } else if (arg == "--service-name" || arg == "-sn") {
                 TakeOnce(out.serviceName, argc, argv, i, arg, "--service-name");
             } else {
-                throw CliError("unrecognized argument for `delivery-signer fingerprint`: " + arg);
+                throw CliError("unrecognized argument for `delivery-signer fingerprint`: " + ShownArgument(arg));
             }
         }
         if (!publicKey) throw CliError("delivery-signer fingerprint: missing required --public-key <path>");
@@ -4575,7 +4681,7 @@ namespace {
         const std::optional<std::string> action = TakeAction(argc, argv, "signer-key", "`create`");
         if (!action) return ParseOutcome::Help;
         if (*action != "create") {
-            throw CliError("unknown action \"" + *action + "\" for `signer-key`: expected `create`");
+            throw CliError("unknown action " + ShownArgument(*action) + " for `signer-key`: expected `create`");
         }
         std::optional<std::string> privateKeyOut;
         std::optional<std::string> publicKeyOut;
@@ -4589,7 +4695,7 @@ namespace {
             } else if (arg == "--public-key-out") {
                 TakeOnce(publicKeyOut, argc, argv, i, arg, "--public-key-out");
             } else {
-                throw CliError("unrecognized argument for `signer-key create`: " + arg);
+                throw CliError("unrecognized argument for `signer-key create`: " + ShownArgument(arg));
             }
         }
         if (!privateKeyOut) throw CliError("signer-key create: missing required --private-key-out <path>");
@@ -4682,7 +4788,7 @@ namespace {
             } else if (arg == "--mu-out") {
                 TakeOnce(muOut, argc, argv, i, arg, "--mu-out");
             } else {
-                throw CliError("unrecognized argument for `seal-dek`: " + arg);
+                throw CliError("unrecognized argument for `seal-dek`: " + ShownArgument(arg));
             }
         }
         if (!serviceName) throw CliError("seal-dek: missing required --service-name|-sn");
@@ -4748,7 +4854,7 @@ namespace {
             } else if (arg == "--out") {
                 TakeOnce(outPath, argc, argv, i, arg, "--out");
             } else {
-                throw CliError("unrecognized argument for `attach-signature`: " + arg);
+                throw CliError("unrecognized argument for `attach-signature`: " + ShownArgument(arg));
             }
         }
         if (!envelope) throw CliError("attach-signature: missing required --envelope <unsigned-envelope-file>");
@@ -4771,8 +4877,16 @@ namespace {
         const std::string what = flag + " " + path;
         RequireExactPathNames(path, what);
         RequireLocalDrivePath(path, what);
-        WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (GetFileAttributesExW(Utf8ToWide(FullPath(path)).c_str(), GetFileExInfoStandard, &data)) {
+        // Asked through the walk, never by name: a by-name probe would
+        // follow a link above the path - to \\server\share, offering this
+        // account's credentials - before WriteNewFile's walk refused it.
+        hkdfguard_nofollow::FolderChain chain = WalkToParent(FullPath(path), what);
+        hkdfguard_nofollow::Handle existing;
+        DWORD err = 0;
+        if (hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_READ_ATTRIBUTES,
+                                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, 0,
+                                             nullptr, existing, err) ||
+            (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)) {
             throw CliError(what + " already exists; this command never replaces a file");
         }
     }
@@ -4780,8 +4894,10 @@ namespace {
     // Creates `path` - never replacing a file, never through a link at or
     // above it - with a protected DACL set from creation, and writes and
     // flushes `bytes`. A file that could not be written in full is removed.
-    void WriteNewFile(const std::string &flag, const std::string &path, std::span<const uint8_t> bytes,
-                      OutputAccess access) {
+    // Returns the file's handle, opened with DELETE, so a caller can remove
+    // it again through that handle (RemoveCreatedFile) rather than by name.
+    hkdfguard_nofollow::Handle WriteNewFile(const std::string &flag, const std::string &path,
+                                            std::span<const uint8_t> bytes, OutputAccess access) {
         const std::string what = flag + " " + path;
         RequireExactPathNames(path, what);
         RequireLocalDrivePath(path, what);
@@ -4837,11 +4953,24 @@ namespace {
         if (!FlushFileBuffers(file.get())) {
             discard("failed to flush " + what + ": " + FormatWin32Error(GetLastError()));
         }
+        return file;
     }
 
-    // Removes a file this command created, when a later step failed.
-    void RemoveCreatedFile(const std::string &path) {
-        DeleteFileW(Utf8ToWide(FullPath(path)).c_str());
+    // Removes a file this command created, when a later step failed:
+    // overwritten with zeros, flushed, and deleted through the handle
+    // WriteNewFile created it with - never by name, which a link planted
+    // since could send elsewhere, leaving the file itself on disk.
+    void RemoveCreatedFile(const hkdfguard_nofollow::Handle &file, size_t length) {
+        std::vector<BYTE> zeros(length, 0);
+        LARGE_INTEGER start{};
+        DWORD written = 0;
+        if (SetFilePointerEx(file.get(), start, nullptr, FILE_BEGIN) &&
+            WriteFile(file.get(), zeros.data(), static_cast<DWORD>(zeros.size()), &written, nullptr)) {
+            FlushFileBuffers(file.get());
+        }
+        FILE_DISPOSITION_INFO disposition{};
+        disposition.DeleteFile = TRUE;
+        SetFileInformationByHandle(file.get(), FileDispositionInfo, &disposition, sizeof(disposition));
     }
 
     // What create and rotate write and print: the public key to
@@ -4994,13 +5123,14 @@ namespace {
         } catch (const hkdfguard::HkdfGuardError &e) {
             throw CliError("could not make a signer key: " + DeliveryFailure(e));
         }
-        WriteNewFile("--private-key-out", args.privateKeyOut,
-                     std::span<const uint8_t>(seed.bytes(), delivery::kSignerSeedLen), OutputAccess::OwnerOnly);
+        const hkdfguard_nofollow::Handle privateKey =
+            WriteNewFile("--private-key-out", args.privateKeyOut,
+                         std::span<const uint8_t>(seed.bytes(), delivery::kSignerSeedLen), OutputAccess::OwnerOnly);
         try {
             WriteNewFile("--public-key-out", args.publicKeyOut, pubkey, OutputAccess::EveryoneReads);
         } catch (const CliError &e) {
             // A signing key with no public key beside it would be pinned by nobody.
-            RemoveCreatedFile(args.privateKeyOut);
+            RemoveCreatedFile(privateKey, delivery::kSignerSeedLen);
             throw CliError(e.message + "; the signing key was removed again");
         }
         Printf(stdout,
@@ -5259,7 +5389,7 @@ int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): pr
         return Dispatch<AttachSignatureArgs>(argc, argv.data(), ParseAttachSignatureArgs, RunAttachSignature);
     }
 
-    Printf(stderr, "error: unknown subcommand \"%s\": expected %s\n", command.c_str(), kSubcommandList);
+    Printf(stderr, "error: unknown subcommand %s: expected %s\n", ShownArgument(command).c_str(), kSubcommandList);
     PrintUsage();
     return 2;
 }
