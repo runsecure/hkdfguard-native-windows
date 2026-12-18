@@ -2098,9 +2098,9 @@ void WrappedSessionChecks(const Fixture& f) {
     // Two payloads of one DEK are two sessions sharing the DEK's budget.
     const std::vector<uint8_t> second = Fixture::Wrap(kService, f.dek);
     Check(EncryptWrapped(kService, second, 1, pt).rc == HKDFGUARD_OK, "wrapped: a second payload of the DEK opens");
-    const auto s1 = FindPayloadSession(payload);
-    const auto s2 = FindPayloadSession(second);
-    const auto sf = FindSession(f.Path(L"main.key"));
+    auto s1 = FindPayloadSession(payload);
+    auto s2 = FindPayloadSession(second);
+    auto sf = FindSession(f.Path(L"main.key"));
     Check(s1 && s2 && s1 != s2 && s1->budgets[0] == s2->budgets[0] && sf && sf->budgets[0] == s1->budgets[0],
           "wrapped: two payloads of one DEK, and its key file, are separate sessions sharing one budget");
 
@@ -2127,17 +2127,24 @@ void WrappedSessionChecks(const Fixture& f) {
               WithId(TakeEvents(), 1008).size() == 1,
           "release: the next call opens anew, with a new reveal and a new 1008");
 
-    // Limits, counted per kind.
+    // Limits, counted per kind. The ended sessions held here keep their
+    // locked pages until the last reference goes: drop them, so the opens
+    // below stay inside the process's working-set quota.
+    s1.reset();
+    s2.reset();
+    sf.reset();
     Flush();
     SessionPolicy p = BasePolicy();
     p.max_wrapped_sessions = 2;
     p.max_sessions = 1;
     SetPolicy(p);
     const std::vector<uint8_t> third = Fixture::Wrap(kService, f.dek);
-    Check(EncryptWrapped(kService, payload, 1, pt).rc == HKDFGUARD_OK &&
-              EncryptWrapped(kService, second, 1, pt).rc == HKDFGUARD_OK &&
-              EncryptVia(false, kService, f.Path(L"main.key"), 1, {}, pt).rc == HKDFGUARD_OK,
-          "limits: max_wrapped_sessions payloads and max_sessions key files open side by side");
+    const int open1 = EncryptWrapped(kService, payload, 1, pt).rc;
+    const int open2 = EncryptWrapped(kService, second, 1, pt).rc;
+    const int open3 = EncryptVia(false, kService, f.Path(L"main.key"), 1, {}, pt).rc;
+    Check(open1 == HKDFGUARD_OK && open2 == HKDFGUARD_OK && open3 == HKDFGUARD_OK,
+          "limits: max_wrapped_sessions payloads and max_sessions key files open side by side" + Code(open1) +
+              Code(open2) + Code(open3));
     const WrappedSealed over = EncryptWrapped(kService, third, 1, pt);
     Check(over.rc == HKDFGUARD_ERR_SESSION_LIMIT_REACHED,
           "limits: max_wrapped_sessions + 1 payloads is SESSION_LIMIT_REACHED" + Code(over.rc));

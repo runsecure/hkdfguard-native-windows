@@ -960,8 +960,8 @@ try {
         if ($r.ExitCode -eq 0) {
             $bytes = [System.IO.File]::ReadAllBytes($happyKeyFile)
             Check ($bytes.Length -eq 140) "CLI-produced wrapped file is 140 bytes"
-            $embedded = -join ($bytes[100..131] | ForEach-Object { $_.ToString("x2") })
-            Check ($embedded -eq $kekFingerprint) "the fingerprint provision printed is the one embedded in the payload (bytes 100..131)"
+            $embedded = -join ($bytes[108..139] | ForEach-Object { $_.ToString("x2") })
+            Check ($embedded -eq $kekFingerprint) "the fingerprint provision printed is the one embedded in the payload (bytes 108..139)"
 
             # The wrap is audited (event 1002) with a SHA-256 of the exact
             # payload written - the value an unwrap event will later repeat.

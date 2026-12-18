@@ -1104,7 +1104,7 @@ int RunTests() {
 
     // ---- 0b2. hkdfguard_kek_fingerprint: the buffer contract every other ----
     //           function follows, and the value is the one stamped into
-    //           every payload (bytes 100..131).
+    //           every payload (bytes 108..139).
     {
         uint8_t fp[HKDFGUARD_KEK_FINGERPRINT_LEN] = {};
         int32_t fp_len = 0;
@@ -3941,7 +3941,7 @@ int RunTests() {
                 mutated[off] ^= 0x01;
                 const int32_t expected = off == 0     ? HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED
                                          : off < 8    ? HKDFGUARD_ERR_PAYLOAD_MALFORMED
-                                         : off < 100  ? HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED
+                                         : off < 108  ? HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED
                                                       : HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH;
                 auto out = canary_buffer(HKDFGUARD_DEK_LEN);
                 int32_t len = HKDFGUARD_DEK_LEN;
