@@ -22,7 +22,11 @@
 //      planted under its name is inspected as invalid.
 //   6. Provider choice through the internal API, with a TPM made unusable
 //      for version 2: PreferTpm falls back to the software KEK, and
-//      RequireTpm fails with PROVIDER_UNAVAILABLE.
+//      RequireTpm fails with PROVIDER_UNAVAILABLE. With a TPM KEK in place,
+//      a second provider open that fails creates no software KEK beside it
+//      (remediation KEK-1).
+//   6b. create_kek on an existing KEK after a KeyUseGroups entry is added
+//      only verifies it (remediation KEK-2).
 // Unelevated:
 //   7. Creating a version 2 KEK is refused (KEK_ACCESS_DENIED).
 #include "hkdfguard.h"
@@ -35,6 +39,7 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <lm.h> // NetLocalGroupAdd/Del - section 6b's KeyUseGroups entry
 #include <ncrypt.h>
 #include <sddl.h>
 
@@ -337,6 +342,9 @@ void ElevatedChecks() {
                 const std::wstring key_name = hkdfguard::V2TpmKeyName(tpm_service_w, hkdfguard::kCurrentKeyId);
                 const std::wstring original = KeyDaclSddl(MS_PLATFORM_CRYPTO_PROVIDER, key_name);
                 Check(!original.empty(), "TPM: the KEK is a machine key in the Platform Crypto Provider");
+                // What the PCP made of the DACL it was given (remediation
+                // KEK-7: whether a provider adds entries).
+                std::printf("    (TPM KEK's DACL as created: %ls)\n", original.c_str());
                 CheckWidenedAclIsNotCorrupt(
                     tpm_service_w, hkdfguard::kProviderTypeTpm, "TPM",
                     [&] {
@@ -363,6 +371,7 @@ void ElevatedChecks() {
         const std::wstring key_name = hkdfguard::V2SoftwareKeyName(sw_service_w, hkdfguard::kCurrentKeyId);
         {
             const std::wstring original = KeyDaclSddl(MS_KEY_STORAGE_PROVIDER, key_name);
+            std::printf("    (software KEK's DACL as created: %ls)\n", original.c_str());
             CheckWidenedAclIsNotCorrupt(
                 sw_service_w, hkdfguard::kProviderTypeSoftware, "software",
                 [&] {
@@ -436,6 +445,108 @@ void ElevatedChecks() {
     });
     hkdfguard::SetTestV2TpmUnusable(std::nullopt);
     hkdfguard::SetTestPolicyOverride(std::nullopt);
+
+    // With a TPM KEK in place, PreferTpm's create re-verifies it. A provider
+    // open that fails during that check - here the second one, the one the
+    // check used to make to compute the fingerprint - must not be taken for
+    // "no TPM", or a software KEK is created beside the TPM's and later
+    // wraps use it (remediation KEK-1).
+    if (HasTpm()) {
+        const std::wstring split_service = L"hkdfguardwin.test.v2.split";
+        Guarded("6. existing TPM KEK, a later provider open failing", [&] {
+            DeleteV2Kek(split_service, hkdfguard::kProviderTypeTpm, hkdfguard::kCurrentKeyId);
+            DeleteV2Kek(split_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId);
+            hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::PreferTpm);
+            Check(CodeOf([&] { hkdfguard::CreateV2Kek(split_service); }) == HKDFGUARD_OK,
+                  "KEK-1: test setup: PreferTpm creates the TPM KEK");
+            hkdfguard::SetTestV2TpmFailOpenAt(2);
+            const int code = CodeOf([&] { hkdfguard::CreateV2Kek(split_service); });
+            hkdfguard::SetTestV2TpmFailOpenAt(std::nullopt);
+            Check(code == HKDFGUARD_OK || code == HKDFGUARD_ERR_PROVIDER_ERROR,
+                  "KEK-1: create on the existing TPM KEK, a second provider open failing, verifies it or fails (code " +
+                      std::to_string(code) + ")");
+            Check(hkdfguard::InspectV2Kek(split_service, hkdfguard::kProviderTypeSoftware).state == State::Absent,
+                  "KEK-1: ...and no software KEK is created beside the TPM KEK");
+            hkdfguard::SetTestPolicyOverride(std::nullopt);
+            DeleteV2Kek(split_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId);
+            Check(DeleteV2Kek(split_service, hkdfguard::kProviderTypeTpm, hkdfguard::kCurrentKeyId),
+                  "KEK-1: test KEK removed");
+        });
+        hkdfguard::SetTestV2TpmFailOpenAt(std::nullopt);
+        hkdfguard::SetTestPolicyOverride(std::nullopt);
+
+        // Creating the TPM KEK fails: only a status that says the TPM can't
+        // hold one falls back (remediation KEK-8).
+        const std::wstring fault_service = L"hkdfguardwin.test.v2.createfault";
+        Guarded("6. creating the TPM KEK fails", [&] {
+            DeleteV2Kek(fault_service, hkdfguard::kProviderTypeTpm, hkdfguard::kCurrentKeyId);
+            DeleteV2Kek(fault_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId);
+            hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::PreferTpm);
+            hkdfguard::SetTestV2TpmFinalizeStatus(NTE_DEVICE_NOT_READY);
+            Check(CodeOf([&] { hkdfguard::CreateV2Kek(fault_service); }) == HKDFGUARD_ERR_PROVIDER_ERROR,
+                  "KEK-8: PreferTpm, TPM not ready while creating: create fails with PROVIDER_ERROR");
+            Check(hkdfguard::InspectV2Kek(fault_service, hkdfguard::kProviderTypeSoftware).state == State::Absent &&
+                      hkdfguard::InspectV2Kek(fault_service, hkdfguard::kProviderTypeTpm).state == State::Absent,
+                  "KEK-8: ...and no software KEK is created, and no TPM KEK is left");
+            hkdfguard::SetTestV2TpmFinalizeStatus(NTE_NOT_SUPPORTED);
+            Check(CodeOf([&] { hkdfguard::CreateV2Kek(fault_service); }) == HKDFGUARD_OK &&
+                      hkdfguard::InspectV2Kek(fault_service, hkdfguard::kProviderTypeSoftware).state == State::Valid &&
+                      hkdfguard::InspectV2Kek(fault_service, hkdfguard::kProviderTypeTpm).state == State::Absent,
+                  "KEK-8: PreferTpm, TPM can't hold the KEK (NTE_NOT_SUPPORTED): create falls back to software");
+        });
+        hkdfguard::SetTestV2TpmFinalizeStatus(std::nullopt);
+        hkdfguard::SetTestPolicyOverride(std::nullopt);
+        DeleteV2Kek(fault_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId);
+        DeleteV2Kek(fault_service, hkdfguard::kProviderTypeTpm, hkdfguard::kCurrentKeyId);
+    } else {
+        Skip("6. existing TPM KEK, a later provider open failing, and the creation allow-list (no TPM HMAC keys here)");
+    }
+
+    // ---- 6b. A KeyUseGroups entry added after provisioning ----
+    // The existing KEK's ACL doesn't name the new group, by design: create
+    // must only verify it, as version 1 does, not fail every later
+    // provision (remediation KEK-2).
+    const std::wstring groups_service = L"hkdfguardwin.test.v2.groups";
+    wchar_t group_name[] = L"HkdfGuardTestKek2";
+    Guarded("6b. KeyUseGroups added later", [&] {
+        hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::SoftwareOnly);
+        DeleteV2Kek(groups_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId);
+        Check(CodeOf([&] { hkdfguard::CreateV2Kek(groups_service); }) == HKDFGUARD_OK,
+              "KEK-2: test setup: the software KEK is created");
+        LOCALGROUP_INFO_0 info{group_name};
+        const NET_API_STATUS added = NetLocalGroupAdd(nullptr, 0, reinterpret_cast<LPBYTE>(&info), nullptr);
+        Check(added == NERR_Success || added == NERR_GroupExists || added == ERROR_ALIAS_EXISTS,
+              "KEK-2: test setup: local group HkdfGuardTestKek2 exists");
+        hkdfguard::SetTestKeyUseGroupsOverride(std::vector<std::wstring>{group_name});
+        const int code = CodeOf([&] { hkdfguard::CreateV2Kek(groups_service); });
+        Check(code == HKDFGUARD_OK,
+              "KEK-2: with a KeyUseGroups entry the existing KEK's ACL doesn't name, create only verifies it (code " +
+                  std::to_string(code) + ")");
+        std::wstring group_sid;
+        {
+            BYTE sid[SECURITY_MAX_SID_SIZE];
+            DWORD sid_size = sizeof(sid);
+            wchar_t domain[256];
+            DWORD domain_size = 256;
+            SID_NAME_USE use{};
+            LPWSTR text = nullptr;
+            if (LookupAccountNameW(nullptr, group_name, sid, &sid_size, domain, &domain_size, &use) &&
+                ConvertSidToStringSidW(sid, &text)) {
+                group_sid = text;
+            }
+            LocalFree(text);
+        }
+        Check(!group_sid.empty() && DeleteV2Kek(groups_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId) &&
+                  CodeOf([&] { hkdfguard::CreateV2Kek(groups_service); }) == HKDFGUARD_OK &&
+                  KeyDaclSddl(MS_KEY_STORAGE_PROVIDER,
+                              hkdfguard::V2SoftwareKeyName(groups_service, hkdfguard::kCurrentKeyId))
+                          .find(group_sid) != std::wstring::npos,
+              "KEK-2: ...while a KEK created now grants the new group");
+    });
+    hkdfguard::SetTestKeyUseGroupsOverride(std::nullopt);
+    hkdfguard::SetTestPolicyOverride(std::nullopt);
+    DeleteV2Kek(groups_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId);
+    NetLocalGroupDel(nullptr, group_name);
 }
 
 void UnelevatedChecks() {

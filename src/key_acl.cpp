@@ -89,6 +89,11 @@ namespace hkdfguard {
             WinNTLMAuthenticationSid,     // S-1-5-64-10 "NTLM Authentication"
             WinSChannelAuthenticationSid, // S-1-5-64-14 "SChannel Authentication"
             WinDigestAuthenticationSid,   // S-1-5-64-21 "Digest Authentication"
+            WinThisOrganizationCertificateSid, // S-1-5-65-1 "This Organization Certificate": every certificate logon in the forest
+            // The asserted-identity groups (remediation KEK-3): every token
+            // has exactly one, by how its identity was established.
+            WinAuthenticationAuthorityAssertedSid, // S-1-18-1: every domain-authenticated token
+            WinAuthenticationServiceAssertedSid,   // S-1-18-2: every S4U token
         };
 
         // Over-broad principals with no WELL_KNOWN_SID_TYPE constant of their
@@ -110,8 +115,10 @@ namespace hkdfguard {
         // so it is recognized by shape: an NT-authority SID of five
         // sub-authorities starting with 21 and ending in RID 513. Domain
         // groups are refused anyway by IsHostLocalAccountDomain; this check
-        // closes the local one, which that test accepts.
-        bool IsDomainUsersRid(PSID sid) {
+        // closes the local one, which that test accepts. RIDs 514 ("Domain
+        // Guests", every guest) and 515 ("Domain Computers", every machine
+        // account) are the same shape and as broad (remediation KEK-3).
+        bool IsDomainWideGroupRid(PSID sid) {
             static const SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
             if (!IsValidSid(sid)) {
                 return false;
@@ -124,8 +131,10 @@ namespace hkdfguard {
             if (*count != 5) {
                 return false;
             }
+            const DWORD rid = *GetSidSubAuthority(sid, 4);
             return *GetSidSubAuthority(sid, 0) == SECURITY_NT_NON_UNIQUE &&
-                   *GetSidSubAuthority(sid, 4) == DOMAIN_GROUP_RID_USERS;
+                   (rid == DOMAIN_GROUP_RID_USERS || rid == DOMAIN_GROUP_RID_GUESTS ||
+                    rid == DOMAIN_GROUP_RID_COMPUTERS);
         }
     } // namespace
 
@@ -134,7 +143,7 @@ namespace hkdfguard {
     // (VerifyExistingKeyAcl) and hkdfguard.exe's --group check, so none of
     // them can disagree about what counts as over-broad.
     bool IsOverBroadSid(PSID sid) {
-        if (IsDomainUsersRid(sid)) {
+        if (IsDomainWideGroupRid(sid)) {
             return true;
         }
 
@@ -628,9 +637,10 @@ namespace hkdfguard {
                     DACL_SECURITY_INFORMATION);
 
         if (status != ERROR_SUCCESS) {
-            throw HkdfGuardError(
+            throw ProviderStatusError(
                 HKDFGUARD_ERR_PROVIDER_ERROR,
-                "failed to apply key ACL");
+                "failed to apply key ACL",
+                status);
         }
     }
 
@@ -789,6 +799,16 @@ namespace hkdfguard {
         std::vector<BYTE> descriptor;
         PACL acl = ReadKeyDacl(key, descriptor, HKDFGUARD_ERR_PROVIDER_ERROR);
         VerifyKekDaclGrants(acl, additionalGroups);
+        // And the invariants an existing KEK is held to, so a provider that
+        // added an over-broad or unexaminable entry to the ACL it was given
+        // can't produce a KEK every later use refuses (remediation KEK-7).
+        // Reported as a provider failure, as a missing grant is: the key is
+        // this call's own, and is deleted.
+        try {
+            VerifyExistingKekDacl(acl);
+        } catch (const HkdfGuardError &e) {
+            throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR, e.what());
+        }
     }
 
     void VerifyKekDaclGrants(

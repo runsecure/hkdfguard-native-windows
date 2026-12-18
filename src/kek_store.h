@@ -39,6 +39,11 @@ namespace hkdfguard {
         // fails with HKDFGUARD_ERR_PROVIDER_ERROR, simulating an existing
         // TPM KEK that fails verification.
         bool failVerification = false;
+
+        // When set, CreateKek's NCryptFinalizeKey on the TPM provider is not
+        // called and reports this status instead, leaving nothing created:
+        // the creation-time fallback's allow-list (remediation KEK-8).
+        std::optional<SECURITY_STATUS> finalizeStatus;
     };
     void SetTestTpmFaults(const TestTpmFaults &faults);
 #endif

@@ -308,6 +308,18 @@ try {
     Check ($r.StdOut -match "generate=0 unwrap=0 wrap=0 unwrap2=0") "application: wraps and unwraps ephemeral keys in memory"
     if ($r.StdOut -notmatch "generate=0 unwrap=0 wrap=0 unwrap2=0") { Write-Host "    $($r.StdOut) $($r.StdErr)" }
 
+    # What reading the KEK's DACL gives a key-use account. The KEK ACL check
+    # on every use runs it when it can and skips it only when the read is
+    # refused as access-denied (KEK_ACCESS_DENIED: NTE_PERM 0x80090010, or
+    # ERROR_ACCESS_DENIED); any other read failure fails the use
+    # (remediation KEK-5). So the read must succeed or be refused that way,
+    # on whichever provider holds the KEK - the unwrap checks above are the
+    # proof that the application still works.
+    $r = Invoke-As $app $probe @("kekacl", $service)
+    Write-Host "    application reading the KEK's DACL (open/read): $($r.StdOut.Trim())"
+    $held = [regex]::Matches($r.StdOut, "(tpm|software)=0x00000000/(0x[0-9A-F]{8})")
+    Check (($held.Count -eq 1) -and ($held[0].Groups[2].Value -in @("0x00000000", "0x80090010", "0x00000005"))) "application: reading the KEK's DACL succeeds or is refused as access-denied, nothing else"
+
     $appKey = Join-Path $keys "app.key"
     $r = Invoke-As $app $cli @("wrap", "-kf", $appKey, "-sn", $service, "--dek-stdin") -StdIn ([Convert]::ToBase64String($dekBytes))
     Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "may not persist key files") -and -not (Test-Path -LiteralPath $appKey)) "application: the CLI refuses to persist a key file for it, and writes nothing"

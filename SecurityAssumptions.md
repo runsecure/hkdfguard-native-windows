@@ -259,7 +259,16 @@ administrator.
   is provably unusable for the service: the TPM provider cannot be opened,
   the TPM reports no device (`TBS_E_TPM_NOT_FOUND`, `NTE_DEVICE_NOT_FOUND`),
   or the TPM key was confirmed absent (`NTE_BAD_KEYSET`) and creating it
-  failed, with the partly-created key successfully deleted. Internally these
+  failed, with the partly-created key successfully deleted. Creating it
+  counts only when the failing step's status says the TPM can't hold the KEK
+  at all (`src/tpm_status.h`: `NTE_NOT_SUPPORTED`, `NTE_BAD_ALGID`, the two
+  "no device" codes, `TBS_E_SERVICE_DISABLED`, `TPM_E_DISABLED`,
+  `TPM_E_DEACTIVATED`), or when the key it made was read back and is not one
+  this library makes (wrong algorithm, curve or usage, exportable, not
+  hardware backed). A busy, locked-out or not-ready TPM while creating, or a
+  property it couldn't report, fails the create with
+  `HKDFGUARD_ERR_PROVIDER_ERROR` instead of leaving a permanent software KEK
+  (remediation KEK-8; owner decision, 2026-12-18). Internally these
   are the only failures thrown as `TpmUnusableError`; the public code is
   still `HKDFGUARD_ERR_PROVIDER_ERROR`. Everything else propagates, including an
   *existing* TPM KEK that fails property verification, any other error while
@@ -277,8 +286,19 @@ administrator.
   falling back. Exercise the default policy on a VM without a vTPM before
   relying on it. The test suite simulates the provider-open failure (section
   25c) and, through a test-only fault-injection seam, a TPM probe error, a
-  "no device" report, and an existing TPM KEK failing verification (section
-  26); it cannot show what a real TPM-less host reports.
+  "no device" report, an existing TPM KEK failing verification, and a
+  creation that fails as "not ready" (no fallback) or "not supported"
+  (fallback) (section 26); `test_v2_kek` does the same for version 2. It
+  cannot show what a real TPM-less host reports.
+- Version 2's create verifies an existing KEK on the provider handle that
+  found it, fingerprint included, so a later provider open that fails can't
+  be taken for "no TPM" (remediation KEK-1: before, it re-opened the
+  provider, and a transient failure there created a software KEK beside the
+  TPM's). `test_v2_kek` fails that second open through a seam and checks no
+  software KEK appears. An existing KEK's ACL is checked against the
+  policy-independent invariants only, as version 1's is, so adding a
+  `KeyUseGroups` entry doesn't make every later provision fail
+  (remediation KEK-2).
 - If any post-finalize step fails (reopen, property verification, ACL
   verification), `CreateKekOnProvider` deletes the key *it just created*,
   on its own creation handle, before rethrowing, under every policy. That
@@ -286,7 +306,9 @@ administrator.
   this in `PreferTpm`'s fallback handler instead, which could also delete
   an *existing*, in-use TPM KEK whose verification failed, destroying every
   DEK wrapped under it; it no longer can. The post-finalize failure path
-  itself has no deterministic test (it needs a post-finalize fault).
+  itself has no deterministic test (it needs a post-finalize fault). Any
+  other exception there (`std::bad_alloc`) deletes the key the same way
+  (remediation KEK-6).
 
 ## 8. Key-use principals are host-local (verified)
 
@@ -302,17 +324,19 @@ LOGON (S-1-2-1), TERMINAL SERVER USER (S-1-5-13), the
 authentication-package groups NTLM/SChannel/Digest/Cloud Account
 Authentication (S-1-5-64-10/14/21/36), IUSR (S-1-5-17, every anonymous IIS
 request), BUILTIN\IIS_IUSRS (S-1-5-32-568, every IIS application pool),
-DIALUP (S-1-5-1) and OTHER ORGANIZATION (S-1-5-1000)), nor the "Domain
-Users" group of any domain (S-1-5-21-...-513, which the local SAM names
-`None`). Local account, This Organization, ALL SERVICES, REMOTE INTERACTIVE
+DIALUP (S-1-5-1), OTHER ORGANIZATION (S-1-5-1000), This Organization
+Certificate (S-1-5-65-1), and the asserted-identity groups (S-1-18-1, in
+every domain-authenticated token, and S-1-18-2, in every S4U token)), nor
+the "Domain Users", "Domain Guests" or "Domain Computers" group of any
+domain (S-1-5-21-...-513, -514, -515; the local SAM names 513 `None`). Local account, This Organization, ALL SERVICES, REMOTE INTERACTIVE
 LOGON, TERMINAL SERVER USER, IUSR, DIALUP, OTHER ORGANIZATION and the
 authentication-package groups resolve as `SidTypeWellKnownGroup` in an
 accepted domain (`NT AUTHORITY` or `NT SERVICE`), and IIS_IUSRS as a
 `SidTypeAlias` in `BUILTIN`, so the denylist alone excludes them. `None` is worse placed still: it is a real `SidTypeGroup` in
 this machine's own domain, the primary group of every local account, and
 it has no fixed SID, so it is refused by shape (NT authority, five
-sub-authorities starting with 21, RID 513 - `IsDomainUsersRid`) rather than
-from a list. Policy validation and the existing-key ACL check share one
+sub-authorities starting with 21, RID 513, 514 or 515 -
+`IsDomainWideGroupRid`) rather than from a list. Policy validation and the existing-key ACL check share one
 implementation (`IsOverBroadSid` in `src/key_acl.cpp`).
 
 **Verified how.** Tests (section 0d) cover Everyone by name and as
@@ -321,7 +345,9 @@ added above by SID string (Local account and ALL SERVICES by name too), `None` b
 name and as its resolved SID string (skipped where the name doesn't resolve
 to a local group, i.e. on a domain controller), a user account, an
 unresolvable name, a foreign-domain-qualified name, and every branch of
-`IsHostLocalAccountDomain`. Section 28 checks that an existing KEK granting
+`IsHostLocalAccountDomain`. `IsOverBroadSid` is also checked directly for
+S-1-18-1, S-1-18-2, S-1-5-65-1 and RIDs 513-515 (remediation KEK-3), since a
+policy entry naming one may fail as unresolvable first. Section 28 checks that an existing KEK granting
 NTLM Authentication or an unresolvable RID-513 SID is refused as
 `HKDFGUARD_ERR_KEK_INVALID`. Facts established while building it, all by
 repro on this host: well-known SIDs such as Everyone report an *empty*
@@ -1059,7 +1085,9 @@ rejected (a hybrid, ML-KEM, a DPAPI secret) are in
   call passes a 32-byte buffer and requires 32 bytes back.
 - **Provider choice** follows `KeyStoragePolicy` as version 1's does: the TPM is
   unusable for version 2 when the PCP can't be opened, reports no TPM device, or
-  can't create the key (anything this call made deleted first). `PreferTpm` then
+  can't create the key (anything this call made deleted first), the last only for
+  a status on `src/tpm_status.h`'s allow-list or a key that came out other than
+  asked for (remediation KEK-8). `PreferTpm` then
   falls back to the software KEK (event 1001); `RequireTpm`, and any TPM payload or
   KEK, fail with `HKDFGUARD_ERR_PROVIDER_UNAVAILABLE` and event 2008. A key of
   another type under a version 2 name is `HKDFGUARD_ERR_KEK_INVALID`, never used,

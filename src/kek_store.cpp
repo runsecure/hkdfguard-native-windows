@@ -1,10 +1,12 @@
 #include "kek_store.h"
 #include "hkdf_errors.h"
 #include "event_log.h"
+#include <cstdio> // snprintf
 #include <optional>
 #include <string>
 #include "policy.h"
 #include "key_acl.h"
+#include "tpm_status.h" // IsNoUsableTpmStatus
 
 namespace hkdfguard {
     namespace {
@@ -48,6 +50,24 @@ namespace hkdfguard {
 #endif
             (void)providerName;
             return actual;
+        }
+
+        // NCryptFinalizeKey, or on the TPM provider the status a test
+        // injects in its place (TestTpmFaults::finalizeStatus), with the key
+        // left unfinalized.
+        SECURITY_STATUS FinalizeKey(LPCWSTR providerName, NCRYPT_KEY_HANDLE key)
+        {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+            if (g_testTpmFaults.finalizeStatus.has_value() &&
+                wcscmp(providerName, TpmProviderName()) == 0)
+            {
+                return *g_testTpmFaults.finalizeStatus;
+            }
+#endif
+            (void)providerName;
+            // NCRYPT_SILENT_FLAG: see OpenMachineKey. Empirically accepted
+            // by NCryptFinalizeKey.
+            return NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG);
         }
 
         bool TestTpmVerificationFails(uint8_t providerType)
@@ -106,7 +126,11 @@ namespace hkdfguard {
         //   - the TPM reports that no device exists (TBS_E_TPM_NOT_FOUND,
         //     NTE_DEVICE_NOT_FOUND), or
         //   - the TPM key was confirmed absent (NTE_BAD_KEYSET) and creating
-        //     it then failed, with any partly-created key already deleted.
+        //     it then failed with a status that says the TPM can't hold it
+        //     (tpm_status.h's allow-list), or the key it created was read
+        //     back and isn't one this library makes (KekPropertyMismatch) -
+        //     with any partly-created key already deleted. A busy, locked-out
+        //     or not-ready TPM is not on the list (remediation KEK-8).
         //
         // Everything else - an existing TPM KEK failing property
         // verification, an unexpected error while probing for one, a
@@ -124,6 +148,37 @@ namespace hkdfguard {
         bool IsTpmUnusable(const HkdfGuardError& e)
         {
             return dynamic_cast<const TpmUnusableError*>(&e) != nullptr;
+        }
+
+        // A KEK whose properties were read and are not what this library
+        // makes: wrong algorithm, length or curve, no key-agreement usage,
+        // exportable, or not hardware backed. Still
+        // HKDFGUARD_ERR_PROVIDER_ERROR across the ABI. Kept apart from a
+        // property that couldn't be read, so a key this call just created
+        // and found unsuitable - a lasting property of the provider - may
+        // fall back, while a read failure, which a busy TPM can cause, may
+        // not (remediation KEK-8).
+        class KekPropertyMismatch : public HkdfGuardError {
+        public:
+            using HkdfGuardError::HkdfGuardError;
+        };
+
+        // A step of creating the KEK failed with `status`: fallback-eligible
+        // (TpmUnusableError) only for a status that says this machine has no
+        // TPM that can hold the KEK (tpm_status.h, remediation KEK-8).
+        // Anything else - a busy or locked-out TPM - fails the create. On
+        // the software provider the distinction is never looked at.
+        [[noreturn]] void ThrowCreateStepFailure(
+            SECURITY_STATUS status,
+            const char* step)
+        {
+            char what[128];
+            std::snprintf(what, sizeof what, "%s failed (0x%08X)", step, static_cast<unsigned>(status));
+            if (IsNoUsableTpmStatus(status))
+            {
+                throw TpmUnusableError(HKDFGUARD_ERR_PROVIDER_ERROR, what);
+            }
+            throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR, what);
         }
 
 #ifndef TBS_E_TPM_NOT_FOUND
@@ -308,7 +363,7 @@ namespace hkdfguard {
                     algorithmGroup,
                     NCRYPT_ECDH_ALGORITHM_GROUP) != 0)
             {
-                throw HkdfGuardError(
+                throw KekPropertyMismatch(
                     HKDFGUARD_ERR_PROVIDER_ERROR,
                     "unexpected key algorithm");
             }
@@ -323,7 +378,7 @@ namespace hkdfguard {
 
             if (length != 256)
             {
-                throw HkdfGuardError(
+                throw KekPropertyMismatch(
                     HKDFGUARD_ERR_PROVIDER_ERROR,
                     "unexpected key length");
             }
@@ -378,7 +433,7 @@ namespace hkdfguard {
 
             if (header->dwMagic != BCRYPT_ECDH_PUBLIC_P256_MAGIC || header->cbKey != 32)
             {
-                throw HkdfGuardError(
+                throw KekPropertyMismatch(
                     HKDFGUARD_ERR_PROVIDER_ERROR,
                     "key is not on the NIST P-256 curve");
             }
@@ -399,7 +454,7 @@ namespace hkdfguard {
             {
                 if (wcscmp(curveName, BCRYPT_ECC_CURVE_NISTP256) != 0)
                 {
-                    throw HkdfGuardError(
+                    throw KekPropertyMismatch(
                         HKDFGUARD_ERR_PROVIDER_ERROR,
                         "key is not on the NIST P-256 curve");
                 }
@@ -436,13 +491,15 @@ namespace hkdfguard {
             if ((usage &
                  (NCRYPT_ALLOW_KEY_AGREEMENT_FLAG | NCRYPT_ALLOW_DECRYPT_FLAG)) == 0)
             {
-                throw HkdfGuardError(
+                throw KekPropertyMismatch(
                     HKDFGUARD_ERR_PROVIDER_ERROR,
                     "key agreement usage missing");
             }
         }
 
-        // Verifies the key's export policy forbids export.
+        // Verifies the key's export policy forbids export, including the
+        // archiving flags, which allow a one-time export (remediation KEK-4;
+        // the same mask as version 2's VerifyKey).
         void VerifyExportPolicy(
             NCRYPT_KEY_HANDLE key)
         {
@@ -451,9 +508,11 @@ namespace hkdfguard {
 
             if (policy &
                 (NCRYPT_ALLOW_EXPORT_FLAG |
-                 NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG))
+                 NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG |
+                 NCRYPT_ALLOW_ARCHIVING_FLAG |
+                 NCRYPT_ALLOW_PLAINTEXT_ARCHIVING_FLAG))
             {
-                throw HkdfGuardError(
+                throw KekPropertyMismatch(
                     HKDFGUARD_ERR_PROVIDER_ERROR,
                     "key unexpectedly exportable");
             }
@@ -493,7 +552,7 @@ namespace hkdfguard {
 
             if ((implType & NCRYPT_IMPL_HARDWARE_FLAG) == 0)
             {
-                throw HkdfGuardError(
+                throw KekPropertyMismatch(
                     HKDFGUARD_ERR_PROVIDER_ERROR,
                     "key is not hardware backed");
             }
@@ -537,8 +596,12 @@ namespace hkdfguard {
         // safe: the check can only refuse. So a KEK whose ACL was widened
         // after provisioning is refused with KEK_INVALID (event 2002) as soon
         // as any caller that can read the ACL uses it, without ever failing
-        // an application that merely can't look. Any read failure other than
-        // a violation is ignored here.
+        // an application that merely can't look. Only "can't look" - the
+        // read refused as access-denied (KEK_ACCESS_DENIED) - is skipped;
+        // any other failure (the read failing otherwise, an ACL that won't
+        // parse, a SID that can't be built) fails the use rather than
+        // silently not checking (remediation KEK-5). test_roles.ps1 records
+        // what the read gives a key-use account.
         void VerifyAclIfReadable(NCRYPT_KEY_HANDLE key)
         {
             try
@@ -547,7 +610,7 @@ namespace hkdfguard {
             }
             catch (const HkdfGuardError& e)
             {
-                if (e.code() == HKDFGUARD_ERR_KEK_INVALID)
+                if (e.code() != HKDFGUARD_ERR_KEK_ACCESS_DENIED)
                 {
                     throw;
                 }
@@ -684,13 +747,14 @@ namespace hkdfguard {
             //
             // Create missing key.
             //
-            // The key is now confirmed absent, so a failure from here on is
-            // "this provider cannot create the KEK" and is eligible for the
-            // PreferTpm fallback (TpmUnusableError) - except a concurrent
-            // creation (NTE_EXISTS: another provisioner just made it, so a
-            // KEK now exists here and falling back would split the service)
-            // and KEK_ACCESS_DENIED, which would fail on the software provider
-            // just the same.
+            // The key is now confirmed absent. A failure from here on is
+            // eligible for the PreferTpm fallback (TpmUnusableError) only
+            // when its status says the provider can't hold the KEK at all
+            // (ThrowCreateStepFailure, remediation KEK-8) - never a
+            // concurrent creation (NTE_EXISTS: another provisioner just made
+            // it, so a KEK now exists here and falling back would split the
+            // service), nor KEK_ACCESS_DENIED, which would fail on the
+            // software provider just the same.
             //
 
             status =
@@ -713,9 +777,7 @@ namespace hkdfguard {
 
             if (status != ERROR_SUCCESS)
             {
-                throw TpmUnusableError(
-                    HKDFGUARD_ERR_PROVIDER_ERROR,
-                    "NCryptCreatePersistedKey failed");
+                ThrowCreateStepFailure(status, "NCryptCreatePersistedKey");
             }
 
             DWORD exportPolicy = 0;
@@ -730,9 +792,7 @@ namespace hkdfguard {
 
             if (status != ERROR_SUCCESS)
             {
-                throw TpmUnusableError(
-                    HKDFGUARD_ERR_PROVIDER_ERROR,
-                    "setting export policy failed");
+                ThrowCreateStepFailure(status, "setting the export policy");
             }
 
             DWORD keyUsage =
@@ -766,25 +826,17 @@ namespace hkdfguard {
                     key.get(),
                     aclGroups);
             }
-            catch (const HkdfGuardError& e)
+            catch (const ProviderStatusError& e)
             {
-                // Only the provider refusing the security descriptor is a
+                // Only the provider refusing the security descriptor, with a
+                // status that says it can't (remediation KEK-8), is a
                 // provider-capability failure; anything else (a key-use
                 // group that stopped resolving, say) would fail on the
                 // software provider just the same.
-                if (e.code() == HKDFGUARD_ERR_PROVIDER_ERROR)
-                {
-                    throw TpmUnusableError(e.code(), e.what());
-                }
-                throw;
+                ThrowCreateStepFailure(e.status(), "applying the key ACL");
             }
 
-            status =
-                NCryptFinalizeKey(
-                    key.get(),
-                    // NCRYPT_SILENT_FLAG: see OpenMachineKey. Empirically
-                    // accepted by NCryptFinalizeKey.
-                    NCRYPT_SILENT_FLAG);
+            status = FinalizeKey(providerName, key.get());
 
             if (status != ERROR_SUCCESS)
             {
@@ -805,11 +857,10 @@ namespace hkdfguard {
                         "the KEK was created concurrently by another caller; retry");
                 }
 
-                // Anything else: this provider could not create the key
-                // (for example a TPM that cannot hold an ECDH P-256 key).
-                throw TpmUnusableError(
-                    HKDFGUARD_ERR_PROVIDER_ERROR,
-                    "NCryptFinalizeKey failed");
+                // Anything else: fallback-eligible only if this provider
+                // can't hold the key (for example a TPM that cannot hold an
+                // ECDH P-256 key); a busy TPM fails the create.
+                ThrowCreateStepFailure(status, "NCryptFinalizeKey");
             }
 
             // A persisted key created by this call now exists. If any
@@ -861,14 +912,25 @@ namespace hkdfguard {
                     throw HkdfGuardError(e.code(), e.what());
                 }
 
-                // The key this call created is gone, so the provider simply
-                // could not produce a verifiable KEK: fallback-eligible.
-                // KEK_ACCESS_DENIED and the like stay as they are.
-                if (e.code() == HKDFGUARD_ERR_PROVIDER_ERROR ||
-                    e.code() == HKDFGUARD_ERR_CRYPTO_ERROR)
+                // The key this call created is gone. If its properties were
+                // read and aren't what this library makes, the provider
+                // can't produce a suitable KEK: fallback-eligible. A
+                // property that couldn't be read - a busy TPM, say - isn't
+                // (remediation KEK-8), and KEK_ACCESS_DENIED and the like
+                // stay as they are.
+                if (dynamic_cast<const KekPropertyMismatch*>(&e) != nullptr)
                 {
                     throw TpmUnusableError(e.code(), e.what());
                 }
+                throw;
+            }
+            catch (...)
+            {
+                // Anything else (std::bad_alloc) leaves the key just as
+                // unverified: deleted the same way, never fallback-eligible
+                // (remediation KEK-6).
+                (void)NCryptDeleteKey(key.get(), 0);
+                key.release();
                 throw;
             }
 

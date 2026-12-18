@@ -706,6 +706,14 @@ change how the session cache key is built, so do them together.
   3. Call create again with the second open failing.
   4. Assert an error is returned, and that `NCryptOpenKey` on the Software KSP for
      `hkdfguardwin_<svc>_v1_kdf` (machine key flag) returns `NTE_BAD_KEYSET`.
+- **Status (2026-12-18):** done; the elevated `v2_kek` run passes.
+  - Took the preferred fix: `CreateKekOn` checks an existing key on the provider handle
+    that found it, fingerprint included (`FingerprintOn`), so the provider is never
+    re-opened. Once a key is known to exist, a `V2TpmUnusable` from the checks becomes
+    `PROVIDER_ERROR`. The false comment is fixed.
+  - Test: new seam `SetTestV2TpmFailOpenAt`. With a TPM KEK in place, the second
+    provider open fails; create succeeds (there is no second open now) and no software
+    KEK appears. Before the fix, that open was verify's, and a software KEK was created.
 
 ### KEK-2 · Low · Verified, easy to confirm on Windows: `create_kek` on an existing version 2 KEK enforces current policy
 
@@ -724,6 +732,12 @@ change how the session cache key is built, so do them together.
 - **Fix:** for an existing key, run `VerifyExistingKeyAcl` only, as version 1 does. Keep
   `VerifyKeyAcl` for a freshly created key.
 - **Test:** add the confirm steps to `tests/test_v2_kek.cpp` or `tests/test_roles.ps1`.
+- **Status (2026-12-18):** done; the elevated `v2_kek` run passes.
+  - An existing version 2 key gets `VerifyExistingKeyAcl` only. `VerifyKeyAcl` runs only
+    on a key this call created.
+  - Test (`test_v2_kek` 6b): create a software KEK, add local group `HkdfGuardTestKek2`
+    to `KeyUseGroups` through the test override, and create again: OK. A KEK created
+    afterwards grants the group.
 
 ### KEK-3 · Low · Verified (list); impact needs a domain-joined machine: S-1-18-1 and S-1-18-2 are missing from the over-broad SID list
 
@@ -747,12 +761,23 @@ change how the session cache key is built, so do them together.
   - Longer term, consider an allow-list shape for the existing-key check: any allow ACE
     that is not SYSTEM, Administrators or a host-local group is suspicious.
 - **Test:** unit-test `IsOverBroadSid` for each SID added.
+- **Status (2026-12-18):** done; the new unit checks pass unelevated.
+  - Added S-1-18-1, S-1-18-2 and S-1-5-65-1. The RID shape test (now
+    `IsDomainWideGroupRid`) covers 513, 514 and 515.
+  - The allow-list shape for the existing-key check is not done (it was "longer term").
+  - Test: `test_roundtrip` checks `IsOverBroadSid` directly for each, plus negatives (RID
+    512, an ordinary RID, S-1-18-3). The domain-joined confirmation was not run.
 
 ### KEK-4 · Low · Verified: the version 1 export-policy check ignores the archiving flags
 
 - **Where:** `src/kek_store.cpp:452-454`, compared with `src/kek_v2.cpp:199-200`.
 - **Fix:** use version 2's four-flag mask. This only matters for a KEK an administrator
   planted.
+- **Status (2026-12-18):** done; the elevated `roundtrip` run passes.
+  - Version 1 uses the four-flag mask.
+  - Test: section 27 plants an archivable P-256 key and expects create and wrap to refuse
+    it. A probe showed the Software KSP still reports the archiving flags (0xC) on a
+    reopened handle, so version 1 accepted that key before the fix.
 
 ### KEK-5 · Info · Verified (version 2), Reported (version 1): the ACL verification swallows more than "cannot read the DACL"
 
@@ -767,6 +792,14 @@ change how the session cache key is built, so do them together.
 - **Fix:** swallow only the code confirmed in that step, presumably
   `HKDFGUARD_ERR_KEK_ACCESS_DENIED`.
 - **Test:** `tests\test_roles.ps1`: `hgapp` can still unwrap after the change.
+- **Status (2026-12-18):** done in code; the elevated `roles` run passes, but the
+  `kekacl` statuses it prints have not been seen yet.
+  - Both versions now skip the every-use ACL check only on `KEK_ACCESS_DENIED`. Any
+    other failure to check it fails the use.
+  - The confirmation step is in the test: `role_probe kekacl` reads the KEK's DACL as the
+    application account. `test_roles.ps1` prints the statuses and checks that the read
+    succeeds or is refused as access-denied (`NTE_PERM` or `ERROR_ACCESS_DENIED`). The
+    existing checks that the application still unwraps cover the regression.
 
 ### KEK info items (reported)
 
@@ -775,6 +808,25 @@ change how the session cache key is built, so do them together.
 | KEK-6 | `src/kek_store.cpp:822-873`, `src/kek_v2.cpp:469-489` | The post-finalize handlers catch only `HkdfGuardError`. A `bad_alloc` leaves a just-created, unverified KEK persisted. | Add `catch (...)` with the same delete-then-rethrow. |
 | KEK-7 | `src/key_acl.cpp:410-447`, `:794-837`; `src/kek_store.cpp:845` | A freshly created key's DACL is checked for presence of each SID only, not for masks, extra ACEs or `SE_DACL_PROTECTED`. | After finalize, also run `VerifyExistingKekDacl`, compare masks, and set the protected bit. Dump a new key's `NCRYPT_SECURITY_DESCR_PROPERTY` on Windows (start from `tests/v2_provider_probe.cpp`) to see whether any provider adds ACEs. |
 | KEK-8 | `src/kek_store.cpp:714-736`, `:808-812`; `src/kek_v2.cpp:356-362` | Creation-time `PreferTpm` fallback fires on any create, set-property or finalize error, including a busy TPM, leaving a permanent software KEK. This is documented, so it is an owner decision. | If the owner agrees, fall back only on an allow-list such as `NTE_NOT_SUPPORTED`, `NTE_BAD_ALGID` and the no-device codes. |
+
+- **Status (2026-12-18):**
+  - **KEK-6:** done. Both post-finalize handlers have `catch (...)` that deletes the key
+    and rethrows. No test: it needs an allocation failure after finalize.
+  - **KEK-7:** partly done. `VerifyKeyAcl` (a freshly created key) now also runs
+    `VerifyExistingKekDacl`, reported as `PROVIDER_ERROR` so it never falls back.
+    Exact masks and `SE_DACL_PROTECTED` wait for the dump: `test_v2_kek` now prints each
+    provider's DACL as created.
+  - **KEK-8:** done (owner decision); the elevated `roundtrip` and `v2_kek` runs pass.
+    - `src/tpm_status.h` holds the allow-list: `NTE_NOT_SUPPORTED`, `NTE_BAD_ALGID`,
+      `NTE_DEVICE_NOT_FOUND`, `TBS_E_TPM_NOT_FOUND`, `TBS_E_SERVICE_DISABLED`,
+      `TPM_E_DISABLED` and `TPM_E_DEACTIVATED`.
+    - It applies to create, set-property, ACL apply (`ApplyKeyAcl` now throws
+      `ProviderStatusError` with the status) and finalize.
+    - A key that was created, then read back and found unsuitable, still falls back:
+      version 1 `KekPropertyMismatch`, version 2 `KEK_INVALID`. A property that can't be
+      read, or an HMAC that fails, no longer does.
+    - Tests: new finalize seams on both versions. `NTE_DEVICE_NOT_READY` fails the create
+      and leaves no KEK; `NTE_NOT_SUPPORTED` falls back.
 
 ---
 

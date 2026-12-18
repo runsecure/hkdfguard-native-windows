@@ -309,8 +309,8 @@ void DeleteMachineKeyQuiet(LPCWSTR provider, const std::wstring& keyName) {
 // Pre-plants a machine key on the Software KSP under `keyName`, the way an
 // administrator (or an attacker with admin rights) could before the library
 // ever provisions that service. `curve` is set only for the generic "ECDH"
-// algorithm; `exportable` grants plaintext export.
-bool PlantSoftwareKey(const std::wstring& keyName, LPCWSTR algorithm, LPCWSTR curve, bool exportable) {
+// algorithm; `export_policy`, when nonzero, is set as its export policy.
+bool PlantSoftwareKey(const std::wstring& keyName, LPCWSTR algorithm, LPCWSTR curve, DWORD export_policy) {
     NCRYPT_PROV_HANDLE prov = 0;
     if (NCryptOpenStorageProvider(&prov, MS_KEY_STORAGE_PROVIDER, 0) != ERROR_SUCCESS) return false;
     NCRYPT_KEY_HANDLE key = 0;
@@ -321,8 +321,8 @@ bool PlantSoftwareKey(const std::wstring& keyName, LPCWSTR algorithm, LPCWSTR cu
                                reinterpret_cast<PBYTE>(const_cast<wchar_t*>(curve)),
                                static_cast<DWORD>((wcslen(curve) + 1) * sizeof(wchar_t)), 0) == ERROR_SUCCESS;
     }
-    if (ok && exportable) {
-        DWORD policy = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG;
+    if (ok && export_policy != 0) {
+        DWORD policy = export_policy;
         ok = NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, reinterpret_cast<PBYTE>(&policy),
                                sizeof(policy), 0) == ERROR_SUCCESS;
     }
@@ -1334,6 +1334,32 @@ int RunTests() {
             hkdfguard::SetTestKeyUseGroupsOverride(std::vector<std::wstring>{p.sid});
             Check(InternalCreateKekResult(kServiceUseGroupsWide) == HKDFGUARD_ERR_WIN_GROUP_INVALID, p.label);
         }
+    }
+
+    // IsOverBroadSid itself, for the SIDs remediation KEK-3 added: the two
+    // asserted-identity groups (every domain-authenticated and every S4U
+    // token), This Organization Certificate, and the domain-wide group RIDs
+    // beyond 513. Checked directly, since a policy entry naming one may fail
+    // as unresolvable before the over-broad check is reached; also what
+    // VerifyExistingKeyAcl applies to an existing KEK's ACEs.
+    {
+        const auto over_broad = [](const wchar_t *text) {
+            PSID sid = nullptr;
+            if (!ConvertStringSidToSidW(text, &sid)) {
+                return false;
+            }
+            const bool result = hkdfguard::IsOverBroadSid(sid);
+            LocalFree(sid);
+            return result;
+        };
+        Check(over_broad(L"S-1-18-1"), "IsOverBroadSid: Authentication authority asserted identity (S-1-18-1)");
+        Check(over_broad(L"S-1-18-2"), "IsOverBroadSid: Service asserted identity (S-1-18-2)");
+        Check(over_broad(L"S-1-5-65-1"), "IsOverBroadSid: This Organization Certificate (S-1-5-65-1)");
+        Check(over_broad(L"S-1-5-21-1-2-3-513") && over_broad(L"S-1-5-21-1-2-3-514") &&
+                  over_broad(L"S-1-5-21-1-2-3-515"),
+              "IsOverBroadSid: any domain's Users, Guests and Computers (RIDs 513, 514, 515)");
+        Check(!over_broad(L"S-1-5-21-1-2-3-512") && !over_broad(L"S-1-5-21-1-2-3-1001") && !over_broad(L"S-1-18-3"),
+              "IsOverBroadSid: Domain Admins, an ordinary group and S-1-18-3 are not over-broad");
     }
 
     // The local SAM's "None" group (S-1-5-21-<machine>-513, "Domain Users"
@@ -3660,6 +3686,35 @@ int RunTests() {
         DeleteMachineKeyQuiet(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceVerifyFault));
         DeleteMachineKeyQuiet(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceVerifyFault));
 
+        // 26d. Creating the TPM KEK fails: only a status that says the TPM
+        //      can't hold one falls back (remediation KEK-8). A busy or
+        //      not-ready TPM fails the create, leaving no KEK anywhere.
+        constexpr const wchar_t* kServiceCreateFault = L"hkdfguardwin.test.fallback.createfault";
+        if (elevated && hasTpm) {
+            DeleteMachineKeyQuiet(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceCreateFault));
+            DeleteMachineKeyQuiet(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceCreateFault));
+            hkdfguard::TestTpmFaults busy;
+            busy.finalizeStatus = NTE_DEVICE_NOT_READY;
+            hkdfguard::SetTestTpmFaults(busy);
+            Check(CodeOf([&] { hkdfguard::CreateKek(kServiceCreateFault); }) == HKDFGUARD_ERR_PROVIDER_ERROR,
+                  "PreferTpm, TPM not ready while creating: create_kek fails with PROVIDER_ERROR");
+            Check(!MachineKeyExists(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceCreateFault)) &&
+                      !MachineKeyExists(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceCreateFault)),
+                  "PreferTpm, TPM not ready while creating: no software KEK is created, and no TPM KEK is left");
+            hkdfguard::TestTpmFaults unsupported;
+            unsupported.finalizeStatus = NTE_NOT_SUPPORTED;
+            hkdfguard::SetTestTpmFaults(unsupported);
+            Check(CodeOf([&] { hkdfguard::CreateKek(kServiceCreateFault); }) == HKDFGUARD_OK &&
+                      MachineKeyExists(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceCreateFault)) &&
+                      !MachineKeyExists(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceCreateFault)),
+                  "PreferTpm, TPM can't hold the KEK (NTE_NOT_SUPPORTED): create_kek falls back to software");
+        } else {
+            Skip("PreferTpm, creating the TPM KEK fails: the allow-list (needs elevation and a TPM)");
+        }
+        hkdfguard::SetTestTpmFaults({});
+        DeleteMachineKeyQuiet(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceCreateFault));
+        DeleteMachineKeyQuiet(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceCreateFault));
+
         hkdfguard::SetTestPolicyOverride(std::nullopt);
     }
 
@@ -3672,15 +3727,18 @@ int RunTests() {
             const wchar_t* service;
             LPCWSTR algorithm;
             LPCWSTR curve;
-            bool exportable;
+            DWORD export_policy;
             const char* label;
         };
         const Planted planted[] = {
-            {L"hkdfguardwin.test.planted.brainpool", NCRYPT_ECDH_ALGORITHM, BCRYPT_ECC_CURVE_BRAINPOOLP256R1, false,
+            {L"hkdfguardwin.test.planted.brainpool", NCRYPT_ECDH_ALGORITHM, BCRYPT_ECC_CURVE_BRAINPOOLP256R1, 0,
              "a brainpoolP256r1 key (256-bit, wrong curve)"},
-            {L"hkdfguardwin.test.planted.p384", NCRYPT_ECDH_P384_ALGORITHM, nullptr, false, "a P-384 key"},
-            {L"hkdfguardwin.test.planted.exportable", NCRYPT_ECDH_P256_ALGORITHM, nullptr, true,
-             "an exportable P-256 key"},
+            {L"hkdfguardwin.test.planted.p384", NCRYPT_ECDH_P384_ALGORITHM, nullptr, 0, "a P-384 key"},
+            {L"hkdfguardwin.test.planted.exportable", NCRYPT_ECDH_P256_ALGORITHM, nullptr,
+             NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG, "an exportable P-256 key"},
+            // Archiving allows a one-time export (remediation KEK-4).
+            {L"hkdfguardwin.test.planted.archivable", NCRYPT_ECDH_P256_ALGORITHM, nullptr,
+             NCRYPT_ALLOW_ARCHIVING_FLAG | NCRYPT_ALLOW_PLAINTEXT_ARCHIVING_FLAG, "an archivable P-256 key"},
         };
         hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::SoftwareOnly);
         for (const Planted& p : planted) {
@@ -3691,7 +3749,7 @@ int RunTests() {
                 continue;
             }
             DeleteMachineKeyQuiet(MS_KEY_STORAGE_PROVIDER, name);
-            bool plantedOk = PlantSoftwareKey(name, p.algorithm, p.curve, p.exportable);
+            bool plantedOk = PlantSoftwareKey(name, p.algorithm, p.curve, p.export_policy);
             Check(plantedOk, ("test setup: plant " + label).c_str());
             if (plantedOk) {
                 Check(CodeOf([&] { hkdfguard::CreateKek(p.service); }) == HKDFGUARD_ERR_PROVIDER_ERROR,

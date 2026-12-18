@@ -160,6 +160,17 @@ namespace hkdfguard {
     // tested on a machine whose TPM works. std::nullopt clears it.
     void SetTestV2TpmUnusable(std::optional<std::string> reason);
 
+    // Test-only seam, same scope: only the `nth` Platform Crypto Provider
+    // open from now on (counting from 1) fails as if the TPM were unusable;
+    // every other open is real. std::nullopt clears it.
+    void SetTestV2TpmFailOpenAt(std::optional<int> nth);
+
+    // Test-only seam, same scope: while set, creating a TPM KEK doesn't
+    // call NCryptFinalizeKey but reports `status` (a SECURITY_STATUS) in
+    // its place, leaving nothing created - for the creation-time fallback's
+    // allow-list (remediation KEK-8). std::nullopt clears it.
+    void SetTestV2TpmFinalizeStatus(std::optional<long> status);
+
     // Test-only seam: while set, OpenV2KekForWrap and OpenV2KekForUnwrap
     // return what this returns (for any service and routing), so the
     // delivery host path can be tested without an elevated caller or a
