@@ -144,6 +144,14 @@ namespace hkdfguard {
     void SetTestRemovableMediaOverride(std::optional<bool> removable);
 #endif
 
+    // The key file roots check ReadWrappedKeyFile makes on a walked path
+    // (KeyRootPaths; see LoadKeyFileRootsPolicy in policy.h): empty if a
+    // folder in `chain` - the drive root down to the file's own folder - is
+    // one of the roots in force; otherwise those roots, "; "-separated, for
+    // a message. Throws HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID) if
+    // KeyRootPaths is invalid. The CLI's wrap asks it before writing.
+    std::optional<std::wstring> KeyFileOutsideRoots(const hkdfguard_nofollow::FolderChain &chain);
+
     // Whether `sid` may own an object under `scope`.
     bool IsTrustedPrincipal(PSID sid, TrustScope scope);
 

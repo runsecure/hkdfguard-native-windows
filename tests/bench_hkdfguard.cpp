@@ -1250,6 +1250,7 @@ int RunBench(int argc, char** argv) {
     }
     const bool elevated = IsElevated();
     PrintEnvironment(elevated);
+    const ScopedTestKeyRoots key_roots(elevated); // its key files are in %TEMP%
 
     if (!Opt().csv.empty()) {
         const bool fresh = GetFileAttributesW(Widen(Opt().csv).c_str()) == INVALID_FILE_ATTRIBUTES;

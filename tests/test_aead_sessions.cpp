@@ -36,7 +36,9 @@
 #include "hkdf_errors.h"
 #include "kek_v2.h" // DeleteV2Kek
 #include "key_file.h" // IsRelativeKeyFilePath, ResolveRelativeKeyFilePath
-#include "reveal_core.h" // TestResetLowerProviderWarning
+#include "reveal_core.h" // UnwrapCore, TestResetLowerProviderWarning
+#include "reveal_staging.h" // Staging, kRevealStagingBytes
+#include "rewrap.h" // RewrapCore, LogRewrap
 #include "policy.h"
 #include "secure_pages.h" // SetTestVirtualLockFault, kMemProt*
 #include "wire_format.h"
@@ -48,6 +50,7 @@
 #include <sddl.h>
 
 #include <algorithm>
+#include <cwctype> // std::towupper - the roots' case check
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -776,6 +779,11 @@ void RemoveTree(const std::wstring& dir) {
             const std::wstring name = found.cFileName;
             if (name != L"." && name != L"..") {
                 const std::wstring full = dir + L"\\" + name;
+                if ((found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                    (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                    RemoveTree(full);
+                    continue;
+                }
                 SetFileAttributesW(full.c_str(), FILE_ATTRIBUTE_NORMAL);
                 DeleteFileW(full.c_str());
             }
@@ -887,6 +895,152 @@ void KeyFileErrorChecks() {
     }
     TakeEvents();
     hkdfguard::SetTestSecurityModelOverride(std::nullopt);
+    RemoveTree(dir);
+}
+
+// KeyRootPaths (the counterpart of Linux's key_files.roots): the rule on
+// the registry value, and a key file read only beneath a root - compared
+// folder by folder, and decided before the file is opened.
+void KeyFileRootsChecks() {
+    using hkdfguard::ParseKeyFileRoots;
+    using Roots = std::vector<std::wstring>;
+    const auto parsed = [](const Roots& entries) { return ParseKeyFileRoots(entries); };
+    const auto refused = [&](const Roots& entries) { return !parsed(entries).has_value(); };
+
+    Check(parsed({L"D:\\Keys"}) == Roots{L"D:\\Keys"}, "roots: an absolute folder is a root");
+    Check(parsed({L"  d:/keys/app\\\\ "}) == Roots{L"D:\\keys\\app"},
+          "roots: trimmed, '/' read as '\\', trailing separators dropped, the drive letter upper-cased");
+    Check(parsed({L"C:\\a", L"", L"   ", L"C:\\b"}) == Roots{L"C:\\a", L"C:\\b"},
+          "roots: entries that trim to nothing are not entries");
+    Check(refused({}) && refused({L"", L" "}), "roots: an empty list is invalid (it would refuse every key file)");
+    Check(refused({L"C:\\"}) && refused({L"C:"}) && refused({L"c:/"}),
+          "roots: a drive root is invalid (it would allow key files anywhere on it)");
+    Check(refused({L"keys"}) && refused({L"\\keys"}) && refused({L"C:keys"}), "roots: a relative path is invalid");
+    Check(refused({L"\\\\server\\share\\keys"}) && refused({L"\\\\?\\C:\\keys"}) &&
+              refused({L"\\\\.\\C:\\keys"}),
+          "roots: a UNC, extended-length or device path is invalid");
+    Check(refused({L"C:\\keys\\..\\other"}) && refused({L"C:\\keys\\."}) && refused({L"C:\\keys\\\\app"}),
+          "roots: a '..', '.' or empty component is invalid");
+    Check(refused({L"C:\\keys:stream"}) && refused({L"C:\\ke*ys"}) && refused({L"C:\\ke\nys"}),
+          "roots: a stream, a wildcard or a control character is invalid");
+    Check(refused({L"C:\\Keys", L"c:\\keys\\"}), "roots: the same folder twice (in any case) is invalid");
+    Roots many;
+    for (int i = 0; i < 65; ++i) {
+        many.push_back(L"C:\\k" + std::to_wstring(i));
+    }
+    Check(refused(many), "roots: more than 64 is invalid");
+    many.pop_back();
+    Check(parsed(many).has_value(), "roots: 64 are allowed");
+
+    wchar_t windows[MAX_PATH] = {};
+    GetSystemWindowsDirectoryW(windows, MAX_PATH);
+    const std::wstring drive(windows, 3);
+    const Roots defaults = hkdfguard::DefaultKeyFileRoots();
+    Check(defaults.size() == 1 &&
+              CompareStringOrdinal(defaults[0].c_str(), -1, (drive + L"HkdfGuardKeys").c_str(), -1, TRUE) == CSTR_EQUAL,
+          "roots: by default, the system drive's HkdfGuardKeys folder");
+
+    // The read itself, on this binary's copy of the library.
+    hkdfguard::SetTestSecurityModelOverride(hkdfguard::SecurityModel::Developer);
+    hkdfguard::SetTestSessionPolicyOverride(BasePolicy());
+    const std::wstring dir = TestDirectory(L"hkdfguard-aead-roots-");
+    const std::wstring keys = dir + L"\\keys";
+    const std::wstring nested = keys + L"\\orders";
+    const std::wstring sibling = dir + L"\\keys-old";
+    const std::wstring outside = dir + L"\\elsewhere";
+    for (const std::wstring& folder : {keys, nested, sibling, outside, outside + L"\\folder"}) {
+        CreateDirectoryW(folder.c_str(), nullptr);
+    }
+    // Exactly a payload's length and no valid payload: read past the roots
+    // check, it is FILE_MALFORMED, so that code shows the file was opened.
+    const std::vector<uint8_t> unparsable(HKDFGUARD_WRAPPED_MAX_LEN, 0);
+    std::vector<uint8_t> dek_sized(HKDFGUARD_DEK_LEN);
+    FillRandom(dek_sized.data(), dek_sized.size());
+    Check(WriteBytes(keys + L"\\a.key", unparsable) && WriteBytes(nested + L"\\a.key", unparsable) &&
+              WriteBytes(sibling + L"\\a.key", unparsable) && WriteBytes(outside + L"\\a.key", unparsable) &&
+              WriteBytes(outside + L"\\dek.raw", dek_sized),
+          "roots: test setup: the key files");
+
+    auto read = [](const std::wstring& path) {
+        std::array<uint8_t, HKDFGUARD_WRAPPED_MAX_LEN> out{};
+        try {
+            hkdfguard::ReadWrappedKeyFile(path, out.data());
+            return static_cast<int>(HKDFGUARD_OK);
+        } catch (const hkdfguard::HkdfGuardError& e) {
+            return static_cast<int>(e.code());
+        }
+    };
+    hkdfguard::SetTestKeyFileRootsOverride(Roots{keys});
+    int rc = read(keys + L"\\a.key");
+    Check(rc == HKDFGUARD_ERR_FILE_MALFORMED, "roots: a file in a root is read" + Code(rc));
+    rc = read(nested + L"\\a.key");
+    Check(rc == HKDFGUARD_ERR_FILE_MALFORMED, "roots: at any depth" + Code(rc));
+    rc = read(sibling + L"\\a.key");
+    Check(rc == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, "roots: a shared prefix is not a root (keys-old)" + Code(rc));
+    rc = read(outside + L"\\a.key");
+    Check(rc == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, "roots: a file outside every root is FILE_OUTSIDE_ROOTS" + Code(rc));
+    rc = read(keys);
+    Check(rc == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, "roots: the root itself is not a key file" + Code(rc));
+    rc = read(nested + L"\\..\\..\\elsewhere\\a.key");
+    Check(rc == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, "roots: '..' is resolved before the roots are asked" + Code(rc));
+    // Nothing outside is opened, not even to see what it is.
+    rc = read(outside + L"\\dek.raw");
+    Check(rc == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, "roots: a DEK-sized file outside is not a plaintext key" + Code(rc));
+    rc = read(outside + L"\\folder");
+    Check(rc == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, "roots: a folder outside is not an I/O error" + Code(rc));
+    // A missing file is missing, wherever it would have been.
+    rc = read(outside + L"\\absent.key");
+    Check(rc == HKDFGUARD_ERR_FILE_NOT_FOUND, "roots: a missing file outside is FILE_NOT_FOUND" + Code(rc));
+    // Compared case-insensitively, as the file system names folders.
+    std::wstring upper = keys;
+    std::ranges::transform(upper, upper.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+    hkdfguard::SetTestKeyFileRootsOverride(Roots{upper});
+    rc = read(keys + L"\\a.key");
+    Check(rc == HKDFGUARD_ERR_FILE_MALFORMED, "roots: compared without regard to case" + Code(rc));
+    hkdfguard::SetTestKeyFileRootsOverride(Roots{L"Z:\\nowhere", outside});
+    rc = read(outside + L"\\a.key");
+    Check(rc == HKDFGUARD_ERR_FILE_MALFORMED, "roots: any root of several will do" + Code(rc));
+
+    // ...and the trust checks still come first: a root listed by mistake
+    // admits nothing someone else could have replaced.
+    const std::wstring me = ProcessUserSidString();
+    const std::wstring trusted = L"(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + me + L")";
+    const std::wstring open_folder = dir + L"\\open";
+    CreateDirectoryW(open_folder.c_str(), nullptr);
+    Check(WriteBytes(open_folder + L"\\a.key", unparsable) &&
+              SetProtectedDacl(open_folder, L"D:" + trusted + L"(A;;0x2;;;WD)"),
+          "roots: test setup: a folder Everyone may add files to");
+    hkdfguard::SetTestKeyFileRootsOverride(Roots{keys});
+    rc = read(open_folder + L"\\a.key");
+    Check(rc == HKDFGUARD_ERR_FILE_UNTRUSTED, "roots: outside every root, a folder others can change is FILE_UNTRUSTED first" + Code(rc));
+    hkdfguard::SetTestKeyFileRootsOverride(Roots{open_folder});
+    rc = read(open_folder + L"\\a.key");
+    Check(rc == HKDFGUARD_ERR_FILE_UNTRUSTED, "roots: inside a root, the same folder is still FILE_UNTRUSTED" + Code(rc));
+
+    // A session's key file outside every root: refused, and audited as 2003.
+    hkdfguard::SetTestKeyFileRootsOverride(Roots{keys});
+    TakeEvents();
+    const std::string misplaced = Utf8(outside + L"\\a.key");
+    rc = EncryptVia(false, kArgService, misplaced, 1, {}, Bytes(kSecretPlaintext)).rc;
+    Check(rc == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, "roots: a session's key file outside every root is refused" + Code(rc));
+    std::vector<CapturedEvent> events = WithId(TakeEvents(), 2003);
+    Check(events.size() == 1 && events[0].type == EVENTLOG_WARNING_TYPE &&
+              Contains(events[0].text, L"hkdfguard_encrypt refused key file \"" + outside + L"\\a.key\": "
+                                       L"HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS (-40)") &&
+              Contains(events[0].text, L"KeyRootPaths"),
+          "audit: 2003 for a session key file outside every root, op and path");
+    // hkdfguard_open_file's own record names the roots in force too.
+    hkdfguard::LogKeyFileOutsideRoots(outside + L"\\a.key", keys);
+    events = WithId(TakeEvents(), 2003);
+    Check(events.size() == 1 && events[0].type == EVENTLOG_WARNING_TYPE &&
+              Contains(events[0].text, L"hkdfguard_open_file refused key file \"" + outside + L"\\a.key\": "
+                                       L"HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS (-40)") &&
+              Contains(events[0].text, L"Roots in force: \"" + keys + L"\""),
+          "audit: hkdfguard_open_file's 2003 names the file and the roots in force");
+
+    hkdfguard::SetTestKeyFileRootsOverride(Roots{TestKeyRoot()});
+    hkdfguard::SetTestSecurityModelOverride(std::nullopt);
+    TakeEvents();
     RemoveTree(dir);
 }
 
@@ -2573,12 +2727,17 @@ void RewrapChecks(const Fixture& f) {
               len == HKDFGUARD_WRAPPED_MAX_LEN,
           "rewrap: a size probe gets HKDFGUARD_WRAPPED_MAX_LEN");
     len = static_cast<int>(out.size());
-    (void)TakeEvents();
     const int rc = hkdfguard_rewrap_dek(kService, payload.data(), static_cast<int>(payload.size()), out.data(), &len);
     Check(rc == HKDFGUARD_OK && len == HKDFGUARD_WRAPPED_MAX_LEN, "rewrap: succeeds" + Code(rc));
     out.resize(static_cast<size_t>(len));
-    // Through the C ABI, 1016 is written at once (spec 17.6); the same
+    // The event, from this binary's copy of what hkdfguard_rewrap_dek runs
+    // (RewrapCore, then LogRewrap at once, spec 17.6): the DLL's own
+    // records go to the real log, past this binary's capture. The same
     // provider before and after is information, and names both (17.7).
+    (void)TakeEvents();
+    std::array<uint8_t, hkdfguard::kTotalLen> again{};
+    const hkdfguard::RewrapResult internal = hkdfguard::RewrapCore(kService, payload, again);
+    hkdfguard::LogRewrap(kService, internal, again, nullptr);
     const std::vector<CapturedEvent> rewrapped = WithId(TakeEvents(), 1016);
     Check(rewrapped.size() == 1 && rewrapped[0].type == EVENTLOG_INFORMATION_TYPE &&
               Contains(rewrapped[0].text, L"old_provider='Microsoft Software Key Storage Provider (provider_type 2)'") &&
@@ -2635,12 +2794,32 @@ void LowerProviderChecks(const Fixture& f) {
     Check(payload.size() == HKDFGUARD_WRAPPED_MAX_LEN &&
               payload[hkdfguard::kProviderTypeOffset] == hkdfguard::kProviderTypeSoftware,
           "lower provider: test setup: a Software KSP payload");
-    std::vector<uint8_t> dek(HKDFGUARD_DEK_LEN);
+    // This binary's copy of the library, not HkdfGuard.dll's: the policy
+    // override and the event capture are this copy's seams.
     auto unwrap = [&](const std::vector<uint8_t>& p) {
-        int dek_len = HKDFGUARD_DEK_LEN;
-        const int rc = hkdfguard_unwrap_dek(kService, p.data(), static_cast<int>(p.size()), dek.data(), &dek_len);
-        SecureZeroMemory(dek.data(), dek.size());
-        return rc;
+        try {
+            hkdfguard::SecurePages pages =
+                hkdfguard::SecurePages::Allocate(HKDFGUARD_DEK_LEN + hkdfguard::kRevealStagingBytes, false);
+            const std::span<uint8_t> memory = pages.bytes();
+            hkdfguard::Staging staging(memory.subspan(HKDFGUARD_DEK_LEN, hkdfguard::kRevealStagingBytes));
+            (void)hkdfguard::UnwrapCore(kService, p, staging,
+                                        std::span<uint8_t, HKDFGUARD_DEK_LEN>(memory.data(), HKDFGUARD_DEK_LEN));
+            return static_cast<int>(HKDFGUARD_OK);
+        } catch (const hkdfguard::HkdfGuardError& e) {
+            return static_cast<int>(e.code());
+        }
+    };
+    auto rewrap = [&](const std::vector<uint8_t>& p, std::vector<uint8_t>& out) {
+        try {
+            out.assign(hkdfguard::kTotalLen, 0);
+            const hkdfguard::RewrapResult r =
+                hkdfguard::RewrapCore(kService, p, std::span<uint8_t, hkdfguard::kTotalLen>(out.data(), out.size()));
+            hkdfguard::LogRewrap(kService, r, std::span<const uint8_t, hkdfguard::kTotalLen>(out.data(), out.size()),
+                                 nullptr);
+            return static_cast<int>(HKDFGUARD_OK);
+        } catch (const hkdfguard::HkdfGuardError& e) {
+            return static_cast<int>(e.code());
+        }
     };
 
     hkdfguard::TestResetLowerProviderWarning();
@@ -2676,9 +2855,8 @@ void LowerProviderChecks(const Fixture& f) {
               Contains(warned[0].text, L"Logged once per process"),
           "lower provider: the first such payload writes one 1017 (warning), the second none");
 
-    std::vector<uint8_t> moved(HKDFGUARD_WRAPPED_MAX_LEN);
-    int len = static_cast<int>(moved.size());
-    const int rc = hkdfguard_rewrap_dek(kService, payload.data(), static_cast<int>(payload.size()), moved.data(), &len);
+    std::vector<uint8_t> moved;
+    const int rc = rewrap(payload, moved);
     const std::vector<CapturedEvent> events = TakeEvents();
     const std::vector<CapturedEvent> across = WithId(events, 1016);
     Check(rc == HKDFGUARD_OK && moved[hkdfguard::kProviderTypeOffset] == hkdfguard::kProviderTypeTpm,
@@ -2780,10 +2958,15 @@ int wmain(int argc, wchar_t** argv) try { // NOLINT(misc-use-internal-linkage): 
     hkdfguard::SetTestEventCapture(true);
     aead::SetTestManualRefresher(true);
     aead::SetTestClock(1'000'000);
+    // Key files live under TestKeyRoot(): this binary's copy of the library
+    // is told so directly; HkdfGuard.dll, through KeyRootPaths (elevated).
+    hkdfguard::SetTestKeyFileRootsOverride(std::vector<std::wstring>{TestKeyRoot()});
+    const ScopedTestKeyRoots key_roots(IsElevated());
 
     Guarded("arguments", ArgumentChecks);
     Guarded("failing opens", FailingOpenChecks);
     Guarded("key file errors", KeyFileErrorChecks);
+    Guarded("key file roots", KeyFileRootsChecks);
     Guarded("wrapped-key arguments", WrappedArgumentChecks);
     Guarded("DEK age policy", AgePolicyChecks);
     if (IsElevated()) {

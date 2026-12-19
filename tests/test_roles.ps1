@@ -40,6 +40,7 @@ param(
 # go through ADSI (WinNT://) and file permissions through .NET's ACL API.
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "KeyRootPaths.ps1") # Set-TestKeyRootPaths, Restore-TestKeyRootPaths
 $failures = 0
 function Check($condition, $what) {
     if ($condition) {
@@ -246,6 +247,10 @@ try {
 
     # ---- Folders: binaries everyone may run, and the key folder. ----
     New-Item -ItemType Directory -Path $root, $bin, $keys | Out-Null
+    # Key files are read and written only under KeyRootPaths: the key
+    # folder, put back in the finally block. The planted file below is
+    # outside it, and still FILE_UNTRUSTED: trust is judged first.
+    Set-TestKeyRootPaths -Roots @($keys)
     Set-ProtectedAcl $root "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
     $deployers = Get-AccountSid "HkdfGuardDeployers"
     $users = Get-AccountSid "HkdfGuardUsers"
@@ -379,6 +384,7 @@ finally {
     # output (retire's warnings, say) would otherwise become a terminating
     # error and end this block early, leaving accounts behind.
     $ErrorActionPreference = "Continue"
+    Restore-TestKeyRootPaths
 
     # The KEK: by the fingerprint provision printed, or - if that was never
     # captured - by the one status reports now, so it is never left behind.

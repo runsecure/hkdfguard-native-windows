@@ -176,6 +176,13 @@ Check ($LASTEXITCODE -eq 0) "icacls /inheritance:r /grant:r prepares the key fol
 & icacls.exe $keyDir /setowner "*S-1-5-32-544" /T *>> "$Out\chain-icacls.log"
 Check ($LASTEXITCODE -eq 0) "icacls /setowner Administrators on $keyDir"
 $keyFile = Join-Path $keyDir "chain.key"
+# Key files are read and written only under KeyRootPaths (default
+# %SystemDrive%\HkdfGuardKeys): this folder. The container is thrown away
+# afterwards, so it is not put back. The ProgramData copy below is outside
+# it, and still FILE_UNTRUSTED (-39): trust is judged first.
+$rootsKey = "HKLM:\Software\Policies\HkdfGuard"
+if (-not (Test-Path $rootsKey)) { New-Item -Path $rootsKey | Out-Null }
+New-ItemProperty -Path $rootsKey -Name KeyRootPaths -PropertyType MultiString -Value @($keyDir) -Force | Out-Null
 
 # The same wrap into a folder made under C:\ProgramData with its default,
 # inherited permissions is refused up front - before the DEK is read - with

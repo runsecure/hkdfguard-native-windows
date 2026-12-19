@@ -147,7 +147,7 @@ extern "C" {
 #define HKDFGUARD_ERR_KEK_INVALID               (-19) /* an existing KEK is unusable as found: on Windows, its ACL is missing, lacks SYSTEM/Administrators, or grants an over-broad principal */
 #define HKDFGUARD_ERR_PROCESS_HARDENING_FAILED  (-20) /* hkdfguard_harden_process(_with_flags): a hardening step failed (steps already applied stay applied), or (with HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE) the process could not be closed to its own user */
 /* -21..-31 reserved */
-// ---- Key file, hkdfguard_open_file (-32..-39) ----
+// ---- Key file, hkdfguard_open_file (-32..-40) ----
 #define HKDFGUARD_ERR_FILE_NOT_FOUND            (-32) /* hkdfguard_open_file: the file (or a folder in its path) does not exist */
 #define HKDFGUARD_ERR_FILE_ACCESS_DENIED        (-33) /* hkdfguard_open_file: the calling account may not read the file */
 #define HKDFGUARD_ERR_FILE_IO                   (-34) /* hkdfguard_open_file: not a regular file, in use by a writer, or a read failed */
@@ -156,7 +156,8 @@ extern "C" {
 #define HKDFGUARD_ERR_FILE_PLAINTEXT_KEY        (-37) /* hkdfguard_open_file: file holds what looks like an unwrapped key - HKDFGUARD_DEK_LEN raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64 */
 #define HKDFGUARD_ERR_FILE_MALFORMED            (-38) /* hkdfguard_open_file: file is the right size but its contents are not a valid WrappedDekV1 payload (including an unknown version) */
 #define HKDFGUARD_ERR_FILE_UNTRUSTED            (-39) /* hkdfguard_open_file: path is, or passes through, a symbolic link, junction or other reparse point, uses an 8.3 short name, or is not on a local drive (UNC, mapped or SUBST drive, device); or is on removable or optical media; or the file or a folder above it is owned by, or lets, an untrusted account write or replace it - trusted are SYSTEM, Administrators and TrustedInstaller, plus the direct members of the deployer groups under the production security model or the calling account under the developer model (see hkdfguard_security_model); or a folder above it other than the drive root lets such an account create files or folders in it (C:\ProgramData, C:\Windows\Temp) or change its attributes, where a deployer group may only create entries; or, under the production model, the file's DACL is not protected */
-/* -40..-63 reserved for future common codes */
+#define HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS        (-40) /* hkdfguard_open_file: the key file's path is not under a folder the policy allows key files in (KeyRootPaths, HKLM\Software\Policies\HkdfGuard; default %SystemDrive%\HkdfGuardKeys): it was not opened */
+/* -41..-63 reserved for future common codes */
 // ---- Windows-specific (-64..-79) ----
 #define HKDFGUARD_ERR_WIN_GROUP_INVALID         (-64) /* refines HKDFGUARD_ERR_POLICY_INVALID: a KeyUseGroups policy entry is unresolvable, not a group, not host-local, or over-broad */
 // ---- Linux-specific (-80..-95): none defined yet ----
@@ -617,6 +618,17 @@ HKDFGUARD_API int hkdfguard_key_file_principal_trusted(
  *           see docs/admin-guide.md, "Where to keep key files").
  *           Read access for other accounts is never a reason to refuse:
  *           the file is ciphertext.
+ *           And it must be beneath a folder the machine policy allows key
+ *           files in: HKLM\Software\Policies\HkdfGuard\KeyRootPaths, a
+ *           REG_MULTI_SZ of folders, by default %SystemDrive%\HkdfGuardKeys
+ *           alone (Linux: key_files.roots). Compared folder by folder,
+ *           case-insensitively, as written; a root itself is not a key file.
+ *           HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS otherwise, decided before the
+ *           file is opened, after the folder checks above (a folder others
+ *           could change is still HKDFGUARD_ERR_FILE_UNTRUSTED) and the
+ *           missing-file check (HKDFGUARD_ERR_FILE_NOT_FOUND); audited as
+ *           event 2003. An invalid KeyRootPaths is
+ *           HKDFGUARD_ERR_POLICY_INVALID.
  * out     - caller-owned output buffer. May be NULL only if *out_len is
  *           0, to probe the required size.
  * out_len - in: capacity of out, in bytes (must be >= HKDFGUARD_WRAPPED_MAX_LEN;

@@ -234,6 +234,20 @@ Keep key files in a folder of their own prepared with `icacls /inheritance:r` - 
 `C:\HkdfGuardKeys\<app>\`, with deployers granted Modify and applications Read;
 [docs/admin-guide.md](docs/admin-guide.md#where-to-keep-key-files) gives the exact commands.
 
+**Key file roots.** On top of those checks, never instead of them, a key file is read only
+beneath a folder `HKLM\Software\Policies\HkdfGuard\KeyRootPaths` (`REG_MULTI_SZ`) lists -
+by default just `HkdfGuardKeys` at the root of the system drive (`C:\HkdfGuardKeys`).
+Listing roots replaces the default; they are compared folder by folder (`C:\Keys` doesn't
+allow `C:\Keys-old`), without regard to case and as written, never resolved, and a root
+itself is not a key file. A key file elsewhere fails with
+`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS` (-40) without being opened, and event 2003 records it;
+a folder someone else could change is still `HKDFGUARD_ERR_FILE_UNTRUSTED` first, and a
+missing file `HKDFGUARD_ERR_FILE_NOT_FOUND`. An empty list, a relative, UNC or device
+path, a drive root, a `.` or `..` component, a duplicate or more than 64 roots makes every
+key-file read fail with `HKDFGUARD_ERR_POLICY_INVALID`. `wrap` and `rewrap` refuse to
+write a key file outside the roots too. The counterpart of the Linux build's
+`key_files.roots`; see [docs/admin-guide.md](docs/admin-guide.md#keyrootpaths).
+
 It checks the file's size before reading anything, and fails with
 `HKDFGUARD_ERR_FILE_PLAINTEXT_KEY` for a file of exactly 32 bytes (the size of an
 *unwrapped* DEK, so probably a plaintext key written to disk - treat it as exposed; its
@@ -1082,6 +1096,13 @@ creates a machine-wide KEK (`NCRYPT_MACHINE_KEY_FLAG`) the first time a given se
 name is used, and that creation step fails outright without elevation - see "Deployment
 model" above.
 
+The suites keep their key files under `%TEMP%`, outside the default key file root. An
+elevated run pins `KeyRootPaths` to its own folders and puts back what was there
+(`tests/test_support.h`, `tests/KeyRootPaths.ps1`). An unelevated run can't set machine
+policy: the checks that read key files through `HkdfGuard.dll` or `hkdfguard.exe` fail with
+-40 unless `KeyRootPaths` already lists your temp folder by its long name, the way such a
+run already relies on `SecurityModel` being `1`.
+
 This produces `build/HkdfGuard.dll` (+ its `.lib` import library),
 `build/tools/hkdfguard.exe` and the example program
 `build/examples/example_encrypt_decrypt.exe`, and registers these tests with `ctest`,
@@ -1319,7 +1340,7 @@ including the impersonated client when a service acts on someone's behalf.
 | 1005 | Warning | `hkdfguard_open_file` read a key file under the developer security model, which trusts the caller's own key files. Once per process. Not expected on a production machine. |
 | 2000 | Warning | `KEK_ACCESS_DENIED` on any call: use of a KEK by an unauthorized account, or provisioning without elevation. |
 | 2002 | Error | `KEK_INVALID`: an existing KEK under the service name has an ACL this library would never create. Investigate it. |
-| 2003 | Warning | `PAYLOAD_AUTH_FAILED`, `KEK_FINGERPRINT_MISMATCH`, `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED` or `PAYLOAD_VERSION_REFUSED` on unwrap: a tampered, corrupted, misdirected or unknown-version payload, or one of the payload version this host doesn't use. |
+| 2003 | Warning | `PAYLOAD_AUTH_FAILED`, `KEK_FINGERPRINT_MISMATCH`, `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED` or `PAYLOAD_VERSION_REFUSED` on unwrap: a tampered, corrupted, misdirected or unknown-version payload, or one of the payload version this host doesn't use. Also `FILE_OUTSIDE_ROOTS` from `hkdfguard_open_file` or a session (the file and, for `hkdfguard_open_file`, the roots in force), and `FILE_UNTRUSTED` or `FILE_MALFORMED` from a session. |
 | 2004 | Error | `POLICY_INVALID` or `WIN_GROUP_INVALID`: the registry policy is misconfigured, so calls fail closed. |
 | 2005 | Error | `PROVIDER_ERROR`, `CRYPTO_ERROR` or `INTERNAL_ERROR`: the key storage provider or crypto layer failed. |
 | 2006 | Error | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so possibly a plaintext key on disk. Names the file; none of its contents are logged or returned. Investigate it. |

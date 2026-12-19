@@ -9,7 +9,7 @@
 #include "hkdf_errors.h"
 #include "event_log.h"   // LogDeveloperModeKeyFile
 #include "key_acl.h"     // ResolveDeployerPrincipals
-#include "policy.h"      // LoadSecurityModel, LoadDeployerGroupsPolicy
+#include "policy.h"      // LoadSecurityModel, LoadDeployerGroupsPolicy, LoadKeyFileRootsPolicy
 #include "wire_format.h" // ParseWrappedDek, kTotalLen
 
 #include "secure_buffer.h" // SecureBuffer - holds a small file's bytes while they're inspected
@@ -701,6 +701,30 @@ namespace hkdfguard {
         RequireFixedMedia(chain);
     }
 
+    std::optional<std::wstring> KeyFileOutsideRoots(const hkdfguard_nofollow::FolderChain &chain) {
+        const std::optional<std::vector<std::wstring>> roots = LoadKeyFileRootsPolicy();
+        if (!roots.has_value()) {
+            throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID,
+                                 "KeyRootPaths is not a valid list of key file folders");
+        }
+        // Folder by folder: every folder the walk opened, from the drive
+        // root down to the file's own, is a whole path, so "C:\keys" never
+        // matches "C:\keys-old". The file itself is not among them, so a
+        // root is never a key file.
+        for (const std::wstring &folder : chain.paths) {
+            for (const std::wstring &root : *roots) {
+                if (CompareStringOrdinal(folder.c_str(), -1, root.c_str(), -1, TRUE) == CSTR_EQUAL) {
+                    return std::nullopt;
+                }
+            }
+        }
+        std::wstring text;
+        for (const std::wstring &root : *roots) {
+            text += (text.empty() ? L"" : L"; ") + root;
+        }
+        return text;
+    }
+
     bool IsTrustedPrincipal(PSID sid, TrustScope scope) {
         return TrustedPrincipals(scope).MayOwn(sid);
     }
@@ -900,6 +924,31 @@ namespace hkdfguard {
 
         // Removable and optical media are refused, before the file is opened.
         RequireFixedMedia(chain);
+
+        // Only under a folder the policy allows key files in (KeyRootPaths;
+        // the counterpart of Linux's key_files.roots). Decided on the walked
+        // chain - no folder in it a link, the deepest just checked against
+        // Windows' own name for it - and before the file is opened, so
+        // nothing outside the roots is opened, not even to see what it is.
+        // An allow list on top of the trust checks, never instead of them:
+        // a folder someone else could change is FILE_UNTRUSTED wherever it
+        // is, so a root listed by mistake admits nothing untrusted. And a
+        // missing file is missing, wherever it would have been - asked of
+        // the file system's attributes, which opens nothing of the file's.
+        if (KeyFileOutsideRoots(chain).has_value()) {
+            const TrustedPrincipals outside_trust;
+            CheckFolderChain(chain, outside_trust);
+            WIN32_FILE_ATTRIBUTE_DATA attributes{};
+            const std::wstring query = L"\\\\?\\" + expected;
+            if (!GetFileAttributesExW(query.c_str(), GetFileExInfoStandard, &attributes)) {
+                const DWORD error = GetLastError();
+                if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+                    throw HkdfGuardError(HKDFGUARD_ERR_FILE_NOT_FOUND, "opening the file failed");
+                }
+            }
+            throw HkdfGuardError(HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS,
+                                 "the file is not under a folder the policy allows key files in (KeyRootPaths)");
+        }
 
         // The file itself, relative to its folder. FILE_SHARE_READ only:
         // while this handle is open nobody can write the file, and if a

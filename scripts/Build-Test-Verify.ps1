@@ -231,6 +231,12 @@ if ($appliedSddl -notmatch '^O:BAD:P' -or $appliedAceSids.Count -eq 0 -or
     throw "the verification key folder $verifyDir didn't get the intended permissions: wanted '$verifySddl', got '$appliedSddl'"
 }
 $keyFile = Join-Path $verifyDir "verify.key"
+# Key files are read and written only under KeyRootPaths (default
+# %SystemDrive%\HkdfGuardKeys): this folder, for as long as the
+# verification runs, then put back - also if the script stops on an error.
+. (Join-Path $RepoRoot "tests\KeyRootPaths.ps1")
+Set-TestKeyRootPaths -Roots @($verifyDir)
+trap { Restore-TestKeyRootPaths; break }
 # Alphanumeric only - hkdfguard.exe's ValidateServiceCharset
 # rejects anything else (including hyphens) in --service-name.
 $serviceName = "hkdfguardverifyscript"
@@ -389,6 +395,8 @@ public static class HkdfGuardNative {
 
 [Array]::Clear($dekBytes, 0, $dekBytes.Length)
 $dekBase64 = $null
+
+Restore-TestKeyRootPaths
 
 # ---- Cleanup --------------------------------------------------------------
 if (-not $NoCleanup) {

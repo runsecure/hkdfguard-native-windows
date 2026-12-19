@@ -78,10 +78,17 @@ namespace hkdfguard {
     // unwrapped DEK - 32 raw bytes, optionally followed by one line ending
     // (LF or CRLF), or its hex or base64
     // (HKDFGUARD_ERR_FILE_PLAINTEXT_KEY): possibly a plaintext key on disk.
-    // The only event that call writes - its other failures concern no KEK
-    // and are reported to the caller alone. The path is logged so an
+    // One of two events that call writes - its other failures concern no
+    // KEK and are reported to the caller alone. The path is logged so an
     // administrator can find the file; none of its contents are logged.
     void LogPlaintextKeyFile(const std::wstring &path) noexcept;
+
+    // hkdfguard_open_file refused `path` as outside every key file root
+    // (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS): 2003, warning, naming the path
+    // and the roots in force (`roots`, as KeyFileOutsideRoots gives them),
+    // so an administrator can tell a misplaced file from a misconfigured
+    // KeyRootPaths. The file was not opened.
+    void LogKeyFileOutsideRoots(const std::wstring &path, const std::wstring &roots) noexcept;
 
     // This process has just made its (`calls` + 1)th setup call
     // (hkdfguard_create_kek / hkdfguard_kek_exists), each held to at least
@@ -178,8 +185,9 @@ namespace hkdfguard {
 
     // A session's key file was refused, at open (op Encrypt or Decrypt) or
     // by a refresh (SessionRefresh): 2006 for HKDFGUARD_ERR_FILE_PLAINTEXT_KEY,
-    // as hkdfguard_open_file writes it; 2003 for FILE_UNTRUSTED and
-    // FILE_MALFORMED (spec section 10). Other codes write nothing here.
+    // as hkdfguard_open_file writes it; 2003 for FILE_UNTRUSTED,
+    // FILE_OUTSIDE_ROOTS and FILE_MALFORMED (spec section 10). Other codes
+    // write nothing here.
     void LogSessionKeyFileRefused(AuditOp op, const std::wstring &keyFile, int32_t code) noexcept;
 
     // A session could not get the memory protection policy requires

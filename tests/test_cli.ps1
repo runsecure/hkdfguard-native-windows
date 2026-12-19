@@ -29,6 +29,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "KeyRootPaths.ps1") # Set-TestKeyRootPaths, Restore-TestKeyRootPaths
 $failures = 0
 function Check($condition, $what) {
     if ($condition) {
@@ -172,6 +173,11 @@ try {
         try { $priorClassical = (Get-ItemProperty -Path $policyKey -Name ClassicalMode -ErrorAction Stop).ClassicalMode } catch { $priorClassical = $null }
         $pinnedClassical = $true
         Set-ItemProperty -Path $policyKey -Name ClassicalMode -Type DWord -Value 1
+        # Key files are read, and written, only under KeyRootPaths: this
+        # run's own folder, put back in the finally block.
+        Set-TestKeyRootPaths -Roots @($workDir)
+    } else {
+        Write-KeyRootPathsNote -Folder $workDir
     }
     $developerModel = $pinnedModel -or ($priorModel -eq 1)
 
@@ -404,6 +410,33 @@ try {
             "--group", $broad) -StdIn $validB64
         Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "over-broad")) "wrap refuses the over-broad --group `"$broad`""
         Check (-not (Test-Path $broadKeyFile)) "wrap with over-broad --group `"$broad`" does not create the key file"
+    }
+
+    # ---- 7b2. wrap: a key file outside every KeyRootPaths folder is ----
+    #           refused after the folder checks and before any DEK is read
+    #           or provider reached (FILE_OUTSIDE_ROOTS, as Linux's
+    #           key_files.roots). A sibling sharing the run folder's name as
+    #           a prefix is outside: roots are compared folder by folder.
+    if ($isAdminRun) {
+        $outsideDir = $workDir + "-outside"
+        New-Item -ItemType Directory -Force -Path $outsideDir | Out-Null
+        try {
+            $outsideKey = Join-Path $outsideDir "k.key"
+            $r = Invoke-Cli @("wrap", "--key-file-path", $outsideKey, "--service-name", "svc", "--dek-stdin") -StdIn $validB64
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, -40") -and
+                   ($r.StdErr -match "KeyRootPaths") -and ($r.StdErr -match [regex]::Escape($workDir)) -and
+                   ($r.StdErr -match "Nothing was written")) "wrap refuses a key file outside every KeyRootPaths folder, naming the roots"
+            Check (-not (Test-Path $outsideKey)) "wrap outside every KeyRootPaths folder writes nothing"
+            # A file there (a payload's length, contents never looked at):
+            # the library won't open it, so rewrap stops at the read.
+            [System.IO.File]::WriteAllBytes($outsideKey, (New-Object byte[] 140))
+            $r = Invoke-Cli @("rewrap", "--key-file-path", $outsideKey, "--service-name", "svc")
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS")) "rewrap refuses a key file outside every KeyRootPaths folder (FILE_OUTSIDE_ROOTS)"
+        } finally {
+            Remove-Item -LiteralPath $outsideDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Write-Host "[SKIP] wrap outside KeyRootPaths: not elevated, so the run can't pin KeyRootPaths"
     }
 
     # ---- 7c. wrap: a --group outside this host is refused, as for the ----
@@ -1422,6 +1455,7 @@ try {
     }
 }
 finally {
+    Restore-TestKeyRootPaths
     if ($pinnedModel) {
         if ($null -eq $priorModel) {
             Remove-ItemProperty -Path $policyKey -Name SecurityModel -ErrorAction SilentlyContinue

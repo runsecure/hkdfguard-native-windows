@@ -467,9 +467,11 @@ extern "C" HKDFGUARD_API int hkdfguard_open_file(
     };
 
     // Mostly not audited: the event log records failures against a
-    // service's KEK, and a file read involves neither. The one exception is
+    // service's KEK, and a file read involves neither. The exceptions are
     // a file that looks like an unwrapped DEK (HKDFGUARD_ERR_FILE_PLAINTEXT_KEY) - a possible key
-    // exposure an administrator needs to hear about, logged below.
+    // exposure an administrator needs to hear about - and a file outside
+    // every key file root (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, 2003, as on
+    // Linux), logged below.
     try {
         // Check order matches the Linux build: capacity, then the path (null, empty,
         // too long or not UTF-8), then the buffer - all before anything is
@@ -508,6 +510,21 @@ extern "C" HKDFGUARD_API int hkdfguard_open_file(
                     loggable = L"(unprintable path)";
                 }
                 LogPlaintextKeyFile(loggable);
+            } catch (...) {
+            }
+        } else if (code == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) {
+            try {
+                std::wstring loggable;
+                try {
+                    loggable = KeyFilePathToWide(path);
+                } catch (const HkdfGuardError &) {
+                    loggable = L"(unprintable path)";
+                }
+                std::wstring roots;
+                for (const std::wstring &root : LoadKeyFileRootsPolicy().value_or(std::vector<std::wstring>{})) {
+                    roots += (roots.empty() ? L"" : L"; ") + root;
+                }
+                LogKeyFileOutsideRoots(loggable, roots);
             } catch (...) {
             }
         }

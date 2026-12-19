@@ -916,6 +916,10 @@ int RunTests() {
     if (g_elevated && !classical_mode.active()) {
         std::printf("[WARN] could not pin ClassicalMode to 1 for this run\n");
     }
+    // Key files live under TestKeyRoot(): this binary's copy of the library
+    // is told so directly; HkdfGuard.dll, through KeyRootPaths (elevated).
+    hkdfguard::SetTestKeyFileRootsOverride(std::vector<std::wstring>{TestKeyRoot()});
+    const ScopedTestKeyRoots key_roots(g_elevated);
 
     // ---- -2. The AuditUnwrapSuccess switch: only an explicit REG_DWORD 0 ----
     //           turns the unwrap-success event off; absent, non-zero, wrong
@@ -3396,6 +3400,10 @@ int RunTests() {
                                SetProtectedDacl(folder, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)") &&
                                SetOwner(folder, admins);
         Check(folder_ok, "test setup: an administrator-owned key folder under C:\\");
+        // A key file root too (KeyRootPaths), as a deployment's would be;
+        // the run's own pin comes back when this section ends.
+        ScopedMachinePolicyMultiSz folder_root(L"KeyRootPaths", std::vector<std::wstring>{TestKeyRoot(), folder});
+        Check(folder_root.active(), "test setup: allow key files in that folder (KeyRootPaths)");
         const std::wstring admin_file = folder + L"\\deployed.key";
         const std::wstring own_file = folder + L"\\own.key";
         const std::wstring inherited_file = folder + L"\\inherited.key";
@@ -4067,7 +4075,7 @@ int RunTests() {
                 HKDFGUARD_ERR_KEK_INVALID, HKDFGUARD_ERR_PROCESS_HARDENING_FAILED, HKDFGUARD_ERR_FILE_NOT_FOUND,
                 HKDFGUARD_ERR_FILE_ACCESS_DENIED, HKDFGUARD_ERR_FILE_IO, HKDFGUARD_ERR_FILE_TOO_SHORT,
                 HKDFGUARD_ERR_FILE_TOO_LONG, HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, HKDFGUARD_ERR_FILE_MALFORMED,
-                HKDFGUARD_ERR_FILE_UNTRUSTED, HKDFGUARD_ERR_WIN_GROUP_INVALID};
+                HKDFGUARD_ERR_FILE_UNTRUSTED, HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, HKDFGUARD_ERR_WIN_GROUP_INVALID};
             return std::ranges::any_of(kCodes, [code](int32_t c) { return c == code; });
         };
         static constexpr uint8_t kCanary = 0xA5;

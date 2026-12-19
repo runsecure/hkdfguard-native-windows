@@ -336,6 +336,8 @@ inline void Setup(const char* tag) {
     w.dir = std::wstring((long_len > 0 && long_len <= MAX_PATH) ? temp_long : temp) + L"hkdfguard-fuzz-" + Widen(tag) + L"-" +
             std::to_wstring(GetCurrentProcessId());
     CreateDirectoryW(w.dir.c_str(), nullptr);
+    // Key files are read only beneath a KeyRootPaths folder: this one.
+    hkdfguard::SetTestKeyFileRootsOverride(std::vector<std::wstring>{w.dir});
     if (!SetDacl(w.dir, L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + w.me + L")")) {
         Fail("harness: could not protect %ls", w.dir.c_str());
     }

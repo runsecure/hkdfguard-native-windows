@@ -31,6 +31,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "KeyRootPaths.ps1") # Set-TestKeyRootPaths, Restore-TestKeyRootPaths
 $failures = 0
 function Check([bool]$Condition, [string]$What) {
     if ($Condition) { Write-Host "[PASS] $What" } else { Write-Host "[FAIL] $What"; $script:failures++ }
@@ -88,6 +89,11 @@ $principal = New-Object System.Security.Principal.WindowsPrincipal([System.Secur
 $elevated = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 
 try {
+    # Key files are read and written only under KeyRootPaths: this run's
+    # folder (and, below, the host checks' key folder), put back in the
+    # finally block. Unelevated, the machine's own setting applies.
+    if ($elevated) { Set-TestKeyRootPaths -Roots @($workDir) } else { Write-KeyRootPathsNote -Folder $workDir }
+
     # ===================== Part 1: any privilege level =====================
 
     # ---- Usage. ----
@@ -273,6 +279,8 @@ try {
         & icacls.exe $testRoot /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
         New-Item -ItemType Directory -Path (Join-Path $deliveryDir "state") -Force | Out-Null
         New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
+        # The key folder too, for the host checks.
+        Set-TestKeyRootPaths -Roots @($workDir, $keyDir)
         & icacls.exe $testRoot /setowner "*S-1-5-32-544" /T | Out-Null
         Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $deliveryDir
 
@@ -361,6 +369,7 @@ try {
         Remove-Item -Recurse -Force $testRoot -ErrorAction SilentlyContinue
     }
 } finally {
+    Restore-TestKeyRootPaths
     Remove-Item -Recurse -Force $workDir -ErrorAction SilentlyContinue
 }
 

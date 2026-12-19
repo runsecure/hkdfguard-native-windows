@@ -154,6 +154,35 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
       after the rename and 1017.
   - Not tested: the 2005 path in the CLI. Forcing a failed rename isn't practical, so the
     record's text is tested directly.
+  - The 1016 and lower-provider checks call this binary's own `RewrapCore`, `LogRewrap`
+    and `UnwrapCore`, not `HkdfGuard.dll`'s: the DLL's events bypass the capture seam and
+    it ignores the policy override.
+
+**Linux alignment (2026-12-18), against `hkdfguard-native-linux` `develop` at `b3f5cfc`
+(was `c618b38`):**
+- `docs/specs/aead-sessions-v1.md` copied from Linux (blob `da0d581`): §10 now names
+  `FILE_OUTSIDE_ROOTS`. `dek-delivery-v1.md` and the vectors were already identical.
+- **Key file roots** (Linux #74, `key_files.roots`), as the registry value
+  `HKLM\Software\Policies\HkdfGuard\KeyRootPaths` (`REG_MULTI_SZ`):
+  - Owner decision: enforced by default, as on Linux. Absent means
+    `%SystemDrive%\HkdfGuardKeys` alone. Key files anywhere else need `KeyRootPaths`
+    before upgrading. The installer doesn't create the default root (its ACL depends on
+    the deployer groups); Linux's packages create theirs.
+  - `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS (-40)`; reserved range now -41..-63.
+  - `KeyFileOutsideRoots` (`src/key_file.cpp`) on the walked chain, before the file is
+    opened; folder trust first, then a missing file, as Linux orders them. Audited as
+    2003 by `hkdfguard_open_file` (with the roots) and sessions. `wrap` and `rewrap`
+    refuse after the folder checks, with Linux's message.
+  - Tests: `test_aead_sessions` "key file roots" (the rule, the read, the audit);
+    `test_cli.ps1` 7b2. Elevated runs pin `KeyRootPaths` and put it back
+    (`tests/test_support.h`, `tests/KeyRootPaths.ps1`); unelevated runs need it set on
+    the machine.
+  - Spec: `aead-sessions-v1-windows.md` §6.5.
+- **Fuzz cache poisoning** (Linux code scanning alert #39): `.github/workflows/fuzz.yml`
+  drops the `ref` input, checks out `main` on a schedule and `github.sha` otherwise, and
+  keeps `trusted` and `untrusted` corpora apart. Relies on `main` taking only reviewed
+  pull requests.
+- Not ported, Linux-only: `flock` `LOCK_UN`, Miri annotations, PKCS#11.
 
 ---
 

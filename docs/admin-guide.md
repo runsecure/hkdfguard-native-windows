@@ -356,8 +356,17 @@ What this rules out:
   create entries in it, or rename the folder away and put their own in its place.
 - Any folder that inherited create rights from one of those.
 
-**Recommended location: a folder of its own directly under the drive root, with inherited
-permissions removed**, for example `C:\HkdfGuardKeys\<app>\`. From an elevated prompt:
+**Only under a key file root.** The library reads key files only beneath a folder the
+[`KeyRootPaths`](#keyrootpaths) setting lists - by default just `HkdfGuardKeys` at the
+root of the system drive (`C:\HkdfGuardKeys`) - and `wrap` and `rewrap` won't write one
+anywhere else. A key file elsewhere is refused with `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`
+(-40) without being opened. The roots are an allow list **on top of** the rules above, not
+instead of them: a folder someone else could change is refused as -39 wherever it is.
+
+**Recommended location: a folder per application under `C:\HkdfGuardKeys`, with inherited
+permissions removed**, for example `C:\HkdfGuardKeys\<app>\`. The installer does not create
+`C:\HkdfGuardKeys`: its permissions depend on who your deployers are. From an elevated
+prompt:
 
 ```powershell
 # Create the folders. As an elevated administrator, they are owned by Administrators.
@@ -655,7 +664,7 @@ Delivery\state\<service>.state, .lock   replay state and lock
 ## Machine policy settings
 
 All settings are values under `HKLM\Software\Policies\HkdfGuard`. Set them with Group
-Policy, Intune or SCCM, or with `reg add` for testing. The seven below are read on every
+Policy, Intune or SCCM, or with `reg add` for testing. The eight below are read on every
 call, so a change takes effect without a restart. The seven `Session*` values for encrypt
 and decrypt are described in [Encrypt and decrypt sessions](#encrypt-and-decrypt-sessions).
 
@@ -780,6 +789,44 @@ use access on KEKs created while it is listed, since deployers wrap.
 
 ```powershell
 reg add HKLM\Software\Policies\HkdfGuard /v DeployerGroups /t REG_MULTI_SZ /d "Deploy_1234" /f
+```
+
+### KeyRootPaths
+
+`REG_MULTI_SZ`. The folders key files may be in. The library reads a key file only if one
+of these folders is in its path - the file's own folder or any folder above it - and
+`wrap` and `rewrap` refuse to write one anywhere else, after the folder checks and before
+the DEK is read. A key file outside every root gets `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`
+(-40). It is never opened, not even to see what it is, and event 2003 records the refusal
+with the path and the roots in force. The counterpart of the Linux build's
+`key_files.roots`.
+
+- **Default.** Without the value, `HkdfGuardKeys` at the root of the system drive
+  (`C:\HkdfGuardKeys`), the location [Where to keep key files](#where-to-keep-key-files)
+  recommends. The installer doesn't create it.
+- **Listing roots replaces the default.** To keep it, list it too.
+- **Any depth.** `C:\HkdfGuardKeys` allows `C:\HkdfGuardKeys\orders\dek.key`. A root itself
+  is not a key file.
+- **Compared folder by folder**, without regard to case, not as text: `C:\Keys` does not
+  allow `C:\Keys-old\a.key`.
+- **Compared as written, never resolved.** Name each folder by its long name on a local
+  drive (`C:\Program Files\...`, not `C:\PROGRA~1\...`, and not a mapped or SUBST drive).
+  The library already refuses key-file paths that pass through a link, a short name or a
+  SUBST drive, so a root spelled any other way would match nothing.
+- **Invalid values.** An empty list, a relative path, a UNC, `\\?\` or device path, a drive
+  root (`D:\`), a path with an empty, `.` or `..` component or any of `<>:"|?*`, the same
+  folder twice, more than 64 roots, or a value that isn't a `REG_MULTI_SZ` make every
+  key-file read and every `wrap` fail with `POLICY_INVALID` (-9). An allow list
+  that allows nothing, or everything, is almost certainly a mistake.
+
+A session re-reads its key file at every refresh with the setting as it is then, so a key
+file whose folder is removed from the roots fails each refresh, and after
+`SessionMaxRefreshFailures` its session is suspended, as for any key file that stops
+passing its checks.
+
+```powershell
+# Allow key files under D:\AppKeys as well as the default.
+reg add HKLM\Software\Policies\HkdfGuard /v KeyRootPaths /t REG_MULTI_SZ /d "C:\HkdfGuardKeys\0D:\AppKeys" /f
 ```
 
 ### AuditUnwrapSuccess
@@ -1011,7 +1058,7 @@ User field is the calling account.
 | 1005 | Warning | A process read a key file under the **developer** security model, which trusts the caller's own key files. Logged once per process. **Investigate** on any production machine and remove `SecurityModel`. |
 | 2000 | Warning | Access denied: an unauthorized account used a KEK, or provisioning ran without elevation. |
 | 2002 | Error | An existing KEK has an access list this library would never create. **Investigate.** |
-| 2003 | Warning | Unwrap rejected a tampered, corrupted or misdirected payload, or one of the payload version this machine doesn't use. |
+| 2003 | Warning | Unwrap rejected a tampered, corrupted or misdirected payload, or one of the payload version this machine doesn't use. Also: a key file was refused as outside every [`KeyRootPaths`](#keyrootpaths) folder (`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`, naming the file and the roots), or by a session as untrusted or malformed. |
 | 2004 | Error | Policy is misconfigured (`KeyStoragePolicy`, `ClassicalMode`, `SecurityModel`, `KeyUseGroups` or a `Session*` value), so calls fail. |
 | 2005 | Error | The key store or cryptography layer failed. Also: a session's keys couldn't be locked into RAM (raise the working set - see [Locked memory and the working set](#locked-memory-and-the-working-set)), or `SessionUseVbsEnclave` is `1`. |
 | 2006 | Error | An application asked the library to read a key file that looks like an *unwrapped* key (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so it may be a plaintext key on disk. The event names the file; none of its contents are logged. **Investigate**, remove the file and re-mint that DEK. |
@@ -1052,6 +1099,12 @@ alerts.
 
 Install the newer MSI the same way as the first install. It removes the previous version
 first. Existing KEKs, groups and policy settings aren't affected.
+
+**Key files must be under a key file root.** Builds from this release on read key files
+only beneath a [`KeyRootPaths`](#keyrootpaths) folder, by default `C:\HkdfGuardKeys`. Before
+upgrading a machine whose key files are anywhere else, set `KeyRootPaths` to list their
+folders, or move them: otherwise every read fails with `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`
+(-40) and event 2003.
 
 **0.9.4 changes the wrapped-key format.** Payloads now record when their DEK was created,
 and grow from 132 to 140 bytes. Key files written by earlier builds fail with
@@ -1121,6 +1174,7 @@ produce them:
 
 | Code | Meaning | What to do |
 |---|---|---|
+| -40 `FILE_OUTSIDE_ROOTS` | The key file is not under a folder [`KeyRootPaths`](#keyrootpaths) lists (by default only `C:\HkdfGuardKeys`). It was not opened. Event 2003 names the file and the roots in force. | Move the file under one of those folders (wrap it again there), or add its folder to `KeyRootPaths`. Check the root is spelled as Windows names the folder: its long name, on the drive the file is on. |
 | -39 `FILE_UNTRUSTED` | The key file's path is a link, passes through a junction or SUBST drive, uses an 8.3 short name (`PROGRA~1`), is on a network or deduplicated volume, or is a cloud placeholder. Or the file or a folder above it is owned by, or can be changed, deleted or renamed by, an account other than SYSTEM, Administrators, TrustedInstaller or the application's own. Or a folder above it, other than the drive root, lets such an account create files or folders in it - every folder under `C:\ProgramData` or `C:\Windows\Temp`, and a folder under `C:\` with its default permissions. | Configure the application with the full long path (if it comes from `%TEMP%` or another environment variable, expand it first), or move the file to a plain local folder. For an ownership or permissions refusal, move the file to a folder prepared with `icacls /inheritance:r` (or prepare its folder that way) and re-run `wrap` elevated. See [Where to keep key files](#where-to-keep-key-files). |
 | -38 `FILE_MALFORMED` | The file is 140 bytes but does not hold a valid wrapped key (corrupted, edited, or not a key file at all). | Re-run `wrap` to rewrite the file. |
 | -37 `FILE_PLAINTEXT_KEY` | The file is 32 raw bytes, optionally followed by one line ending (LF or CRLF), or 32 bytes as hex or base64: probably an unwrapped key on disk. Event 2006 names it. | Treat the key as exposed. Find out how the file was written, remove it, and re-mint the DEK. |

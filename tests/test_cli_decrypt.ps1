@@ -39,6 +39,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "KeyRootPaths.ps1") # Set-TestKeyRootPaths, Restore-TestKeyRootPaths
 $failures = 0
 function Check([bool]$Condition, [string]$What) {
     if ($Condition) { Write-Host "[PASS] $What" } else { Write-Host "[FAIL] $What"; $script:failures++ }
@@ -154,6 +155,8 @@ function Invoke-ElevatedChecks {
     # test_cli.ps1). The software key store: fast, and on every machine.
     Set-ItemProperty -Path $policyKey -Name SecurityModel -Type DWord -Value 1
     Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value 2
+    # Key files are read only under KeyRootPaths: this run's folder.
+    Set-TestKeyRootPaths -Roots @($workDir)
     $start = Get-Date
 
     $r = Invoke-Cli @("provision", "-sn", $service)
@@ -586,6 +589,7 @@ finally {
             & $CliExePath retire -sn $service -fp $Matches[1] 2>&1 | Out-Null
         }
     }
+    Restore-TestKeyRootPaths
     if ($script:pinned) {
         foreach ($name in $policyNames) {
             if ($null -eq $saved[$name]) {

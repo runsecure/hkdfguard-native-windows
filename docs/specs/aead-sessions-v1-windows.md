@@ -245,6 +245,36 @@ The registry and its keep threshold (2^16) are as spec §8 describes.
 
 *Status:* implemented (remediation AEAD-3, §10).
 
+### 6.5 Key file roots (spec §10)
+
+The canonical specification audits `FILE_OUTSIDE_ROOTS` (spec §10) and leaves where the
+roots come from to each platform. On Windows:
+
+- **Setting:** `HKLM\Software\Policies\HkdfGuard\KeyRootPaths`, `REG_MULTI_SZ`, 1 to 64
+  folders. Absent (or with no policy key): `%SystemDrive%\HkdfGuardKeys`, the system drive
+  taken from the Windows folder. Listing roots replaces the default.
+- **Valid entries:** `<letter>:\<folder>[\...]`, trimmed, `/` read as `\`, trailing
+  separators dropped. Refused, making the whole policy invalid (`POLICY_INVALID`): a
+  relative, UNC, `\\?\` or device path, a drive root, an empty, `.` or `..` component,
+  any of `<>:"|?*` or a control character, a case-insensitive duplicate, an empty list,
+  more than 64 entries, a value of another type or an unreadable policy key.
+- **The check:** `KeyFileOutsideRoots` in `src/key_file.cpp`, on the walked folder chain
+  (no folder a reparse point, the deepest checked against Windows' long name for it),
+  before the file is opened. A file is inside when a root equals, case-insensitively, one
+  of the chain's folders: its own or one above it. For a file outside every root, the
+  folder trust check comes first (`FILE_UNTRUSTED`), then a missing file is
+  `FILE_NOT_FOUND`; otherwise `FILE_OUTSIDE_ROOTS` (-40).
+- **Where it applies:** `hkdfguard_open_file`, sessions at open and at every refresh (with
+  the policy as it is then), and `hkdfguard.exe wrap` and `rewrap`, which refuse to write
+  outside the roots after the folder checks and before any DEK is read or provider
+  reached.
+- **Audit:** 2003, Warning, from `hkdfguard_open_file` (naming the file and the roots in
+  force) and from a session (`op`, the file), §9.
+- **Test seam:** `SetTestKeyFileRootsOverride`, used unvalidated, so a test may allow a
+  whole drive.
+
+*Status:* implemented (alignment with Linux `b3f5cfc`, §10).
+
 ---
 
 ## 7. Providers: "lower provider" (spec §17.7)
@@ -345,6 +375,9 @@ In order:
   the key file is replaced, and 2005 naming the key file when it isn't (§8).
 - **1017, lower-provider payload** (Windows only): Warning, with `service`. Written once per
   process (§7).
+- **2003, key file refused:** `FILE_OUTSIDE_ROOTS` from `hkdfguard_open_file` (the file
+  and the roots in force) or a session; `FILE_UNTRUSTED` and `FILE_MALFORMED` from a
+  session (§6.5).
 - **2014, age limit:** Warning, with `service`, `key_file` or `payload_sha256`,
   `dek_created_at`, `limit` (`encrypt` or `max`), and `future=true` for a future-dated
   payload.
@@ -363,6 +396,7 @@ In order:
 | §17.6 | Mode rule | Done: the Windows equivalent in §8 item 8, with the exact-shape check | CLI-5 |
 | §17.7 | `old_provider` and Warning severity in 1016; the lower-provider warning (§7) | Done (1017) | Linux F7 (not in the Windows brief) |
 | `dek-delivery-v1.md` §5.3 | Refuse an envelope older than the newest accepted | Done | DEL-1 |
+| §10 | 2003 for `FILE_OUTSIDE_ROOTS`: key file roots (`KeyRootPaths`, §6.5) | Done | Linux `key_files.roots` (#74; not in the Windows brief) |
 
 Update the status column, and the matching "Status" notes above, in the same change as
 the code.

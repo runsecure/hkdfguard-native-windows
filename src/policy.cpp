@@ -2,7 +2,9 @@
 
 #include <windows.h>
 
-#include <algorithm> // std::find
+#include <algorithm> // std::find, std::replace
+#include <cwctype>   // std::towupper
+#include <string_view>
 
 namespace hkdfguard {
 
@@ -756,6 +758,211 @@ namespace hkdfguard {
             return std::nullopt;
         }
         return policy;
+    }
+
+    // MARK: Key file roots
+
+    namespace {
+        constexpr wchar_t kKeyRootPathsValue[] = L"KeyRootPaths";
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        SRWLOCK g_testKeyFileRootsLock = SRWLOCK_INIT;
+        std::optional<std::vector<std::wstring>> g_testKeyFileRootsOverride;
+#endif
+
+        // One REG_MULTI_SZ value's entries, as stored (nothing trimmed or
+        // dropped): Absent if the policy key or the value doesn't exist;
+        // Invalid for a key that exists but can't be opened, a value of
+        // another type, or a read that fails.
+        enum class MultiSzState { Present, Absent, Invalid };
+
+        MultiSzState ReadPolicyMultiSz(const wchar_t *valueName, std::vector<std::wstring> &entries)
+        {
+            entries.clear();
+            HKEY key = nullptr;
+            const LONG openStatus = OpenPolicyKey(key);
+            if (openStatus == ERROR_FILE_NOT_FOUND || openStatus == ERROR_PATH_NOT_FOUND)
+            {
+                return MultiSzState::Absent;
+            }
+            if (openStatus != ERROR_SUCCESS)
+            {
+                return MultiSzState::Invalid;
+            }
+            DWORD type = 0;
+            DWORD size = 0;
+            LONG status = RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &size);
+            if (status == ERROR_FILE_NOT_FOUND)
+            {
+                RegCloseKey(key);
+                return MultiSzState::Absent;
+            }
+            if (status != ERROR_SUCCESS || type != REG_MULTI_SZ)
+            {
+                RegCloseKey(key);
+                return MultiSzState::Invalid;
+            }
+            // Padded as LoadGroupListValue pads, so the walk below always
+            // finds a terminator.
+            std::vector<wchar_t> buffer(size / sizeof(wchar_t) + 2, L'\0');
+            status = RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buffer.data()), &size);
+            RegCloseKey(key);
+            if (status != ERROR_SUCCESS || type != REG_MULTI_SZ)
+            {
+                return MultiSzState::Invalid; // changed between the two reads, or vanished: unknown, so fail closed
+            }
+            const wchar_t *const end = buffer.data() + buffer.size();
+            for (const wchar_t *p = buffer.data(); p != end && *p != L'\0';)
+            {
+                const wchar_t *const nul = std::find(p, end, L'\0');
+                entries.emplace_back(p, nul);
+                if (nul == end)
+                {
+                    break;
+                }
+                p = nul + 1;
+            }
+            return MultiSzState::Present;
+        }
+
+        // One root, normalized, or empty if it can't be one (see
+        // ParseKeyFileRoots in policy.h).
+        std::optional<std::wstring> NormalizeKeyFileRoot(const std::wstring &raw)
+        {
+            std::wstring root = TrimW(raw);
+            std::replace(root.begin(), root.end(), L'/', L'\\');
+            while (root.size() > 3 && root.back() == L'\\')
+            {
+                root.pop_back();
+            }
+            // "X:\" and at least one folder: absolute, local by form (no
+            // UNC, "\\?\" or device path), and not a whole drive.
+            const bool letter = root.size() >= 4 && ((root[0] >= L'A' && root[0] <= L'Z') || (root[0] >= L'a' && root[0] <= L'z'));
+            if (!letter || root[1] != L':' || root[2] != L'\\' || root.size() > 32767)
+            {
+                return std::nullopt;
+            }
+            size_t start = 3;
+            while (start <= root.size())
+            {
+                size_t sep = root.find(L'\\', start);
+                if (sep == std::wstring::npos)
+                {
+                    sep = root.size();
+                }
+                const std::wstring_view component(root.data() + start, sep - start);
+                if (component.empty() || component == L"." || component == L"..")
+                {
+                    return std::nullopt;
+                }
+                for (const wchar_t c : component)
+                {
+                    if (c < 0x20 || std::wstring_view(L"<>:\"|?*").find(c) != std::wstring_view::npos)
+                    {
+                        return std::nullopt;
+                    }
+                }
+                start = sep + 1;
+            }
+            root[0] = static_cast<wchar_t>(std::towupper(root[0]));
+            return root;
+        }
+    } // namespace
+
+    std::vector<std::wstring> DefaultKeyFileRoots()
+    {
+        // The system drive from the Windows folder's own path, which this
+        // process's environment can't redirect.
+        wchar_t windows[MAX_PATH] = {};
+        const UINT len = GetSystemWindowsDirectoryW(windows, MAX_PATH);
+        std::wstring drive = L"C:\\";
+        if (len >= 3 && len < MAX_PATH && windows[1] == L':' && windows[2] == L'\\')
+        {
+            drive.assign(windows, 3);
+            drive[0] = static_cast<wchar_t>(std::towupper(drive[0]));
+        }
+        return {drive + L"HkdfGuardKeys"};
+    }
+
+    std::optional<std::vector<std::wstring>> ParseKeyFileRoots(const std::vector<std::wstring> &entries)
+    {
+        std::vector<std::wstring> roots;
+        for (const std::wstring &entry : entries)
+        {
+            if (TrimW(entry).empty())
+            {
+                continue; // nothing at all, as in the group lists
+            }
+            std::optional<std::wstring> root = NormalizeKeyFileRoot(entry);
+            if (!root.has_value())
+            {
+                return std::nullopt;
+            }
+            for (const std::wstring &seen : roots)
+            {
+                if (CompareStringOrdinal(seen.c_str(), -1, root->c_str(), -1, TRUE) == CSTR_EQUAL)
+                {
+                    return std::nullopt;
+                }
+            }
+            roots.push_back(std::move(*root));
+        }
+        if (roots.empty() || roots.size() > kMaxKeyFileRoots)
+        {
+            return std::nullopt;
+        }
+        return roots;
+    }
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    void SetTestKeyFileRootsOverride(std::optional<std::vector<std::wstring>> roots)
+    {
+        AcquireSRWLockExclusive(&g_testKeyFileRootsLock);
+        g_testKeyFileRootsOverride = std::move(roots);
+        ReleaseSRWLockExclusive(&g_testKeyFileRootsLock);
+    }
+#endif
+
+    std::optional<std::vector<std::wstring>> LoadKeyFileRootsPolicy() noexcept
+    {
+        try
+        {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+            {
+                AcquireSRWLockShared(&g_testKeyFileRootsLock);
+                std::optional<std::vector<std::wstring>> overridden;
+                try
+                {
+                    overridden = g_testKeyFileRootsOverride;
+                }
+                catch (...)
+                {
+                    ReleaseSRWLockShared(&g_testKeyFileRootsLock);
+                    throw;
+                }
+                ReleaseSRWLockShared(&g_testKeyFileRootsLock);
+                if (overridden.has_value())
+                {
+                    return overridden;
+                }
+            }
+#endif
+            std::vector<std::wstring> entries;
+            switch (ReadPolicyMultiSz(kKeyRootPathsValue, entries))
+            {
+            case MultiSzState::Absent:
+                return DefaultKeyFileRoots();
+            case MultiSzState::Present:
+                return ParseKeyFileRoots(entries);
+            case MultiSzState::Invalid:
+            default:
+                return std::nullopt;
+            }
+        }
+        catch (...)
+        {
+            return std::nullopt; // out of memory: unknown, so fail closed
+        }
     }
 
 } // namespace hkdfguard

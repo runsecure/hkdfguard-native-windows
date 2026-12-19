@@ -130,6 +130,7 @@
 #include "hkdf_errors.h"  // hkdfguard::HkdfGuardError
 #include "kek_v2.h"  // InspectV2Kek, DeleteV2Kek
 #include "key_acl.h" // IsOverBroadSid, IsHostLocalAccountDomain - the --group check
+#include "key_file.h" // KeyFileOutsideRoots - the library's key file roots rule
 #include "policy.h"  // LoadPayloadVersionPolicy
 #include "event_log.h" // LogOperationFailure, LogRewrapNotWritten - rewrap's failures
 #include "rewrap.h"    // RewrapCore, LogRewrap - rewrap, the library's own re-wrap
@@ -1285,6 +1286,7 @@ namespace {
             case HKDFGUARD_ERR_FILE_PLAINTEXT_KEY: return "HKDFGUARD_ERR_FILE_PLAINTEXT_KEY";
             case HKDFGUARD_ERR_FILE_MALFORMED: return "HKDFGUARD_ERR_FILE_MALFORMED";
             case HKDFGUARD_ERR_FILE_UNTRUSTED: return "HKDFGUARD_ERR_FILE_UNTRUSTED";
+            case HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS: return "HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS";
             case HKDFGUARD_ERR_WIN_GROUP_INVALID: return "HKDFGUARD_ERR_WIN_GROUP_INVALID";
             case HKDFGUARD_ERR_SESSION_SUSPENDED: return "HKDFGUARD_ERR_SESSION_SUSPENDED";
             case HKDFGUARD_ERR_SESSION_LIMIT_REACHED: return "HKDFGUARD_ERR_SESSION_LIMIT_REACHED";
@@ -1325,7 +1327,7 @@ namespace {
             case HKDFGUARD_ERR_INTERNAL_ERROR: return "an internal error occurred in HkdfGuard.dll";
             case HKDFGUARD_ERR_PROCESS_HARDENING_FAILED: return "could not harden this process against memory disclosure (crash-report heap, same-user debugging and code injection)";
             case HKDFGUARD_ERR_INVALID_SERVICE_NAME: return "service name is missing or malformed (ASCII letters, digits and '.' only, 1-128 bytes, not starting with '.', no \"..\")";
-            case HKDFGUARD_ERR_POLICY_INVALID: return "invalid machine policy: HKLM\\Software\\Policies\\HkdfGuard\\KeyStoragePolicy is not 0, 1 or 2, SecurityModel or ClassicalMode is not 0 or 1, a Session* value is out of range, or PayloadEncryptMaxAgeSeconds / PayloadMaxAgeSeconds is not 60..315360000 or the encrypt limit is above the other";
+            case HKDFGUARD_ERR_POLICY_INVALID: return "invalid machine policy: HKLM\\Software\\Policies\\HkdfGuard\\KeyStoragePolicy is not 0, 1 or 2, SecurityModel or ClassicalMode is not 0 or 1, a Session* value is out of range, or PayloadEncryptMaxAgeSeconds / PayloadMaxAgeSeconds is not 60..315360000 or the encrypt limit is above the other, or KeyRootPaths is not a REG_MULTI_SZ of 1 to 64 distinct absolute folders (none a drive root)";
             case HKDFGUARD_ERR_WIN_GROUP_INVALID: return "a KeyUseGroups or DeployerGroups policy entry is unresolvable, not a group, over-broad, or not host-local (or a deployer group's members could not be read)";
             case HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH: return "wrapped payload was not produced under this service's current KEK";
             case HKDFGUARD_ERR_KEK_NOT_FOUND: return "no KEK is provisioned for this service";
@@ -1339,6 +1341,7 @@ namespace {
             case HKDFGUARD_ERR_FILE_PLAINTEXT_KEY: return "the file looks like an UNWRAPPED 32-byte key (raw, optionally with a line ending, or its hex or base64) - it may hold a plaintext key; treat it as exposed";
             case HKDFGUARD_ERR_FILE_MALFORMED: return "the wrapped-key file is the right size but does not hold a valid wrapped key";
             case HKDFGUARD_ERR_FILE_UNTRUSTED: return "the wrapped-key path is, or passes through, a symbolic link, junction or other reparse point, uses an 8.3 short name, or is not on a local drive (UNC, mapped or SUBST drive, device); or the file or a folder above it is owned by, or lets, an untrusted account write or replace it (trusted are SYSTEM, Administrators and TrustedInstaller, plus the deployer groups and their members under the production security model, or this account under the developer model); or a folder above it, other than the drive root, lets such an account create files or folders in it (as C:\\ProgramData and C:\\Windows\\Temp do)";
+            case HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS: return "the wrapped-key file is not under a folder the policy allows key files in (HKLM\\Software\\Policies\\HkdfGuard\\KeyRootPaths; default %SystemDrive%\\HkdfGuardKeys), so it was not opened; move it under one of those folders, or add its folder to KeyRootPaths";
             case HKDFGUARD_ERR_SESSION_SUSPENDED: return "the key file's session is suspended: its keys could not be revealed again from the key file and KEK (events 2009 and 2010 in the Application log say why); retry later";
             case HKDFGUARD_ERR_SESSION_LIMIT_REACHED: return "this process already holds the policy's maximum number of key files";
             case HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED: return "this key has reached its encryption limit in this process; rotate the DEK";
@@ -2249,6 +2252,23 @@ namespace {
                 message.append(" has an access-allowed ACE of an unexpected type; ").append(why).append(fix);
                 throw CliError(std::move(message));
             }
+        }
+
+        // Then where it is (KeyRootPaths, as Linux's key_files.roots): after
+        // the folder checks, as the library makes them, and before any DEK
+        // is read or provider reached. The library's own rule, on these
+        // handles' paths.
+        std::optional<std::wstring> roots;
+        try {
+            roots = hkdfguard::KeyFileOutsideRoots(chain);
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            throw CliError("--key-file-path " + path + ": " + StatusName(e.code()) + ": " + DescribeStatus(e.code()));
+        }
+        if (roots.has_value()) {
+            throw CliError(path + " is not under a folder the policy allows key files in (" + WideToUtf8(*roots) +
+                           "; KeyRootPaths); the library would refuse to open it (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, "
+                           "-40). Write it under one of those folders, or add its folder to "
+                           "HKLM\\Software\\Policies\\HkdfGuard\\KeyRootPaths. Nothing was written");
         }
     }
 

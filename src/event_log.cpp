@@ -178,6 +178,7 @@ namespace hkdfguard {
                 case HKDFGUARD_ERR_FILE_PLAINTEXT_KEY: return L"HKDFGUARD_ERR_FILE_PLAINTEXT_KEY";
                 case HKDFGUARD_ERR_FILE_MALFORMED: return L"HKDFGUARD_ERR_FILE_MALFORMED";
                 case HKDFGUARD_ERR_FILE_UNTRUSTED: return L"HKDFGUARD_ERR_FILE_UNTRUSTED";
+                case HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS: return L"HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS";
                 case HKDFGUARD_ERR_WIN_GROUP_INVALID: return L"HKDFGUARD_ERR_WIN_GROUP_INVALID";
                 case HKDFGUARD_ERR_SESSION_SUSPENDED: return L"HKDFGUARD_ERR_SESSION_SUSPENDED";
                 case HKDFGUARD_ERR_SESSION_LIMIT_REACHED: return L"HKDFGUARD_ERR_SESSION_LIMIT_REACHED";
@@ -309,6 +310,13 @@ namespace hkdfguard {
         // or this process's own - can end the field early, start a new line
         // or forge the fields after it. A backslash is left as it is, so a
         // path stays readable; it can't end the field either.
+        // What HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS means, for the 2003 events.
+        std::wstring OutsideRootsMeaning() {
+            return L"the file is not under a folder the policy allows key files in (KeyRootPaths, "
+                   L"HKLM\\Software\\Policies\\HkdfGuard; default %SystemDrive%\\HkdfGuardKeys), so it was not "
+                   L"opened. Move it under one of those folders, or add its folder to KeyRootPaths";
+        }
+
         std::wstring QuotedPath(const std::wstring &path) {
             static constexpr wchar_t kHex[] = L"0123456789abcdef";
             std::wstring out = L"\"";
@@ -518,7 +526,8 @@ namespace hkdfguard {
                                     L"ClassicalMode not a REG_DWORD 0 or 1, a Session* value of the wrong type, "
                                     L"out of range, or SessionMaxRefreshFailures 0 without SessionAllowFailOpen 1, "
                                     L"or a Payload*MaxAgeSeconds value of the wrong type, out of range, or "
-                                    L"PayloadEncryptMaxAgeSeconds above PayloadMaxAgeSeconds); "
+                                    L"PayloadEncryptMaxAgeSeconds above PayloadMaxAgeSeconds, or KeyRootPaths "
+                                    L"not a REG_MULTI_SZ of 1 to 64 distinct absolute folders, none a drive root); "
                                     L"every call that reads it fails "
                                     L"closed until it is fixed"
                                   : L"an entry in HKLM\\Software\\Policies\\HkdfGuard\\KeyUseGroups is "
@@ -613,6 +622,18 @@ namespace hkdfguard {
                   L" raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so it may be a plaintext key written to disk by "
                   L"mistake. None of its contents were returned. Treat that key as exposed: find out how the "
                   L"file was written, remove it, and re-mint the DEK.");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
+    void LogKeyFileOutsideRoots(const std::wstring &path, const std::wstring &roots) noexcept {
+        try {
+            Write(EVENTLOG_WARNING_TYPE, kEvtIntegrityFailure,
+                  L"hkdfguard_open_file refused key file " + QuotedPath(path) + L": " +
+                      CodeName(HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) + L" (" +
+                      std::to_wstring(HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) + L") - " + OutsideRootsMeaning() +
+                      L". Roots in force: " + QuotedPath(roots) + L".");
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
         }
@@ -837,14 +858,17 @@ namespace hkdfguard {
                       std::to_wstring(code) + L") - the file holds what looks like an unwrapped DEK, so it may be "
                       L"a plaintext key written to disk by mistake. None of its contents were used. Treat that key "
                       L"as exposed: find out how the file was written, remove it, and re-mint the DEK.");
-            } else if (code == HKDFGUARD_ERR_FILE_UNTRUSTED || code == HKDFGUARD_ERR_FILE_MALFORMED) {
+            } else if (code == HKDFGUARD_ERR_FILE_UNTRUSTED || code == HKDFGUARD_ERR_FILE_MALFORMED ||
+                       code == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) {
                 Write(EVENTLOG_WARNING_TYPE, kEvtIntegrityFailure,
                       std::wstring(OpName(op)) + L" refused key file " + QuotedPath(keyFile) + L": " + CodeName(code) +
                       L" (" + std::to_wstring(code) + L") - " +
                       (code == HKDFGUARD_ERR_FILE_UNTRUSTED
-                           ? L"the file, or a folder above it, could be written or replaced by an account the "
-                             L"security model does not trust, or the path is a link, a short name or not local"
-                           : L"the file is not a valid wrapped payload") +
+                           ? std::wstring(L"the file, or a folder above it, could be written or replaced by an "
+                                          L"account the security model does not trust, or the path is a link, a "
+                                          L"short name or not local")
+                       : code == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS ? OutsideRootsMeaning()
+                                                                  : std::wstring(L"the file is not a valid wrapped payload")) +
                       L".");
             }
         } catch (...) {

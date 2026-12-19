@@ -985,6 +985,10 @@ void ElevatedSessionChecks() {
 
 int main() try {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // Key files live under TestKeyRoot(): this binary's copy of the library
+    // is told so directly; HkdfGuard.dll, through KeyRootPaths (elevated).
+    hkdfguard::SetTestKeyFileRootsOverride(std::vector<std::wstring>{TestKeyRoot()});
+    const ScopedTestKeyRoots key_roots(IsElevated());
     Guarded("constants", ConstantChecks);
     Guarded("secure pages", SecurePagesChecks);
     Guarded("staging", StagingChecks);

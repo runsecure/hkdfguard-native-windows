@@ -118,6 +118,10 @@ set(HKDFGUARD_AEAD_TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/wall_clock.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/dek_age.cpp
+    # rewrap.cpp and the wrap it runs: test_aead_sessions checks the
+    # re-wrap's events on this copy, whose event capture is a seam.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/rewrap.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/wrap_core.cpp
 )
 add_executable(test_aead test_aead.cpp ${HKDFGUARD_AEAD_TEST_SOURCES})
 target_include_directories(test_aead PRIVATE
@@ -174,7 +178,6 @@ set_tests_properties(aead_sessions PROPERTIES
 # ML-DSA it checks only what needs neither.
 add_executable(test_delivery test_delivery.cpp
     ${HKDFGUARD_AEAD_TEST_SOURCES}
-    ${CMAKE_CURRENT_SOURCE_DIR}/../src/wrap_core.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_crypto.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_format.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_host.cpp

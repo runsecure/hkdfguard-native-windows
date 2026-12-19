@@ -303,4 +303,47 @@ namespace hkdfguard {
     void SetTestPayloadAgePolicyOverride(std::optional<PayloadAgePolicy> policy);
 #endif
 
+    // Where key files may be (docs/specs/aead-sessions-v1-windows.md,
+    // "Key file roots"; the counterpart of Linux's key_files.roots): the
+    // REG_MULTI_SZ value HKLM\Software\Policies\HkdfGuard\KeyRootPaths, a
+    // list of folders. A key file is read only if a folder in its path, its
+    // own folder included, is one of them - compared folder by folder,
+    // case-insensitively, as written: never resolved, so a root must be a
+    // folder's own long name. A root itself is not a key file. An allow
+    // list on top of the trust checks, never instead of them.
+    inline constexpr size_t kMaxKeyFileRoots = 64;
+
+    // The roots when KeyRootPaths is absent (or the policy key is):
+    // %SystemDrive%\HkdfGuardKeys, the system drive taken from the Windows
+    // folder, not the environment.
+    std::vector<std::wstring> DefaultKeyFileRoots();
+
+    // The value-to-roots rule LoadKeyFileRootsPolicy applies to a present
+    // value's entries, with no registry I/O: each entry trimmed of
+    // surrounding whitespace, '/' read as '\' and trailing separators
+    // dropped, then required to be "<letter>:\<folder>[\...]" - an
+    // absolute local path, not a drive root, with no empty, "." or ".."
+    // component and none of <>:"|?* or a control character. Empty if the
+    // list is empty (entries that trim to nothing count as none), has more
+    // than kMaxKeyFileRoots entries, any entry fails, or two name the same
+    // folder (case-insensitively): an allow list that allows nothing, or
+    // everything, or reads one way and means another, is a mistake, and the
+    // whole policy is refused.
+    std::optional<std::vector<std::wstring>> ParseKeyFileRoots(const std::vector<std::wstring> &entries);
+
+    // The roots in force: DefaultKeyFileRoots() if the policy key or the
+    // value is absent; the parsed value if it is a valid REG_MULTI_SZ.
+    // Empty - the caller returns HKDFGUARD_ERR_POLICY_INVALID - if the value
+    // is of another type, unreadable or invalid, or the key exists but
+    // can't be opened. Read at every key-file read, so a change applies to
+    // the next one. Never throws.
+    std::optional<std::vector<std::wstring>> LoadKeyFileRootsPolicy() noexcept;
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test-only seam for LoadKeyFileRootsPolicy, thread-safe. Used exactly
+    // as given, NOT validated, so a test can allow a whole drive ("C:\"),
+    // as Linux's tests allow "/". std::nullopt clears it.
+    void SetTestKeyFileRootsOverride(std::optional<std::vector<std::wstring>> roots);
+#endif
+
 } // namespace hkdfguard

@@ -1001,6 +1001,39 @@ a KEK.
 - **Not yet run:** in the Server 2022/2025 containers, where
   ContainerAdministrator's ownership of `C:\` needs to be confirmed.
 
+**Key file roots (`KeyRootPaths`).** On top of the checks above, never
+instead of them, a key file is read only beneath a folder
+`HKLM\Software\Policies\HkdfGuard\KeyRootPaths` lists - by default
+`%SystemDrive%\HkdfGuardKeys` - and refused otherwise with
+`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS` (-40), audited as 2003. The Linux build's
+`key_files.roots`, in registry form. It narrows *where* an application can be
+pointed: a misconfigured or attacker-influenced path can no longer reach a
+trusted-looking file elsewhere on the machine (an old key file left in a
+backup folder, say).
+
+- **Where it is decided.** On the walked folder chain, after the walk (no
+  folder a reparse point), the short-name check of the file's folder and the
+  media check, and before the file is opened: nothing outside the roots is
+  opened, not even to see what it is. A root matches one of the chain's own
+  folder paths, case-insensitively, so the comparison is folder by folder,
+  and the file itself is never a root. For a file outside every root the
+  folder trust check runs first (a folder someone else could change is -39
+  wherever it is), then a missing file is -32, from its attributes alone.
+- **As written, never resolved.** The walk refuses links, junctions, SUBST
+  and mapped drives and short names anywhere in a key file's path, so a
+  root that names a folder any other way than Windows' own long name
+  matches nothing: it fails closed, never open.
+- **Validated whole.** An empty list, a relative, UNC, `\\?\` or device
+  path, a drive root, an empty, `.` or `..` component, a reserved
+  character, a duplicate, more than 64 entries, a value of another type or
+  an unreadable policy key make the policy invalid (-9) for every read.
+- **What it doesn't do.** It doesn't stop anyone writing a file inside a
+  root - that is the trust checks' job - and the installer doesn't create
+  the default root, since its ACL depends on the deployer groups.
+- **Verified:** `tests/test_aead_sessions.cpp` ("key file roots", on the
+  library's own read and a session's), `tests/test_cli.ps1` 7b2 (wrap and
+  rewrap refuse outside the roots).
+
 ## 16. Security models: who may persist a key file (design decision + verified)
 
 **Claim.** Under the production security model (`SecurityModel` absent or `0`, the
