@@ -732,9 +732,12 @@ extern "C" HKDFGUARD_API int hkdfguard_rewrap_dek(
     }
 
     try {
-        (void)RewrapCore(normalized_service, std::span(payload, static_cast<size_t>(payload_len)),
-                         std::span<uint8_t, kTotalLen>(out, kTotalLen), nullptr);
+        const RewrapResult result = RewrapCore(normalized_service, std::span(payload, static_cast<size_t>(payload_len)),
+                                               std::span<uint8_t, kTotalLen>(out, kTotalLen));
         *out_len = static_cast<int>(kTotalLen);
+        // Through the C ABI, 1016 is written at once: the library can't know
+        // what the caller does with the payload (spec 17.6).
+        LogRewrap(normalized_service, result, std::span<const uint8_t, kTotalLen>(out, kTotalLen), nullptr);
         return HKDFGUARD_OK;
     } catch (const HkdfGuardError &e) {
         // Zeroed before the event, as unwrap does; audited as the matching

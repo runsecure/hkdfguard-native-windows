@@ -682,6 +682,14 @@ namespace hkdfguard {
         throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "invalid key storage policy");
     }
 
+    bool V2TpmKekExists(const std::wstring &service) {
+        try {
+            return KekExistsOn(service, kProviderTypeTpm);
+        } catch (const V2TpmUnusable &) {
+            return false; // no usable TPM: it holds no KEK this host can be using
+        }
+    }
+
     void CreateV2Kek(const std::wstring &service) {
         const std::vector<std::wstring> groups = AclGroups();
         switch (RequirePolicy()) {

@@ -106,6 +106,55 @@ The shared spec's §17.6 and §17.7 require them here too.
 
 The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
 
+**Rewrap group status (2026-12-18):** done in code; the user still has to run the elevated
+`aead_sessions` and `cli` tests.
+- **F1:** `rewrap --fingerprint|-fp`.
+  - A file already under the current KEK is left alone and writes no 1016. That exits 1,
+    naming `--fingerprint`, or exits 0 when `--fingerprint` names that KEK.
+  - A `--fingerprint` that isn't the current KEK exits 1, file untouched.
+  - The new payload's KEK is checked against the one read beforehand.
+  - Messages follow Linux's.
+- **F9:**
+  - `RewrapCore` no longer writes 1016. `hkdfguard_rewrap_dek` writes it at once (through
+    `LogRewrap`), and the CLI writes it only after the rename.
+  - Any failure after the re-wrap writes 2005 (`FILE_IO`), naming the quoted key file
+    (`LogRewrapNotWritten`), as Linux's `PendingRewrap` drop does.
+- **F7:**
+  - 1016 carries `old_provider` and is a Warning when it differs from `provider`.
+  - Under `PreferTpm`, `UnwrapCore` checks a Software KSP payload that opened against the
+    TPM, after the transient secrets are wiped.
+    - It uses `TpmKekExists` (version 1) or `V2TpmKekExists`.
+    - Each service is probed once per process, for at most 256 services.
+    - If the service has a TPM KEK, it writes the new Windows-only event 1017 (Warning),
+      once per process.
+  - Linux numbers its events after the Windows table, so 1017 needs to be recorded as
+    taken there.
+- **CLI-5:**
+  - Before any provider call, `RequireWrapShapedAccess` requires the original's DACL to be
+    exactly what `wrap` writes:
+    - protected;
+    - allow ACEs only, with no inheritance flags;
+    - the file's owner with `FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE`;
+    - at most one `FILE_GENERIC_READ` reader that isn't over-broad.
+  - The new file is owned by the caller (`KeyFileSecurity`). The folder trust check also
+    moved before the provider call.
+- **Tests:**
+  - `test_aead_sessions` (unelevated):
+    - the 2005 record;
+    - the 1016 fields and Information severity through the C ABI.
+  - `test_aead_sessions` (elevated):
+    - `lower provider`, with a TPM: no 1017 under SoftwareOnly; under PreferTpm with a TPM
+      KEK beside the software one, one 1017 for two unwraps;
+    - a re-wrap to the TPM with a Warning 1016.
+  - `test_cli.ps1`:
+    - parse cases for `-fp`;
+    - 13c, elevated: the no-op, `-fp` and a wrong fingerprint, plus four CLI-5 refusals (a
+      Deny entry, an extra reader, wider rights, Everyone);
+    - 13d, elevated, with a TPM: software to TPM through the CLI, with the 1016 Warning
+      after the rename and 1017.
+  - Not tested: the 2005 path in the CLI. Forcing a failed rename isn't practical, so the
+    record's text is tested directly.
+
 ---
 
 ## Group 1: INST, Installer and release pipeline
@@ -1074,8 +1123,8 @@ Start this group only once owner decisions 1 to 3 have been answered.
     - Test: `test_cli.ps1` 5a, which passes unelevated: a base64 or hex DEK given
       positionally is never echoed.
     - The Linux CLI still echoes such arguments; worth raising there.
-  - **CLI-5:** left for the rewrap group, with F7, F9 and F1 (decision "Caller owns +
-    exact shape").
+  - **CLI-5:** done, with the rewrap group (see "Rewrap group status" under the
+    decisions).
 
 ---
 

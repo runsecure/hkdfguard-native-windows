@@ -106,6 +106,12 @@ Language=English
 %1
 .
 
+MessageId=1017
+SymbolicName=HKDFGUARD_EVT_LOWER_PROVIDER_PAYLOAD
+Language=English
+%1
+.
+
 MessageId=2000
 SymbolicName=HKDFGUARD_EVT_ACCESS_DENIED
 Language=English

@@ -2,18 +2,22 @@
 
 #include "aes_gcm.h"        // AesGcmDecrypt (staging overload)
 #include "ecdh_hkdf.h"      // DeriveWrappingKey, ComputeKekFingerprint - version 1
+#include "event_log.h"      // LogLowerProviderPayload
 #include "hkdf_errors.h"
-#include "kek_store.h"      // OpenKekForUnwrap - the version 1 KEK
-#include "kek_v2.h"         // OpenV2KekForUnwrap - the version 2 KEK
-#include "policy.h"         // LoadPayloadVersionPolicy
+#include "kek_store.h"      // OpenKekForUnwrap, TpmKekExists - the version 1 KEK
+#include "kek_v2.h"         // OpenV2KekForUnwrap, V2TpmKekExists - the version 2 KEK
+#include "policy.h"         // LoadPayloadVersionPolicy, LoadEffectivePolicy
 #include "reveal_staging.h" // Staging, HKDFGUARD_REVEAL_PROBE
 #include "service_name.h"   // ServiceToWide
 
 #include <algorithm> // std::min
+#include <atomic>
 #include <climits>   // INT32_MAX
 #include <cstring>   // memcmp
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -32,11 +36,57 @@ namespace hkdfguard {
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
         std::function<void()> g_test_after_kek_open;
 #endif
+
+        // The lower-provider warning (docs/specs/aead-sessions-v1-windows.md
+        // section 7; spec 17.7): PreferTpm accepts a Software KSP payload
+        // for a service whose KEK has since moved to the TPM, so services
+        // keep working while their key files are re-wrapped. The first such
+        // payload this process opens is reported once (event 1017). Finding
+        // out costs a TPM open, so each service is probed at most once per
+        // process, and only the first kMaxLowerProviderProbes services are.
+        constexpr size_t kMaxLowerProviderProbes = 256;
+        std::atomic<bool> g_lower_provider_warned{false};
+        std::mutex g_lower_provider_mutex;
+        std::set<std::string> g_lower_provider_probed; // guarded by g_lower_provider_mutex
+
+        void NoteLowerProviderPayload(const std::string &normalized_service, uint8_t version,
+                                      uint8_t provider_type) noexcept {
+            if (provider_type != kProviderTypeSoftware || g_lower_provider_warned.load(std::memory_order_relaxed)) {
+                return;
+            }
+            try {
+                if (LoadEffectivePolicy() != KeyStoragePolicy::PreferTpm) {
+                    return; // SoftwareOnly has no TPM KEK to move to; RequireTpm never opens such a payload
+                }
+                {
+                    const std::lock_guard<std::mutex> lock(g_lower_provider_mutex);
+                    if (g_lower_provider_probed.size() >= kMaxLowerProviderProbes ||
+                        !g_lower_provider_probed.insert(normalized_service).second) {
+                        return;
+                    }
+                }
+                const std::wstring service_name = ServiceToWide(normalized_service);
+                const bool tpm_kek =
+                    version == kFormatVersion2 ? V2TpmKekExists(service_name) : TpmKekExists(service_name);
+                if (tpm_kek && !g_lower_provider_warned.exchange(true)) {
+                    LogLowerProviderPayload(normalized_service);
+                }
+            } catch (...) {
+                // best-effort: a TPM that can't answer (access denied, busy)
+                // leaves the warning unwritten, never the unwrap failed.
+            }
+        }
     } // namespace
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
     void SetTestUnwrapAfterKekOpenHook(std::function<void()> hook) {
         g_test_after_kek_open = std::move(hook);
+    }
+
+    void TestResetLowerProviderWarning() {
+        const std::lock_guard<std::mutex> lock(g_lower_provider_mutex);
+        g_lower_provider_probed.clear();
+        g_lower_provider_warned.store(false);
     }
 #endif
 
@@ -51,7 +101,9 @@ namespace hkdfguard {
         }
     }
 
-    RevealedPayload UnwrapCore(
+    // UnwrapCore's work, before the lower-provider note: its own frame
+    // holds the wrapping key's staging, released when it returns.
+    static RevealedPayload UnwrapAndAuthenticate(
         const std::string &normalized_service,
         std::span<const uint8_t> payload,
         Staging &staging,
@@ -171,6 +223,17 @@ namespace hkdfguard {
         std::memcpy(revealed.fingerprint.data(), expected_fingerprint, kFingerprintLen);
         return revealed;
     } // wrapping_key is wiped here, after the AES key object.
+
+    RevealedPayload UnwrapCore(
+        const std::string &normalized_service,
+        std::span<const uint8_t> payload,
+        Staging &staging,
+        std::span<uint8_t, HKDFGUARD_DEK_LEN> out_dek) {
+        RevealedPayload revealed = UnwrapAndAuthenticate(normalized_service, payload, staging, out_dek);
+        // After the transient secrets are gone: a TPM probe can be slow.
+        NoteLowerProviderPayload(normalized_service, revealed.version, revealed.provider_type);
+        return revealed;
+    }
 } // namespace hkdfguard
 
 // The marker tests/test_no_seams.ps1 and Build-Dist.ps1 look for.

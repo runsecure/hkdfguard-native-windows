@@ -131,6 +131,10 @@ namespace hkdfguard {
         constexpr DWORD kEvtDeliveryKeyChanged = 1014;
         constexpr DWORD kEvtDekWrappedFromEnvelope = 1015;
         constexpr DWORD kEvtDekRewrapped = 1016;
+        // Windows only (the other platforms log their lower-provider
+        // warning outside the event table); Linux numbers its own events
+        // after this table's, so 1017 is taken there too.
+        constexpr DWORD kEvtLowerProviderPayload = 1017;
         constexpr DWORD kEvtAccessDenied = 2000;
         constexpr DWORD kEvtKekAclInvalid = 2002;
         constexpr DWORD kEvtIntegrityFailure = 2003;
@@ -570,6 +574,34 @@ namespace hkdfguard {
         }
     }
 
+    void LogRewrapNotWritten(const std::string &service, const std::wstring &keyFile) noexcept {
+        try {
+            Write(EVENTLOG_ERROR_TYPE, kEvtOperationFailed,
+                  std::wstring(OpName(AuditOp::Rewrap)) + L" failed for service '" + Widen(service) + L"': " +
+                      CodeName(HKDFGUARD_ERR_FILE_IO) + L" (" + std::to_wstring(HKDFGUARD_ERR_FILE_IO) +
+                      L") key_file=" + QuotedPath(keyFile) +
+                      L" - the DEK was re-wrapped, but the new payload was not written to the key file, which is "
+                      L"unchanged.");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
+    void LogLowerProviderPayload(const std::string &service) noexcept {
+        try {
+            Write(EVENTLOG_WARNING_TYPE, kEvtLowerProviderPayload,
+                  L"A payload wrapped under " + std::wstring(ProviderLabel(kProviderTypeSoftware)) +
+                      L" was used for service '" + Widen(service) + L"', which also has a KEK in " +
+                      ProviderLabel(kProviderTypeTpm) +
+                      L". KeyStoragePolicy PreferTpm accepts such payloads, so services keep working while they "
+                      L"move to the TPM: re-wrap each remaining key file with `hkdfguard.exe rewrap`, check each "
+                      L"re-wrap's event 1016 against the key files meant to move, then retire the software KEK. "
+                      L"Logged once per process.");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
     void LogPlaintextKeyFile(const std::wstring &path) noexcept {
         try {
             // An error, like 2002: not a failed operation but a finding that
@@ -855,9 +887,10 @@ namespace hkdfguard {
 
     void LogDekRewrapped(const std::string &service, const uint8_t *oldPayload, size_t oldPayloadLen,
                          const uint8_t *payload, size_t payloadLen, const uint8_t oldKekFingerprint[32],
-                         const uint8_t kekFingerprint[32], uint8_t providerType, uint64_t dekCreatedAt,
-                         const std::wstring *keyFile) noexcept {
+                         const uint8_t kekFingerprint[32], uint8_t oldProviderType, uint8_t providerType,
+                         uint64_t dekCreatedAt, const std::wstring *keyFile) noexcept {
         try {
+            const bool moved = oldProviderType != providerType;
             std::wstring text = L"hkdfguard_rewrap_dek succeeded: DEK re-wrapped for service='" + Widen(service) +
                                 L"'";
             if (keyFile != nullptr) {
@@ -866,10 +899,16 @@ namespace hkdfguard {
             text += L" old_payload_sha256=" + Sha256Hex(oldPayload, oldPayloadLen) + L" payload_sha256=" +
                     Sha256Hex(payload, payloadLen) + L" old_kek_fingerprint=" +
                     Hex(oldKekFingerprint, kFingerprintLen) + L" kek_fingerprint=" +
-                    Hex(kekFingerprint, kFingerprintLen) + L" provider='" + ProviderLabel(providerType) +
-                    L"' dek_created_at=" + std::to_wstring(dekCreatedAt) +
-                    L". The DEK and its age are unchanged; only its wrapping is new.";
-            Write(EVENTLOG_INFORMATION_TYPE, kEvtDekRewrapped, text);
+                    Hex(kekFingerprint, kFingerprintLen) + L" old_provider='" + ProviderLabel(oldProviderType) +
+                    L"' provider='" + ProviderLabel(providerType) + L"' dek_created_at=" +
+                    std::to_wstring(dekCreatedAt) + L". The DEK and its age are unchanged; only its wrapping is new.";
+            if (moved) {
+                // Spec 17.7: a re-wrap across providers makes a payload that
+                // opened under the weaker KEK genuine under the stronger one
+                // for good, so each is a warning to check.
+                text += L" The payload moved to another provider: check that it was one meant to move.";
+            }
+            Write(moved ? EVENTLOG_WARNING_TYPE : EVENTLOG_INFORMATION_TYPE, kEvtDekRewrapped, text);
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
         }

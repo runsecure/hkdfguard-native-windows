@@ -16,7 +16,7 @@
 
 namespace hkdfguard {
     RewrapResult RewrapCore(const std::string &normalized_service, std::span<const uint8_t> payload,
-                            std::span<uint8_t, kTotalLen> out, const std::wstring *key_file) {
+                            std::span<uint8_t, kTotalLen> out) {
         // 4. Structure, before any policy read or provider: the checks
         // hkdfguard_unwrap_dek's parse makes, with its codes.
         if (payload.size() > static_cast<size_t>(INT_MAX)) {
@@ -49,6 +49,8 @@ namespace hkdfguard {
             Staging staging(memory.subspan(HKDFGUARD_DEK_LEN, kRevealStagingBytes));
             revealed = UnwrapCore(normalized_service, payload, staging, dek);
             std::memcpy(result.old_fingerprint, revealed.fingerprint.data(), kFingerprintLen);
+            result.old_provider_type = revealed.provider_type;
+            result.old_payload = revealed.bytes;
         } // the staging is wiped here
         const uint64_t dek_created_at = revealed.dek_created_at;
 
@@ -61,10 +63,13 @@ namespace hkdfguard {
         result.wrapped = WrapPayload(RequirePayloadVersion(), normalized_service,
                                      std::span<const uint8_t, HKDFGUARD_DEK_LEN>(dek), dek_created_at, out);
         pages.Release(); // 9. the DEK is wiped before anything else happens
-
-        LogDekRewrapped(normalized_service, revealed.bytes.data(), revealed.bytes.size(), out.data(), out.size(),
-                        result.old_fingerprint, result.wrapped.fingerprint, result.wrapped.provider_type,
-                        dek_created_at, key_file);
         return result;
+    }
+
+    void LogRewrap(const std::string &normalized_service, const RewrapResult &result,
+                   std::span<const uint8_t, kTotalLen> out, const std::wstring *key_file) noexcept {
+        LogDekRewrapped(normalized_service, result.old_payload.data(), result.old_payload.size(), out.data(),
+                        out.size(), result.old_fingerprint, result.wrapped.fingerprint, result.old_provider_type,
+                        result.wrapped.provider_type, result.wrapped.dek_created_at, key_file);
     }
 } // namespace hkdfguard

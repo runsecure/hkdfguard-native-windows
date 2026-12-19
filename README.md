@@ -777,13 +777,21 @@ away from other processes.
   `hkdfguard_rewrap_dek`, so the old KEK can be retired. It runs under `wrap`'s rules
   (an elevated administrator or, under the production model, a deployer), reads the file
   with every check `hkdfguard_open_file` makes, and replaces it atomically in the same
-  folder with the same protected DACL and single reader. It re-reads the original before the
-  swap and refuses if it changed meanwhile. It takes no DEK and no creation time: the DEK's
-  `dek_created_at` is carried over. It prints the old and new KEK fingerprints and the
-  creation time.
+  folder.
+  - The original's access list must be the exact shape `wrap` writes: protected, its owner
+    with read, write and delete, and at most one non-over-broad reader with read only.
+    Anything else is refused, unchanged.
+  - The new file is owned by the caller, with `wrap`'s protected DACL and the same reader.
+  - It re-reads the original before the swap and refuses if it changed meanwhile.
+  - It takes no DEK and no creation time: the DEK's `dek_created_at` is carried over.
+  - A file already under the current KEK is left alone: exit 1, or exit 0 when
+    `--fingerprint` names that KEK. With `--fingerprint`, it re-wraps only to that KEK.
+  - Event 1016 is written once the file holds the new payload. If the new payload was
+    never written, event 2005 names the key file instead.
+  - It prints the old and new KEK fingerprints and the creation time.
 
   ```
-  hkdfguard.exe rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+  hkdfguard.exe rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <hex>]
   ```
 
 - **`status`** - read-only. Reports the payload version this host uses, whether the
@@ -1330,7 +1338,8 @@ including the impersonated client when a service acts on someone's behalf.
 | 1015 | Information | `wrap` wrapped a DEK from an envelope: `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`, `provider`, `kek_fingerprint`, `payload_sha256`. Written instead of 1002. |
 | 2012 | Error or Warning | `wrap` refused an envelope: `reason` and every public field that parsed. Error for `SIGNER_UNTRUSTED`, `SIGNATURE_INVALID`, `REPLAYED` and `AUTH_FAILED`; warning otherwise. |
 | 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK for the service. |
-| 1016 | Information | A DEK was re-wrapped (`hkdfguard_rewrap_dek` or the CLI's `rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `provider`, `dek_created_at`, and `key_file` from the CLI. Failures are audited as the matching unwrap or wrap failure with `op=hkdfguard_rewrap_dek`. |
+| 1016 | Information; Warning when `old_provider` and `provider` differ | A DEK was re-wrapped (`hkdfguard_rewrap_dek` or the CLI's `rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at`, and `key_file` from the CLI, which writes it only once the key file holds the new payload. Failures are audited as the matching unwrap or wrap failure with `op=hkdfguard_rewrap_dek`; a CLI re-wrap whose file was not replaced is 2005 (`HKDFGUARD_ERR_FILE_IO`) naming the key file. |
+| 1017 | Warning | Windows only. Under `PreferTpm`, a Software KSP payload was unwrapped or re-wrapped for a service that also has a TPM KEK. Once per process. |
 | 2014 | Warning | A DEK was refused or its session ended by an age limit: `limit` (`encrypt` or `max`), `dek_created_at`, `key_file` or `payload_sha256`, and `future=true` for a payload dated ahead. Once per payload and limit per process. |
 
 The wrap and unwrap events also record the KEK's fingerprint and a SHA-256 of the

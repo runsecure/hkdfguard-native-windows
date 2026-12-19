@@ -89,6 +89,12 @@ namespace hkdfguard {
     // Never creates or modifies anything.
     bool V2KekExists(const std::wstring &service);
 
+    // Whether the service's version 2 KEK exists in the Platform Crypto
+    // Provider, whatever the policy: false when the TPM can't be used for
+    // version 2. Throws HkdfGuardError when the answer can't be had. For the
+    // lower-provider warning (reveal_core.cpp).
+    bool V2TpmKekExists(const std::wstring &service);
+
     // Creates the service's version 2 KEK if missing, or verifies it if
     // present - the version 2 hkdfguard_create_kek. Needs an elevated caller
     // to create. Throws HkdfGuardError on failure.

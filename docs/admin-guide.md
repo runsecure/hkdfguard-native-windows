@@ -449,17 +449,43 @@ DEK are unaffected, and the DEK keeps its age: the new file carries the original
 `dek_created_at`. It is not DEK rotation, which is a new DEK and re-encrypted data.
 
 ```powershell
-& "C:\Program Files\HkdfGuard\v1\hkdfguard.exe" rewrap --key-file-path C:\HkdfGuardKeys\myapp\myapp.key --service-name myapp
+& "C:\Program Files\HkdfGuard\v1\hkdfguard.exe" rewrap --key-file-path C:\HkdfGuardKeys\myapp\myapp.key --service-name myapp --fingerprint <the new KEK's fingerprint, from provision>
 ```
 
-It runs under the same rules as `wrap` (an elevated administrator or, under the production
-model, a member of a `DeployerGroups` group), reads the file with every check an
-application's read makes, and replaces it in one step in the same folder, readable by the
-same single account or group as before. It prints the old and new KEK fingerprints and the
-DEK's creation time. Applications using the file pick up the new bytes at their next session
-refresh and carry on with the same DEK. A file whose DEK is past `PayloadMaxAgeSeconds`
-can't be re-wrapped: mint a new DEK instead. Each re-wrap is logged as event **1016**.
-Re-wrapping under the KEK that already wraps the file changes nothing that matters.
+- **Who may run it:** the same accounts as `wrap`: an elevated administrator or, under the
+  production model, a member of a `DeployerGroups` group.
+- **What it reads:** the file, with every check an application's read makes. Its access list
+  must be the one `wrap` writes: a protected list that grants its owner read, write and
+  delete, plus read for at most one account or group that isn't over-broad. A file with a
+  Deny entry, any other grant, or wider rights is refused and left unchanged. Wrap the DEK
+  again with `wrap --force` instead.
+- **`--fingerprint`:** names the KEK the file must be under when `rewrap` returns, as
+  `provision` printed it. If the service's current KEK is a different one, nothing changes.
+- **A file already under the current KEK** is left alone. That exits `1`, because a re-wrap
+  that changes nothing usually means the new KEK was never created. With `--fingerprint`
+  naming that KEK, it exits `0`, so a re-run of a migration script succeeds.
+- **The result:** the file is replaced in one step in the same folder. The new file is owned
+  by the account that ran `rewrap`, and readable by the same single account or group as
+  before.
+- **What it prints:** the old and new KEK fingerprints and the DEK's creation time.
+- **Running applications** pick up the new bytes at their next session refresh, and carry on
+  with the same DEK.
+- **An old DEK:** a file whose DEK is past `PayloadMaxAgeSeconds` can't be re-wrapped. Mint a
+  new DEK instead.
+- **Events:** each re-wrap writes event **1016**, but only once the file holds the new
+  payload. It is a **warning** when the file moved between key stores, for example from the
+  software key store to the TPM: check each one against the key files you meant to move. A
+  re-wrap whose new file could not be written writes event **2005**, naming the key file,
+  which is unchanged.
+
+**Moving to the TPM.** Under `PreferTpm`, a host that has a TPM KEK for a service still
+accepts that service's key files wrapped under its older software KEK, so applications keep
+working during the move. The first such file a process opens writes event **1017** (a
+warning, once per process). To finish the move:
+
+1. Re-wrap each remaining key file.
+2. Check each re-wrap's event 1016.
+3. Retire the software KEK with `retire --provider software`.
 
 Applications that hold wrapped DEKs in memory or in their own storage re-wrap them with
 `hkdfguard_rewrap_dek` (see the README).
@@ -1004,7 +1030,8 @@ User field is the calling account.
 | 1015 | Information | A DEK was wrapped from a signed envelope: names the envelope, signer and delivery key. Written instead of 1002. |
 | 2012 | Error or Warning | `wrap` refused an envelope; `reason` says why. Error (investigate) for an unpinned signer, a bad signature, a replay or a failed decryption; warning for expiry, wrong service and the like. |
 | 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK. |
-| 1016 | Information | A DEK was re-wrapped under the service's current KEK (`hkdfguard.exe rewrap` or `hkdfguard_rewrap_dek`): old and new payload SHA-256 and KEK fingerprints, key store, `dek_created_at`, and the key file when the CLI did it. |
+| 1016 | Information or Warning | A DEK was re-wrapped under the service's current KEK (`hkdfguard.exe rewrap` or `hkdfguard_rewrap_dek`): old and new payload SHA-256 and KEK fingerprints, old and new key store, `dek_created_at`, and the key file when the CLI did it. A warning when the key store changed: check that the file was one meant to move. The CLI writes it only once the key file holds the new payload. |
+| 1017 | Warning | Under `PreferTpm`, a payload wrapped under the software key store was used for a service that also has a TPM KEK. Re-wrap the remaining key files, then retire the software KEK. Once per process. |
 | 2014 | Warning | A DEK was refused or its session ended by a [payload age limit](#payload-age-limits): `limit=encrypt` or `limit=max`, `dek_created_at`, the key file or `payload_sha256`, and `future=true` for a payload dated ahead. Once per payload and limit per process. |
 
 Wrap and unwrap events include a SHA-256 of the wrapped payload, so each unwrap can be

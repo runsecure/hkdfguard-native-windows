@@ -146,8 +146,9 @@ namespace hkdfguard {
 
     void LogDekRewrapped(const std::string &service, const uint8_t *oldPayload, size_t oldPayloadLen,
                          const uint8_t *payload, size_t payloadLen, const uint8_t oldKekFingerprint[32],
-                         const uint8_t kekFingerprint[32], uint8_t providerType, uint64_t dekCreatedAt,
-                         const std::wstring *keyFile) noexcept {
+                         const uint8_t kekFingerprint[32], uint8_t oldProviderType, uint8_t providerType,
+                         uint64_t dekCreatedAt, const std::wstring *keyFile) noexcept {
+        g_sink += oldProviderType;
         Touch(service.data(), service.size());
         Touch(oldPayload, oldPayloadLen);
         Touch(payload, payloadLen);
@@ -157,6 +158,15 @@ namespace hkdfguard {
             Touch(keyFile->data(), keyFile->size() * sizeof(wchar_t));
         }
         g_sink += providerType + dekCreatedAt;
+    }
+
+    void LogRewrapNotWritten(const std::string &service, const std::wstring &keyFile) noexcept {
+        Touch(service.data(), service.size());
+        Touch(keyFile.data(), keyFile.size() * sizeof(wchar_t));
+    }
+
+    void LogLowerProviderPayload(const std::string &service) noexcept {
+        Touch(service.data(), service.size());
     }
 
     void LogSessionKeyFileRefused(AuditOp op, const std::wstring &keyFile, int32_t code) noexcept {

@@ -154,6 +154,8 @@ $isAdminRun = (New-Object System.Security.Principal.WindowsPrincipal(
 $pinnedModel = $false
 $pinnedClassical = $false
 $priorClassical = $null
+$pinnedStorage = $false # set by 13d while it changes KeyStoragePolicy
+$priorStorage = $null
 if ($priorModel -eq 1) {
     Write-Host "[WARN] SecurityModel is already 1 (developer) on this machine. If that isn't deliberate, an interrupted test run may have left it: remove HKLM\Software\Policies\HkdfGuard\SecurityModel." -ForegroundColor Yellow
 }
@@ -223,7 +225,10 @@ try {
             @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--force"), 'is not valid for `rewrap`'),
             @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--dek-stdin"), 'is not valid for `rewrap`'),
             @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--group", "x"), 'is not valid for `rewrap`'),
-            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--bogus"), 'unrecognized argument for `rewrap`'))) {
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--bogus"), 'unrecognized argument for `rewrap`'),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "-fp", "abc"), "--fingerprint must be exactly 64 hex characters"),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "-fp", ("g" * 64)), "--fingerprint must contain only hex characters"),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "-fp", ("a" * 64), "--fingerprint", ("a" * 64)), "give --fingerprint at most once"))) {
         $r = Invoke-Cli $case[0]
         Check (($r.ExitCode -eq 2) -and ($r.StdErr.Contains($case[1]))) "rewrap usage error: $($case[0] -join ' ')"
     }
@@ -1053,6 +1058,117 @@ try {
             }
         }
 
+        # ---- 13c. rewrap (spec 17.6): a file already under the current ----
+        #           KEK is left alone (exit 1, or 0 with --fingerprint naming
+        #           it); a wrong --fingerprint changes nothing; and an access
+        #           list that isn't wrap's shape is refused (CLI-5).
+        if ($kekFingerprint -and (Test-Path -LiteralPath $ownerOnlyFile) -and (Test-Path -LiteralPath $groupedFile)) {
+            function Get-FileHashHex([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower() }
+            $rewrapStart = (Get-Date).AddSeconds(-2)
+            $before = Get-FileHashHex $ownerOnlyFile
+            $r = Invoke-Cli @("rewrap", "-kf", $ownerOnlyFile, "-sn", $serviceName)
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "is unchanged: it is already under service") -and
+                   ($r.StdErr.Contains("pass --fingerprint $kekFingerprint"))) "rewrap of a file already under the current KEK exits 1, naming --fingerprint"
+            if ($r.ExitCode -ne 1) { Write-Host "    stdout: $($r.StdOut)"; Write-Host "    stderr: $($r.StdErr)" }
+            $r = Invoke-Cli @("rewrap", "-kf", $groupedFile, "-sn", $serviceName, "-fp", $kekFingerprint)
+            Check (($r.ExitCode -eq 0) -and ($r.StdOut -match "is unchanged: .*; nothing was re-wrapped")) "rewrap --fingerprint naming the current KEK exits 0 and changes nothing (a file wrap --group wrote passes the shape check)"
+            if ($r.ExitCode -ne 0) { Write-Host "    stderr: $($r.StdErr)" }
+            $wrongFp = if ($kekFingerprint.StartsWith("0")) { "1" + $kekFingerprint.Substring(1) } else { "0" + $kekFingerprint.Substring(1) }
+            $r = Invoke-Cli @("rewrap", "-kf", $ownerOnlyFile, "-sn", $serviceName, "-fp", $wrongFp)
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "fingerprint mismatch for service") -and ($r.StdErr -match "was not touched")) "rewrap with a wrong --fingerprint exits 1"
+            Check ((Get-FileHashHex $ownerOnlyFile) -eq $before) "the refused and no-op rewraps leave the key file's bytes as they were"
+            Check ((Find-HkdfEvent -Since $rewrapStart -Id 1016 -Needle "'$serviceName'").Count -eq 0) "a rewrap that changes nothing writes no event 1016"
+
+            # CLI-5: each original below has one change to wrap's access list.
+            function Edit-KeyFileAcl([string]$path, [string]$sid, [System.Security.AccessControl.FileSystemRights]$rights,
+                                     [System.Security.AccessControl.AccessControlType]$type) {
+                $item = Get-Item -LiteralPath $path
+                $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    (New-Object System.Security.Principal.SecurityIdentifier($sid)), $rights, $type)))
+                $item.SetAccessControl($acl)
+            }
+            $shapeCases = @(
+                @("deny", $ownerOnlyFile, "S-1-5-32-559", "Read", "Deny", "has a Deny entry in its access list"),
+                @("extra", $groupedFile, "S-1-5-32-558", "Read", "Allow", "access beyond its owner's rights and one read-only principal"),
+                @("wider", $ownerOnlyFile, "S-1-5-32-559", "ReadAndExecute", "Allow", "access beyond its owner's rights and one read-only principal"),
+                @("everyone", $ownerOnlyFile, "S-1-1-0", "Read", "Allow", "grants read to an over-broad principal"))
+            foreach ($case in $shapeCases) {
+                $copy = Join-Path $workDir "shape-$($case[0]).key"
+                Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue
+                $group = if ($case[1] -eq $groupedFile) { @("--group", $aclGroup) } else { @() }
+                $w = Invoke-Cli (@("wrap", "--key-file-path", $copy, "--service-name", $serviceName, "--dek-stdin") + $group) -StdIn $dekB64
+                if ($w.ExitCode -ne 0) { Check $false "rewrap shape case $($case[0]): test setup: wrap ($($w.StdErr))"; continue }
+                Edit-KeyFileAcl $copy $case[2] $case[3] $case[4]
+                $hash = Get-FileHashHex $copy
+                $r = Invoke-Cli @("rewrap", "-kf", $copy, "-sn", $serviceName, "-fp", $kekFingerprint)
+                Check (($r.ExitCode -eq 1) -and $r.StdErr.Contains($case[5]) -and $r.StdErr.Contains("not a key file as wrap writes it; nothing was changed") -and
+                       ((Get-FileHashHex $copy) -eq $hash)) "rewrap refuses an original whose access list $($case[5]) ($($case[0])), unchanged"
+                if ($r.ExitCode -ne 1 -or -not $r.StdErr.Contains($case[5])) { Write-Host "    stdout: $($r.StdOut)"; Write-Host "    stderr: $($r.StdErr)" }
+                Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        # ---- 13d. rewrap across providers (F7, F9): a key file under a ----
+        #           Software KSP KEK moves to a TPM KEK made beside it under
+        #           PreferTpm. Event 1016 is written after the file is
+        #           replaced, as a warning naming both providers, and the
+        #           CLI's unwrap of the software payload writes 1017. Needs a
+        #           TPM; skipped otherwise. Its own service, retired at the end.
+        $migService = "hkdfguardclirewrap"
+        $pinnedStorage = $true
+        try { $priorStorage = (Get-ItemProperty -Path $policyKey -Name KeyStoragePolicy -ErrorAction Stop).KeyStoragePolicy } catch { $priorStorage = $null }
+        Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value 2
+        $pSw = Invoke-Cli @("provision", "--service-name", $migService)
+        $swFp = $null
+        if ($pSw.StdOut -match "fingerprint: ([0-9a-f]{64}) -- ") { $swFp = $Matches[1] }
+        Check (($pSw.ExitCode -eq 0) -and $swFp) "rewrap across providers: test setup: a Software KSP KEK"
+        $migFile = Join-Path $workDir "migrate.key"
+        Remove-Item -LiteralPath $migFile -Force -ErrorAction SilentlyContinue
+        $w = Invoke-Cli @("wrap", "--key-file-path", $migFile, "--service-name", $migService, "--dek-stdin", "--group", $aclGroup) -StdIn $dekB64
+        Check (($w.ExitCode -eq 0) -and ([System.IO.File]::ReadAllBytes($migFile)[1] -eq 2)) "rewrap across providers: test setup: a key file under the software KEK"
+        Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value 0
+        $pTpm = Invoke-Cli @("provision", "--service-name", $migService)
+        $tpmFp = $null
+        if ($pTpm.StdOut -match "fingerprint: ([0-9a-f]{64}) -- ") { $tpmFp = $Matches[1] }
+        $st = Invoke-Cli @("status", "-sn", $migService)
+        if (($pTpm.ExitCode -eq 0) -and $tpmFp -and ($tpmFp -ne $swFp) -and ($st.StdOut -match "provider: Microsoft Platform Crypto Provider")) {
+            $migStart = (Get-Date).AddSeconds(-2)
+            $oldHash = Get-FileHashHex $migFile
+            $r = Invoke-Cli @("rewrap", "-kf", $migFile, "-sn", $migService)
+            Check (($r.ExitCode -eq 0) -and ($r.StdOut -match "re-wrapped .*old KEK $swFp, new KEK $tpmFp, dek_created_at \d{4}-")) "rewrap moves a software key file to the TPM KEK, printing both fingerprints"
+            if ($r.ExitCode -ne 0) { Write-Host "    stdout: $($r.StdOut)"; Write-Host "    stderr: $($r.StdErr)" }
+            $newBytes = [System.IO.File]::ReadAllBytes($migFile)
+            Check ($newBytes[1] -eq 1) "the re-wrapped key file is a Platform Crypto Provider payload"
+            $acl = Get-KeyFileAces $migFile
+            Check ($acl.Protected -and $acl.Aces.Count -eq 2 -and ($acl.Aces -contains $groupSid)) "the re-wrapped key file keeps wrap's access list: the caller and the same reader"
+            $newHash = Get-FileHashHex $migFile
+            $evt = @(Find-HkdfEvent -Since $migStart -Id 1016 -Needle "payload_sha256=$newHash")
+            Check (($evt.Count -eq 1) -and ($evt[0].Level -eq 3) -and
+                   ([string]$evt[0].Properties[0].Value).Contains("old_payload_sha256=$oldHash") -and
+                   ([string]$evt[0].Properties[0].Value).Contains("old_provider='Microsoft Software Key Storage Provider") -and
+                   ([string]$evt[0].Properties[0].Value).Contains("key_file=")) "the re-wrap's 1016 is a warning naming the old provider, the key file and the payload written to it"
+            $lower = @(Find-HkdfEvent -Since $migStart -Id 1017 -Needle "'$migService'")
+            Check (($lower.Count -ge 1) -and ($lower[0].Level -eq 3)) "unwrapping a software payload beside a TPM KEK writes the lower-provider warning (1017)"
+            $r = Invoke-Cli @("rewrap", "-kf", $migFile, "-sn", $migService, "-fp", $tpmFp)
+            Check (($r.ExitCode -eq 0) -and ($r.StdOut -match "nothing was re-wrapped") -and ((Get-FileHashHex $migFile) -eq $newHash)) "a second rewrap with --fingerprint is a no-op that exits 0"
+            $rt = Invoke-Cli @("retire", "-sn", $migService, "-fp", $tpmFp, "--provider", "tpm")
+            Check ($rt.ExitCode -eq 0) "rewrap across providers: cleanup: retire the TPM KEK"
+        } else {
+            Write-Host "[SKIP] rewrap across providers: no TPM KEK could be made beside the software one" -ForegroundColor Yellow
+        }
+        if ($swFp) {
+            $rt = Invoke-Cli @("retire", "-sn", $migService, "-fp", $swFp, "--provider", "software")
+            Check ($rt.ExitCode -eq 0) "rewrap across providers: cleanup: retire the software KEK"
+            if ($rt.ExitCode -ne 0) { Write-Host "    stderr: $($rt.StdErr)" }
+        }
+        if ($null -eq $priorStorage) {
+            Remove-ItemProperty -Path $policyKey -Name KeyStoragePolicy -ErrorAction SilentlyContinue
+        } else {
+            Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value $priorStorage
+        }
+        $pinnedStorage = $false
+
         # ---- 14. retire: refuses anything but the exact KEK, then deletes it. ----
         #          Doubles as this test's cleanup, so repeated runs don't
         #          accumulate persisted keys.
@@ -1311,6 +1427,13 @@ finally {
             Remove-ItemProperty -Path $policyKey -Name SecurityModel -ErrorAction SilentlyContinue
         } else {
             Set-ItemProperty -Path $policyKey -Name SecurityModel -Type DWord -Value $priorModel
+        }
+    }
+    if ($pinnedStorage) {
+        if ($null -eq $priorStorage) {
+            Remove-ItemProperty -Path $policyKey -Name KeyStoragePolicy -ErrorAction SilentlyContinue
+        } else {
+            Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value $priorStorage
         }
     }
     if ($pinnedClassical) {

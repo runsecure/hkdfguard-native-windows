@@ -198,12 +198,28 @@ namespace hkdfguard {
     void LogDekAgeLimit(AuditOp op, const std::string &service, const std::wstring &sourceFields,
                         uint64_t dekCreatedAt, const wchar_t *limitName, bool future) noexcept;
 
-    // A DEK was re-wrapped (1016, information). `keyFile` is the key file
-    // hkdfguard.exe rewrap replaced, or null for hkdfguard_rewrap_dek.
+    // A DEK was re-wrapped (1016; spec 17.7): information, or a warning
+    // when `oldProviderType` and `providerType` differ - a payload moved
+    // from one provider to another, which an administrator checks against
+    // the key files meant to move. `keyFile` is the key file hkdfguard.exe
+    // rewrap replaced, or null for hkdfguard_rewrap_dek.
     void LogDekRewrapped(const std::string &service, const uint8_t *oldPayload, size_t oldPayloadLen,
                          const uint8_t *payload, size_t payloadLen, const uint8_t oldKekFingerprint[32],
-                         const uint8_t kekFingerprint[32], uint8_t providerType, uint64_t dekCreatedAt,
-                         const std::wstring *keyFile) noexcept;
+                         const uint8_t kekFingerprint[32], uint8_t oldProviderType, uint8_t providerType,
+                         uint64_t dekCreatedAt, const std::wstring *keyFile) noexcept;
+
+    // hkdfguard.exe rewrap re-wrapped `keyFile`'s DEK but did not write the
+    // new payload to it (2005, error; spec 17.6 step 7): the file could not
+    // be staged or replaced, or the CLI refused the result. Written in place
+    // of the 1016 a replaced file gets, so no 1016 names a payload that
+    // exists nowhere.
+    void LogRewrapNotWritten(const std::string &service, const std::wstring &keyFile) noexcept;
+
+    // A Software KSP payload was unwrapped or re-wrapped for `service`, which
+    // also has a TPM KEK, under PreferTpm (1017, warning; Windows only, see
+    // docs/specs/aead-sessions-v1-windows.md section 7). The caller writes it
+    // once per process.
+    void LogLowerProviderPayload(const std::string &service) noexcept;
 
     // ---- Envelope delivery (docs/specs/dek-delivery-v1.md section 11).
     // Written by hkdfguard.exe (delivery_host.cpp); their messages live in

@@ -76,6 +76,15 @@ namespace hkdfguard {
         const std::wstring& service);
 
     //
+    // Whether the service's version 1 KEK exists in the Platform Crypto
+    // Provider, whatever the policy: false when the TPM can't be used.
+    // Throws HkdfGuardError when the answer can't be had (access denied,
+    // a provider error). For the lower-provider warning (reveal_core.cpp).
+    //
+    bool TpmKekExists(
+        const std::wstring& service);
+
+    //
     // Creates the KEK if missing, or verifies it if present.
     //
     // Responsibilities:

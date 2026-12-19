@@ -36,6 +36,7 @@
 #include "hkdf_errors.h"
 #include "kek_v2.h" // DeleteV2Kek
 #include "key_file.h" // IsRelativeKeyFilePath, ResolveRelativeKeyFilePath
+#include "reveal_core.h" // TestResetLowerProviderWarning
 #include "policy.h"
 #include "secure_pages.h" // SetTestVirtualLockFault, kMemProt*
 #include "wire_format.h"
@@ -837,7 +838,8 @@ void KeyFileErrorChecks() {
         hkdfguard::LogSessionKeyFileRefused(hkdfguard::AuditOp::Decrypt, forged, HKDFGUARD_ERR_FILE_UNTRUSTED);
         const std::array<uint8_t, 32> zeros{};
         hkdfguard::LogDekRewrapped("svc", zeros.data(), zeros.size(), zeros.data(), zeros.size(), zeros.data(),
-                                   zeros.data(), 0, 0, &forged);
+                                   zeros.data(), 0, 0, 0, &forged);
+        hkdfguard::LogRewrapNotWritten("svc", forged);
         const std::wstring want = L"\"C:\\k\\x22ey\\x0d\\x0aresult=OK key_file=\\x22C:\\real.key\\u2028.key\"";
         std::vector<CapturedEvent> all = TakeEvents();
         const std::vector<CapturedEvent> refused = WithId(all, 2003);
@@ -849,6 +851,12 @@ void KeyFileErrorChecks() {
               "audit: 2003 quotes a key-file path, escaping its quote, line break and line separator");
         Check(std::ranges::any_of(all, [&](const CapturedEvent& e) { return Contains(e.text, L"key_file=" + want); }),
               "audit: the rewrap event quotes a key-file path the same way");
+        const std::vector<CapturedEvent> notWritten = WithId(all, 2005);
+        Check(notWritten.size() == 1 && notWritten[0].type == EVENTLOG_ERROR_TYPE &&
+                  Contains(notWritten[0].text, L"hkdfguard_rewrap_dek failed for service 'svc': HKDFGUARD_ERR_FILE_IO") &&
+                  Contains(notWritten[0].text, L"key_file=" + want) &&
+                  Contains(notWritten[0].text, L"the new payload was not written to the key file, which is unchanged"),
+              "audit: a re-wrap the CLI did not write is 2005 (error), naming the key file, quoted (spec 17.6 step 7)");
         Check(clean, "audit: no event written for such a path holds a raw line break");
     }
 
@@ -2565,9 +2573,18 @@ void RewrapChecks(const Fixture& f) {
               len == HKDFGUARD_WRAPPED_MAX_LEN,
           "rewrap: a size probe gets HKDFGUARD_WRAPPED_MAX_LEN");
     len = static_cast<int>(out.size());
+    (void)TakeEvents();
     const int rc = hkdfguard_rewrap_dek(kService, payload.data(), static_cast<int>(payload.size()), out.data(), &len);
     Check(rc == HKDFGUARD_OK && len == HKDFGUARD_WRAPPED_MAX_LEN, "rewrap: succeeds" + Code(rc));
     out.resize(static_cast<size_t>(len));
+    // Through the C ABI, 1016 is written at once (spec 17.6); the same
+    // provider before and after is information, and names both (17.7).
+    const std::vector<CapturedEvent> rewrapped = WithId(TakeEvents(), 1016);
+    Check(rewrapped.size() == 1 && rewrapped[0].type == EVENTLOG_INFORMATION_TYPE &&
+              Contains(rewrapped[0].text, L"old_provider='Microsoft Software Key Storage Provider (provider_type 2)'") &&
+              Contains(rewrapped[0].text, L" provider='Microsoft Software Key Storage Provider (provider_type 2)'") &&
+              !Contains(rewrapped[0].text, L"moved to another provider"),
+          "rewrap: one event 1016, information, naming old_provider and provider, both the Software KSP");
     Check(DekCreatedAtOf(out) == DekCreatedAtOf(payload), "rewrap: dek_created_at is kept");
     Check(!std::equal(payload.begin() + hkdfguard::kSaltOffset, payload.begin() + hkdfguard::kDekCreatedAtOffset,
                       out.begin() + hkdfguard::kSaltOffset) &&
@@ -2604,6 +2621,81 @@ void RewrapChecks(const Fixture& f) {
     Check(hkdfguard_rewrap_dek(kService, payload.data(), 139, target.data(), &len) == HKDFGUARD_ERR_PAYLOAD_MALFORMED &&
               std::ranges::all_of(target, [](uint8_t b) { return b == 0; }),
           "rewrap: a truncated payload is PAYLOAD_MALFORMED, `out` zeroed");
+}
+
+// The lower-provider warning (F7; spec 17.7, docs/specs/aead-sessions-v1-
+// windows.md section 7) and 1016 across providers. A Software KSP payload
+// under SoftwareOnly is never checked against the TPM. Under PreferTpm,
+// with a TPM KEK beside the software one, the first such payload opened
+// writes 1017 once per process, and re-wrapping it moves it to the TPM
+// with a 1016 that is a warning. Needs a TPM that can hold a version 2 KEK;
+// skipped otherwise.
+void LowerProviderChecks(const Fixture& f) {
+    const std::vector<uint8_t> payload = Fixture::Wrap(kService, f.dek); // SoftwareOnly is pinned: Software KSP
+    Check(payload.size() == HKDFGUARD_WRAPPED_MAX_LEN &&
+              payload[hkdfguard::kProviderTypeOffset] == hkdfguard::kProviderTypeSoftware,
+          "lower provider: test setup: a Software KSP payload");
+    std::vector<uint8_t> dek(HKDFGUARD_DEK_LEN);
+    auto unwrap = [&](const std::vector<uint8_t>& p) {
+        int dek_len = HKDFGUARD_DEK_LEN;
+        const int rc = hkdfguard_unwrap_dek(kService, p.data(), static_cast<int>(p.size()), dek.data(), &dek_len);
+        SecureZeroMemory(dek.data(), dek.size());
+        return rc;
+    };
+
+    hkdfguard::TestResetLowerProviderWarning();
+    (void)TakeEvents();
+    Check(unwrap(payload) == HKDFGUARD_OK && WithId(TakeEvents(), 1017).empty(),
+          "lower provider: under SoftwareOnly a Software KSP payload writes no 1017");
+
+    struct RestorePolicy {
+        ~RestorePolicy() { hkdfguard::SetTestPolicyOverride(std::nullopt); }
+    } restore;
+    hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::PreferTpm);
+    bool tpm = false;
+    try {
+        hkdfguard::CreateV2Kek(Wide(kService)); // PreferTpm: a TPM KEK beside the software one, if a TPM can hold it
+        tpm = hkdfguard::V2TpmKekExists(Wide(kService));
+    } catch (const hkdfguard::HkdfGuardError& e) {
+        std::printf("       lower provider: no TPM KEK (%d: %s)\n", e.code(), e.what());
+    }
+    if (!tpm) {
+        Skip("lower provider: event 1017 and a 1016 across providers (no TPM that can hold a version 2 KEK)");
+        return;
+    }
+    (void)TakeEvents();
+    hkdfguard::TestResetLowerProviderWarning();
+    const int first = unwrap(payload);
+    const int second = unwrap(payload);
+    const std::vector<CapturedEvent> warned = WithId(TakeEvents(), 1017);
+    Check(first == HKDFGUARD_OK && second == HKDFGUARD_OK,
+          "lower provider: PreferTpm still opens a Software KSP payload beside a TPM KEK" + Code(first));
+    Check(warned.size() == 1 && warned[0].type == EVENTLOG_WARNING_TYPE &&
+              Contains(warned[0].text, L"for service '" + Wide(kService) + L"', which also has a KEK in Microsoft "
+                                       L"Platform Crypto Provider") &&
+              Contains(warned[0].text, L"Logged once per process"),
+          "lower provider: the first such payload writes one 1017 (warning), the second none");
+
+    std::vector<uint8_t> moved(HKDFGUARD_WRAPPED_MAX_LEN);
+    int len = static_cast<int>(moved.size());
+    const int rc = hkdfguard_rewrap_dek(kService, payload.data(), static_cast<int>(payload.size()), moved.data(), &len);
+    const std::vector<CapturedEvent> events = TakeEvents();
+    const std::vector<CapturedEvent> across = WithId(events, 1016);
+    Check(rc == HKDFGUARD_OK && moved[hkdfguard::kProviderTypeOffset] == hkdfguard::kProviderTypeTpm,
+          "lower provider: rewrap moves the payload to the TPM KEK" + Code(rc));
+    Check(across.size() == 1 && across[0].type == EVENTLOG_WARNING_TYPE &&
+              Contains(across[0].text, L"old_provider='Microsoft Software Key Storage Provider (provider_type 2)'") &&
+              Contains(across[0].text, L" provider='Microsoft Platform Crypto Provider (TPM, provider_type 1)'") &&
+              Contains(across[0].text, L"moved to another provider"),
+          "lower provider: a re-wrap across providers is a 1016 warning naming both (spec 17.7)");
+    Check(WithId(events, 1017).empty(), "lower provider: 1017 is not written again for the re-wrap");
+    Check(unwrap(moved) == HKDFGUARD_OK, "lower provider: the moved payload opens under the TPM KEK");
+
+    try {
+        hkdfguard::DeleteV2Kek(Wide(kService), hkdfguard::kProviderTypeTpm, hkdfguard::kCurrentKeyId);
+    } catch (...) {
+        std::printf("       cleanup: could not delete the test TPM KEK\n");
+    }
 }
 
 void ElevatedChecks() {
@@ -2649,6 +2741,7 @@ void ElevatedChecks() {
     Guarded("slow open", [&] { SlowOpenChecks(f); });
     Guarded("DEK age limits", [&] { AgeLimitChecks(f); });
     Guarded("rewrap", [&] { RewrapChecks(f); });
+    Guarded("lower provider", [&] { LowerProviderChecks(f); });
     Guarded("concurrency", [&] {
         const ScopedWorkingSet room(64);
         Check(room.ok(), "concurrency: test setup: raise this process's minimum working set (the host's part, "

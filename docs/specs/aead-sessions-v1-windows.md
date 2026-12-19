@@ -263,31 +263,48 @@ authenticated ProviderType names. Which payloads a host accepts depends on its
 A re-wrap uses the KEK the service's policy selects now. Under `PreferTpm` with a TPM KEK,
 re-wrapping a Software KSP payload moves it to the TPM.
 
-**Lower-provider warning.** Windows has no flag like Linux's to key a migration warning
-to. It writes one warning per process the first time a Software KSP payload is unwrapped
-or re-wrapped for a service that also has a TPM KEK. It adds no policy that blocks such
-payloads, so `PreferTpm` hosts keep working (decided 2026-12-18).
+**Lower-provider warning.**
+- Windows has no flag like Linux's to key a migration warning to. Instead it writes event
+  **1017** (Warning) once per process, the first time a Software KSP payload is unwrapped
+  or re-wrapped for a service that also has a TPM KEK.
+- It adds no policy that blocks such payloads, so `PreferTpm` hosts keep working (decided
+  2026-12-18).
+- The check runs only under `PreferTpm`, and only after a Software KSP payload has opened,
+  with the unwrap's transient secrets already wiped.
+- It costs one Platform Crypto Provider open per service. So each service is probed at most
+  once per process, for at most 256 services, and never again once 1017 is written.
+- A TPM that can't answer (access denied, busy) leaves the warning unwritten. The unwrap
+  is never failed.
+- 1017 is Windows-only. Linux numbers its own events after this table, and logs its
+  warning outside the event table.
 
-*Status:* not yet implemented: spec §17.7's `old_provider` field in event 1016, its
-Warning severity when the providers differ, and the warning above (§10).
+*Status:* implemented (§10).
 
 ---
 
 ## 8. `hkdfguard.exe rewrap` (spec §17.6)
 
 ```text
-hkdfguard.exe rewrap --key-file-path|-kf <path> --service-name|-sn <name>
+hkdfguard.exe rewrap --key-file-path|-kf <path> --service-name|-sn <name> [--fingerprint|-fp <64 hex>]
 ```
 
-Implemented today:
+In order:
 
 1. **Authorization:** `wrap`'s rules. Under the production model only an elevated
    administrator or a deployer may persist a key file.
 2. **The read:** `hkdfguard_open_file`'s checks, on a path walked through handles with no
    reparse points followed.
-3. **The re-wrap:** done in the library's own code (`RewrapCore`), so the DEK never leaves
-   protected pages.
-4. **Replacement:** atomic, in the key file's own folder.
+3. **Before any provider is reached:** the folders must be ones `wrap` writes a key file in,
+   and the original's DACL must be the exact shape `wrap` writes (item 8).
+4. **Fingerprints** (spec §17.6 step 4): the service's current KEK is read with
+   `hkdfguard_kek_fingerprint` and compared with the payload's.
+   - `--fingerprint` not naming the current KEK → exit 1, file untouched.
+   - The payload already under the current KEK → no re-wrap and no event 1016. That exits 1,
+     naming `--fingerprint`, or exits 0 when `--fingerprint` was given.
+5. **The re-wrap:** done in the library's own code (`RewrapCore`), so the DEK never leaves
+   protected pages. It writes no 1016. The new payload's KEK must be the one read in step 4:
+   a KEK that changed in between is exit 1, file untouched.
+6. **Replacement:** atomic, in the key file's own folder.
    1. A temporary file is created with `FILE_CREATE` beside the original.
    2. It is given the new file's security descriptor, then the payload is written and
       flushed.
@@ -295,27 +312,22 @@ Implemented today:
    4. The temporary file is renamed over the original through the folder's handle
       (`NtSetInformationFile`, `FileRenameInformation` with `RootDirectory`).
    5. Any failure deletes the temporary file and leaves the original unchanged.
-5. **Ownership and access** (the Windows equivalent of spec §17.6 steps 2 and 6):
+7. **Events** (spec §17.6 step 7): 1016, naming the key file, only once the rename has
+   succeeded. Any failure after step 5 writes 2005 (`HKDFGUARD_ERR_FILE_IO`) naming the
+   key file instead, so no 1016 names a payload that exists nowhere.
+8. **Ownership and access** (the Windows equivalent of spec §17.6 steps 2 and 6; decided
+   2026-12-18):
+   - The original's DACL must be exactly what `wrap` writes, or it is refused, unchanged
+     (remediation CLI-5):
+     - protected;
+     - allow ACEs only, with no inheritance flags;
+     - one ACE granting the file's owner `FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE`;
+     - at most one more, granting exactly `FILE_GENERIC_READ` to a principal that
+       `IsOverBroadSid` doesn't refuse.
    - The new file is owned by the account that runs the command, as with `wrap`.
-   - It gets `wrap`'s protected DACL: the owner with full control, plus one reader taken
-     from the original.
-   - The reader is the one principal the original allows, other than its owner, the
-     caller, SYSTEM and Administrators. That principal gets read only, whatever rights it
-     had before. An original that allows more than one such principal is refused,
-     unchanged.
-   - Access is never widened: no other ACE of the original is copied.
+   - It gets `wrap`'s protected DACL, with the original's reader.
+   - Access is never widened: no other ACE can be carried over, since none is accepted.
    - So the Linux pre-check that the new file can keep its owner has no Windows step.
-
-Still to do (spec §17.6 as amended; §10):
-- `--fingerprint|-fp <64 hex>`;
-- a re-wrap that changes nothing exits 1 without `--fingerprint` (or 0 with a matching
-  one), leaving the file untouched and writing no event 1016;
-- the new payload's fingerprint is checked before the file is replaced;
-- event 1016 is written only after the replacement, and a failure after the re-wrap writes
-  the operation-failed event naming the key file. Today `RewrapCore` writes 1016 before
-  the file is replaced;
-- `rewrap` refuses an original whose DACL is not the exact shape `wrap` writes
-  (remediation CLI-5).
 
 ---
 
@@ -326,12 +338,13 @@ Still to do (spec §17.6 as amended; §10):
   fields, as the other events are.
 - **`dek_created_at`:** recorded as Unix seconds in events 1002 (wrap), 1003 (unwrap), 1008
   and 1010 (session opened), 1015 (envelope delivered), 1016 and 2014.
-- **1016, DEK re-wrapped:**
-  - Today: Information, with `service`, `old_payload_sha256`, `payload_sha256`,
-    `old_kek_fingerprint`, `kek_fingerprint`, `provider`, `dek_created_at`, and `key_file`
-    when the CLI re-wrapped a key file.
-  - Target: also `old_provider`, and Warning severity when the two providers differ (§7,
-    §10).
+- **1016, DEK re-wrapped:** `service`, `old_payload_sha256`, `payload_sha256`,
+  `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at`,
+  and `key_file` when the CLI re-wrapped a key file. Information, or Warning when the two
+  providers differ (§7). `hkdfguard_rewrap_dek` writes it at once. The CLI writes it after
+  the key file is replaced, and 2005 naming the key file when it isn't (§8).
+- **1017, lower-provider payload** (Windows only): Warning, with `service`. Written once per
+  process (§7).
 - **2014, age limit:** Warning, with `service`, `key_file` or `payload_sha256`,
   `dek_created_at`, `limit` (`encrypt` or `max`), and `future=true` for a future-dated
   payload.
@@ -346,9 +359,9 @@ Still to do (spec §17.6 as amended; §10):
 | §8, §16.9 | Budget entries created at first encryption, dropped below 2^16 | Done | AEAD-1 |
 | §17.1 | `dek_created_at` read only from authenticated bytes | Done | ABI-1 |
 | §17.4 | Age deadlines from every policy read; max age ends a failing session | Done | AEAD-3 |
-| §17.6 | `rewrap --fingerprint`, no-op refusal, 1016 after replacement, failure event | To do | Linux F1, F9 (not in the Windows brief) |
-| §17.6 | Mode rule | Windows equivalent in §8 item 5; exact-shape check to do | CLI-5 |
-| §17.7 | `old_provider` and Warning severity in 1016; the lower-provider warning (§7) | To do | Linux F7 (not in the Windows brief) |
+| §17.6 | `rewrap --fingerprint`, no-op refusal, 1016 after replacement, failure event | Done | Linux F1, F9 (not in the Windows brief) |
+| §17.6 | Mode rule | Done: the Windows equivalent in §8 item 8, with the exact-shape check | CLI-5 |
+| §17.7 | `old_provider` and Warning severity in 1016; the lower-provider warning (§7) | Done (1017) | Linux F7 (not in the Windows brief) |
 | `dek-delivery-v1.md` §5.3 | Refuse an envelope older than the newest accepted | Done | DEL-1 |
 
 Update the status column, and the matching "Status" notes above, in the same change as

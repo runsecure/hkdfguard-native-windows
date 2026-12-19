@@ -1583,11 +1583,27 @@ current KEK without it leaving protected memory and without changing its age. Th
 - **Rewrap zeroes `out`** across its declared capacity on every failure after the size
   check, and refuses an `out` that overlaps the payload (`fuzz_wrapped`,
   `test_aead_sessions`).
-- **The CLI's `rewrap` replaces the file atomically** by renaming a temporary file created
-  with `FILE_CREATE` in the same folder through the folder's handle
-  (`NtSetInformationFile`, `RootDirectory`, as delivery files are), with a protected DACL
-  granting the original single reader, after re-reading the original and refusing if it
-  changed.
+- **The CLI's `rewrap` replaces the file atomically.**
+  - It renames a temporary file, created with `FILE_CREATE` in the same folder, over the
+    original through the folder's handle (`NtSetInformationFile` with `RootDirectory`, as
+    delivery files are). It first re-reads the original, and refuses if it changed.
+  - The new file is owned by the caller, with a protected DACL granting the original's
+    single reader.
+  - The original must have the exact DACL `wrap` writes (remediation CLI-5). A Deny ACE, an
+    extra or inherited ACE, wider rights, or an over-broad reader is refused, so access is
+    never carried over from a file `wrap` didn't write.
+  - A re-wrap that changes nothing is refused unless `--fingerprint` names the current KEK.
+    The new payload's KEK is checked against the one read beforehand.
+  - Event 1016 is written only after the rename. Otherwise event 2005 names the key file
+    (spec 17.6, Linux F1 and F9).
+- **A re-wrap across key stores is visible** (spec 17.7, Linux F7).
+  - Event 1016 names `old_provider` and is a warning when it differs from `provider`.
+  - Under `PreferTpm`, the first Software KSP payload a process opens for a service that
+    also has a TPM KEK writes event 1017, once. Each service is probed at most once per
+    process, after the unwrap's transient secrets are wiped.
+  - No policy blocks such payloads: `PreferTpm` hosts keep working while they migrate.
+  - Tests: `test_aead_sessions` (lower provider, with a TPM) and `test_cli.ps1` 13c and
+    13d.
 - **Exports.** `HkdfGuard.dll` exports four new functions: the three wrapped-key functions
   and `hkdfguard_rewrap_dek`. The wall-clock seam compiles only under
   `HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE` (section 18.7).

@@ -58,6 +58,12 @@ namespace hkdfguard {
     // the decryption - uses the copy. Returns that copy and its fields, for
     // the caller's age check and audit record. Throws HkdfGuardError on any
     // failure.
+    //
+    // Under PreferTpm, a Software KSP payload that opens is checked against
+    // the TPM: if the service also has a TPM KEK there, event 1017 is
+    // written, once per process (docs/specs/aead-sessions-v1-windows.md
+    // section 7). Each service is probed at most once per process, and
+    // never once the event is written.
     RevealedPayload UnwrapCore(
         const std::string &normalized_service,
         std::span<const uint8_t> payload,
@@ -69,5 +75,9 @@ namespace hkdfguard {
     // fingerprint is compared - where a thread writing the caller's buffer
     // would have done the most harm. An empty function removes it.
     void SetTestUnwrapAfterKekOpenHook(std::function<void()> hook);
+
+    // Test seam: forgets the lower-provider warning and the services probed
+    // for it, so the next Software KSP payload is checked again.
+    void TestResetLowerProviderWarning();
 #endif
 } // namespace hkdfguard

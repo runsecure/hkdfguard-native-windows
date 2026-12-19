@@ -998,6 +998,27 @@ namespace hkdfguard {
             "invalid key storage policy");
     }
 
+    bool TpmKekExists(
+        const std::wstring& service)
+    {
+        try
+        {
+            return KekExistsOnProvider(
+                service,
+                TpmProviderName(),
+                kCurrentKeyId);
+        }
+        catch (const HkdfGuardError& e)
+        {
+            // No usable TPM: it holds no KEK this host can be using.
+            if (IsTpmUnusable(e))
+            {
+                return false;
+            }
+            throw;
+        }
+    }
+
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
     void SetTestTpmProviderNameOverride(std::optional<std::wstring> providerName)
     {
