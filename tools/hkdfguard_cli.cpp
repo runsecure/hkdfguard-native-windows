@@ -159,6 +159,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility> // std::cmp_*
 #include <vector>
 
@@ -866,7 +867,7 @@ namespace {
     // .NET's ToUpperInvariant does to the names the ports use, without
     // folding anything outside ASCII ("Café" binds "CAFé").
     std::vector<uint8_t> PortAad(const char *prefix, const std::string &secretName) {
-        std::vector<uint8_t> aad(prefix, prefix + std::strlen(prefix));
+        std::vector<uint8_t> aad(prefix, prefix + std::string_view(prefix).size());
         aad.reserve(aad.size() + secretName.size());
         for (const char c : secretName) {
             aad.push_back(static_cast<uint8_t>((c >= 'a' && c <= 'z') ? c - ('a' - 'A') : c));
@@ -2419,11 +2420,15 @@ namespace {
         if (hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_WRITE_DATA, kShareAll, FILE_OPEN,
                                              FILE_NON_DIRECTORY_FILE, nullptr, old, err)) {
             scrub = true;
-        } else if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND &&
-                   !hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, 0, kShareAll, FILE_OPEN,
-                                                     FILE_NON_DIRECTORY_FILE, nullptr, old, err) &&
-                   err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
-            throw CliError("failed to open " + path + " to replace it: " + FormatWin32Error(err));
+        } else if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+            // No write access to it: open it without any, to replace it
+            // unscrubbed. Gone meanwhile is the same as never there.
+            DWORD probeErr = 0;
+            if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, 0, kShareAll, FILE_OPEN,
+                                                  FILE_NON_DIRECTORY_FILE, nullptr, old, probeErr) &&
+                probeErr != ERROR_FILE_NOT_FOUND && probeErr != ERROR_PATH_NOT_FOUND) {
+                throw CliError("failed to open " + path + " to replace it: " + FormatWin32Error(probeErr));
+            }
         }
         if (!old.valid()) {
             WriteWrappedKeyFile(path, bytes, security);
@@ -5111,14 +5116,14 @@ namespace {
     struct SetupDeliveryDirsArgs {};
 
     ParseOutcome ParseSetupDeliveryDirsArgs(int argc, char *argv[], SetupDeliveryDirsArgs & /*out*/) {
-        for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (arg == "--help" || arg == "-h") {
-                return ParseOutcome::Help;
-            }
-            throw CliError("`setup-delivery-dirs` takes no arguments; got " + ShownArgument(arg));
+        if (argc <= 2) {
+            return ParseOutcome::Run;
         }
-        return ParseOutcome::Run;
+        const std::string arg = argv[2];
+        if (arg == "--help" || arg == "-h") {
+            return ParseOutcome::Help;
+        }
+        throw CliError("`setup-delivery-dirs` takes no arguments; got " + ShownArgument(arg));
     }
 
     void RunSetupDeliveryDirs(SetupDeliveryDirsArgs & /*args*/) {

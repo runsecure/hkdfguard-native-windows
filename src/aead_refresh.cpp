@@ -48,10 +48,10 @@ namespace hkdfguard::aead {
         // running holds a reference on it. (The pin of PinModuleForSessions
         // covers callbacks still pending.)
         HMODULE ThisModule() noexcept {
-            HMODULE module = nullptr;
+            HMODULE self = nullptr;
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(&ThisModule), &module);
-            return module;
+                               reinterpret_cast<LPCWSTR>(&ThisModule), &self);
+            return self;
         }
 
         // Impersonates a session's duplicated token on this pool thread for
@@ -113,11 +113,10 @@ namespace hkdfguard::aead {
             const uint64_t due = (std::min)(s.next_due, idle_at);
             const uint64_t delay_ms = due > now ? due - now : 1;
             // Negative: relative, in 100 ns units.
-            ULARGE_INTEGER relative;
-            relative.QuadPart = static_cast<ULONGLONG>(-static_cast<LONGLONG>(delay_ms * 10000));
+            const auto relative = static_cast<uint64_t>(-static_cast<int64_t>(delay_ms * 10000));
             FILETIME when;
-            when.dwLowDateTime = relative.LowPart;
-            when.dwHighDateTime = relative.HighPart;
+            when.dwLowDateTime = static_cast<DWORD>(relative & 0xFFFFFFFFu);
+            when.dwHighDateTime = static_cast<DWORD>(relative >> 32);
             SetThreadpoolTimer(s.timer, &when, 0, 1000);
         }
 
@@ -473,9 +472,9 @@ namespace hkdfguard::aead {
         if (g_pinned) {
             return;
         }
-        HMODULE module = nullptr;
+        HMODULE self = nullptr;
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                                reinterpret_cast<LPCWSTR>(&PinModuleForSessions), &module)) {
+                                reinterpret_cast<LPCWSTR>(&PinModuleForSessions), &self)) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "pinning the module failed");
         }
         g_pinned = true;
@@ -484,11 +483,11 @@ namespace hkdfguard::aead {
     void StartRefresher(Session &s) {
         InitializeThreadpoolEnvironment(&s.environment);
         s.environment_ready = true;
-        const HMODULE module = ThisModule();
-        if (module == nullptr) {
+        const HMODULE self = ThisModule();
+        if (self == nullptr) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "GetModuleHandleExW failed");
         }
-        SetThreadpoolCallbackLibrary(&s.environment, module);
+        SetThreadpoolCallbackLibrary(&s.environment, self);
         s.timer = CreateThreadpoolTimer(TimerCallback, &s, &s.environment);
         if (s.timer == nullptr) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "CreateThreadpoolTimer failed");

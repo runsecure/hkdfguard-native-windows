@@ -666,14 +666,14 @@ namespace hkdfguard {
         SessionPolicy policy;
         policy.refresh_seconds = read(kSessionRefreshSecondsValue, 1, 300, defaults.refresh_seconds);
         policy.max_refresh_failures = read(kSessionMaxRefreshFailuresValue, 0, 100, defaults.max_refresh_failures);
-        policy.allow_fail_open = read(kSessionAllowFailOpenValue, 0, 1, defaults.allow_fail_open ? 1 : 0) == 1;
+        policy.allow_fail_open = read(kSessionAllowFailOpenValue, 0, 1, uint32_t{defaults.allow_fail_open}) == 1;
         policy.idle_seconds = read(kSessionIdleSecondsValue, 1, 86400, defaults.idle_seconds);
         policy.max_sessions = read(kSessionMaxSessionsValue, 1, kMaxSessionsCeiling, defaults.max_sessions);
         policy.max_wrapped_sessions =
             read(kSessionMaxWrappedSessionsValue, 1, kMaxWrappedSessionsCeiling, defaults.max_wrapped_sessions);
         policy.require_locked_memory =
-            read(kSessionRequireLockedMemoryValue, 0, 1, defaults.require_locked_memory ? 1 : 0) == 1;
-        policy.use_vbs_enclave = read(kSessionUseVbsEnclaveValue, 0, 1, defaults.use_vbs_enclave ? 1 : 0) == 1;
+            read(kSessionRequireLockedMemoryValue, 0, 1, uint32_t{defaults.require_locked_memory}) == 1;
+        policy.use_vbs_enclave = read(kSessionUseVbsEnclaveValue, 0, 1, uint32_t{defaults.use_vbs_enclave}) == 1;
 
         if (!valid || !SessionPolicyValid(policy))
         {

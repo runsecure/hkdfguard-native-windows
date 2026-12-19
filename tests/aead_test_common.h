@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace aead_test {
@@ -61,7 +62,7 @@ inline void Guarded(const std::string& section, const std::function<void()>& bod
 
 inline std::vector<uint8_t> FromHex(const char* hex) {
     std::vector<uint8_t> out;
-    const size_t n = std::strlen(hex);
+    const size_t n = std::string_view(hex).size();
     for (size_t i = 0; i + 1 < n; i += 2) {
         auto nibble = [](char c) -> uint8_t {
             return static_cast<uint8_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);

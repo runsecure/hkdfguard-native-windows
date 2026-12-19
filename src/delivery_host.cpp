@@ -135,32 +135,36 @@ namespace hkdfguard::delivery {
         // What every delivery-key setup call checks first: the capability,
         // the policy, who may run it, the service's KEK (its provider and
         // fingerprint for the record), and the delivery directory. Then
-        // takes the key-management lock.
+        // takes the key-management lock. Built in place and never moved:
+        // it holds that lock until the call is done.
         struct Setup {
             DeliveryPolicy policy;
             uint8_t provider_type = 0;
             uint8_t kek_fingerprint[32] = {};
             std::optional<DeliveryDir> dir;
             FileLock lock;
-        };
 
-        Setup BeginSetup(const std::string &service) {
-            RequireCapability();
-            Setup setup;
-            setup.policy = LoadDeliveryPolicy();
-            if (LoadSecurityModel() != SecurityModel::Developer && !Elevated()) {
-                Refuse(HKDFGUARD_ERR_KEK_ACCESS_DENIED,
-                       "under the production security model only an elevated administrator manages delivery keys");
+            explicit Setup(const std::string &service) {
+                RequireCapability();
+                policy = LoadDeliveryPolicy();
+                if (LoadSecurityModel() != SecurityModel::Developer && !Elevated()) {
+                    Refuse(HKDFGUARD_ERR_KEK_ACCESS_DENIED,
+                           "under the production security model only an elevated administrator manages delivery keys");
+                }
+                {
+                    const std::unique_ptr<V2Kek> kek = OpenV2KekForWrap(ServiceToWide(service)); // KEK_NOT_FOUND
+                    kek->Fingerprint(kek_fingerprint);
+                    provider_type = kek->provider_type();
+                }
+                dir.emplace(DeliveryDir::Open(policy.key_dir));
+                lock = dir->LockKeyManagement();
             }
-            {
-                const std::unique_ptr<V2Kek> kek = OpenV2KekForWrap(ServiceToWide(service)); // KEK_NOT_FOUND
-                kek->Fingerprint(setup.kek_fingerprint);
-                setup.provider_type = kek->provider_type();
-            }
-            setup.dir.emplace(DeliveryDir::Open(setup.policy.key_dir));
-            setup.lock = setup.dir->LockKeyManagement();
-            return setup;
-        }
+            ~Setup() = default;
+            Setup(const Setup &) = delete;
+            Setup &operator=(const Setup &) = delete;
+            Setup(Setup &&) = delete;
+            Setup &operator=(Setup &&) = delete;
+        };
 
         // A new delivery key for `service`: a seed from the OS generator
         // straight into protected memory, its encapsulation key, and the
@@ -419,7 +423,7 @@ namespace hkdfguard::delivery {
             uint8_t kek_fingerprint[32] = {};
         };
         const Result result = AuditedSetup(AuditOp::DeliveryKeyCreate, service, [&] {
-            Setup setup = BeginSetup(service);
+            Setup setup(service);
             Result r;
             r.provider_type = setup.provider_type;
             std::memcpy(r.kek_fingerprint, setup.kek_fingerprint, sizeof(r.kek_fingerprint));
@@ -447,7 +451,7 @@ namespace hkdfguard::delivery {
 
     RotatedKey RotateDeliveryKey(const std::string &service) {
         const RotatedKey rotated = AuditedSetup(AuditOp::DeliveryKeyRotate, service, [&] {
-            Setup setup = BeginSetup(service);
+            Setup setup(service);
             const std::optional<DeliveryKeyFile> current = setup.dir->ReadKeyFile(service, false);
             if (!current.has_value()) {
                 Refuse(HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND,
@@ -480,7 +484,7 @@ namespace hkdfguard::delivery {
 
     void RetireDeliveryKey(const std::string &service, const Fingerprint &id) {
         AuditedSetup(AuditOp::DeliveryKeyRetire, service, [&] {
-            Setup setup = BeginSetup(service);
+            Setup setup(service);
             const std::optional<DeliveryKeyFile> current = setup.dir->ReadKeyFile(service, false);
             const std::optional<DeliveryKeyFile> previous = setup.dir->ReadKeyFile(service, true);
             if (previous.has_value() && IdOf(previous->ek) == id) {

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 
 namespace hkdfguard::delivery {
     namespace {
@@ -103,12 +104,12 @@ namespace hkdfguard::delivery {
         // parameter set name, the key - built in `out`, which is exactly
         // BlobLen(parameter_set, key.size()) bytes.
         size_t BlobLen(const wchar_t *parameter_set, size_t key_len) {
-            return sizeof(BCRYPT_PQDSA_KEY_BLOB) + (wcslen(parameter_set) + 1) * sizeof(wchar_t) + key_len;
+            return sizeof(BCRYPT_PQDSA_KEY_BLOB) + (std::wstring_view(parameter_set).size() + 1) * sizeof(wchar_t) + key_len;
         }
 
         void BuildBlob(ULONG magic, const wchar_t *parameter_set, std::span<const uint8_t> key,
                        std::span<uint8_t> out) {
-            const ULONG parameter_set_len = static_cast<ULONG>((wcslen(parameter_set) + 1) * sizeof(wchar_t));
+            const ULONG parameter_set_len = static_cast<ULONG>((std::wstring_view(parameter_set).size() + 1) * sizeof(wchar_t));
             BCRYPT_PQDSA_KEY_BLOB header{};
             header.dwMagic = magic;
             header.cbParameterSet = parameter_set_len;

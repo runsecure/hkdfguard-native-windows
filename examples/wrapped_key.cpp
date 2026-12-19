@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <utility> // std::cmp_equal
 #include <vector>
 
@@ -78,8 +79,8 @@ namespace {
     }
 
     template <typename Fn>
-    Fn Get(HMODULE module, const char *name) {
-        return reinterpret_cast<Fn>(GetProcAddress(module, name)); // NOLINT: GetProcAddress's contract
+    Fn Get(HMODULE library, const char *name) {
+        return reinterpret_cast<Fn>(GetProcAddress(library, name)); // NOLINT: GetProcAddress's contract
     }
 
     // Each wrapped-key session locks 28 KiB, like a key file's, and the
@@ -109,7 +110,7 @@ namespace {
 
     // Encrypts `text` with `key`: NUL-terminated base64, safe to store.
     std::string EncryptWith(const Api &api, const char *service, const WrappedKey &key, const char *text) {
-        const int text_len = static_cast<int>(std::strlen(text));
+        const int text_len = static_cast<int>(std::string_view(text).size());
         std::vector<char> value(static_cast<size_t>(HKDFGUARD_AEAD_VALUE_LEN(text_len)) + 1);
         int value_len = static_cast<int>(value.size());
         const int rc = api.encrypt(service, key.payload.data(), key.len, HKDFGUARD_AEAD_AES_256_GCM, nullptr, 0,
@@ -130,7 +131,7 @@ namespace {
         int plain_len = static_cast<int>(sizeof(plain));
         const int rc = api.decrypt(service, key.payload.data(), key.len, HKDFGUARD_AEAD_AES_256_GCM, nullptr, 0,
                                    value.c_str(), static_cast<int>(value.size()), plain, &plain_len);
-        const bool same = rc == HKDFGUARD_OK && std::cmp_equal(plain_len, std::strlen(expected)) &&
+        const bool same = rc == HKDFGUARD_OK && std::cmp_equal(plain_len, std::string_view(expected).size()) &&
                           std::memcmp(plain, expected, static_cast<size_t>(plain_len)) == 0;
         SecureZeroMemory(plain, sizeof(plain)); // the plaintext is yours to wipe
         return rc != HKDFGUARD_OK ? rc : (same ? HKDFGUARD_OK : HKDFGUARD_ERR_INTERNAL_ERROR);
@@ -147,19 +148,19 @@ int wmain(int argc, wchar_t **argv) { // NOLINT(misc-use-internal-linkage): proc
         service.push_back(static_cast<char>(*p)); // service names are ASCII
     }
     const std::wstring dll = argc == 3 ? std::wstring(argv[2]) : InstalledDll();
-    HMODULE module =
+    HMODULE library =
         dll.empty() ? nullptr
                     : LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (module == nullptr) {
+    if (library == nullptr) {
         std::fprintf(stderr, "could not load HkdfGuard.dll (install it, or pass its full path)\n");
         return 1;
     }
     Api api;
-    api.generate = Get<GenerateFn>(module, "hkdfguard_generate_and_wrap_dek");
-    api.encrypt = Get<EncryptWrappedFn>(module, "hkdfguard_encrypt_wrapped");
-    api.decrypt = Get<DecryptWrappedFn>(module, "hkdfguard_decrypt_wrapped");
-    api.release = Get<ReleaseFn>(module, "hkdfguard_wrapped_key_release");
-    api.harden = Get<HardenFn>(module, "hkdfguard_harden_process");
+    api.generate = Get<GenerateFn>(library, "hkdfguard_generate_and_wrap_dek");
+    api.encrypt = Get<EncryptWrappedFn>(library, "hkdfguard_encrypt_wrapped");
+    api.decrypt = Get<DecryptWrappedFn>(library, "hkdfguard_decrypt_wrapped");
+    api.release = Get<ReleaseFn>(library, "hkdfguard_wrapped_key_release");
+    api.harden = Get<HardenFn>(library, "hkdfguard_harden_process");
     if (api.generate == nullptr || api.encrypt == nullptr || api.decrypt == nullptr || api.release == nullptr ||
         api.harden == nullptr) {
         std::fprintf(stderr, "this HkdfGuard.dll predates wrapped-key sessions (0.9.4)\n");

@@ -118,9 +118,12 @@ namespace hkdfguard {
                 if (g_test_tpm_unusable) {
                     throw V2TpmUnusable(*g_test_tpm_unusable);
                 }
-                if (g_test_tpm_fail_open_at && ++g_test_tpm_opens == *g_test_tpm_fail_open_at) {
-                    throw V2TpmUnusable("the Platform Crypto Provider can't be opened (simulated, open " +
-                                        std::to_string(g_test_tpm_opens) + ")");
+                if (g_test_tpm_fail_open_at) {
+                    ++g_test_tpm_opens;
+                    if (g_test_tpm_opens == *g_test_tpm_fail_open_at) {
+                        throw V2TpmUnusable("the Platform Crypto Provider can't be opened (simulated, open " +
+                                            std::to_string(g_test_tpm_opens) + ")");
+                    }
                 }
 #endif
                 const SECURITY_STATUS status = NCryptOpenStorageProvider(provider.put(), MS_PLATFORM_CRYPTO_PROVIDER, 0);

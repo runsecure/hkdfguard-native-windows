@@ -21,8 +21,8 @@
 #include <algorithm> // std::equal - section 24c
 #include <atomic>    // std::atomic - section 30's thread probe
 #include <chrono>    // steady_clock - section 0c2 times the setup floor
-#include <future>    // std::async - section 24c bounds an open that an oplock could hold up
-#include <thread>    // std::thread - section 0c2 checks setup calls are serialized
+#include <future>    // std::packaged_task - section 24c bounds an open that an oplock could hold up
+#include <thread>    // std::thread - section 0c2 checks setup calls are serialized; std::jthread - 24c
 #include <cstdio>
 #include <cstring>
 #include <stdexcept> // std::exception, caught in CleanupKek and CheckPolicyCreatesKek
@@ -3146,10 +3146,12 @@ int RunTests() {
                                   GetLastError() == ERROR_IO_PENDING;
             Check(oplocked, "test setup: hold a batch oplock on the key file");
             if (oplocked) {
-                auto read = std::async(std::launch::async, [&good] {
+                std::packaged_task<int32_t()> task([&good] {
                     std::vector<uint8_t> direct(HKDFGUARD_WRAPPED_MAX_LEN, 0xAA);
                     return CodeOf([&] { hkdfguard::ReadWrappedKeyFile(good.c_str(), direct.data()); });
                 });
+                std::future<int32_t> read = task.get_future();
+                const std::jthread reader(std::move(task)); // joined when this block ends, after read.get()
                 const bool finished = read.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
                 if (!finished) {
                     CloseHandle(holder); // gives up the oplock, so the held-up open completes

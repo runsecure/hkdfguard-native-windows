@@ -79,6 +79,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -100,7 +101,7 @@ namespace {
     }
 
     std::vector<uint8_t> Hex(const char *text) {
-        const size_t len = std::strlen(text);
+        const size_t len = std::string_view(text).size();
         std::optional<std::vector<uint8_t>> bytes = d::ParseHexAny(std::string_view(text, len), len / 2);
         if (!bytes) throw std::runtime_error(std::string("bad hex in the vectors: ") + std::string(text, 16));
         return *bytes;
@@ -664,16 +665,21 @@ namespace {
             UseFakeKek();
             Policy();
         }
-        // NOLINTNEXTLINE(bugprone-exception-escape): only a failed allocation could throw here, and that ends the test
         ~HostFixture() {
-            hkdfguard::SetTestV2KekOpener(nullptr);
-            d::SetTestNow(std::nullopt);
-            d::SetTestDeliveryPolicyValues(std::nullopt);
-            d::SetTestLockWait(std::nullopt);
-            hkdfguard::SetTestSetupMinDelayMsOverride(std::nullopt);
-            hkdfguard::SetTestPayloadVersionOverride(std::nullopt);
-            hkdfguard::SetTestSecurityModelOverride(std::nullopt);
-            RemoveTree(dir);
+            try {
+                hkdfguard::SetTestV2KekOpener(nullptr);
+                d::SetTestNow(std::nullopt);
+                d::SetTestDeliveryPolicyValues(std::nullopt);
+                d::SetTestLockWait(std::nullopt);
+                hkdfguard::SetTestSetupMinDelayMsOverride(std::nullopt);
+                hkdfguard::SetTestPayloadVersionOverride(std::nullopt);
+                hkdfguard::SetTestSecurityModelOverride(std::nullopt);
+                RemoveTree(dir);
+            } catch (...) {
+                // Only a failed allocation could get here. Count it, so a
+                // run that leaves overrides or scratch files behind fails.
+                ++g_failures;
+            }
         }
         HostFixture(const HostFixture &) = delete;
         HostFixture &operator=(const HostFixture &) = delete;

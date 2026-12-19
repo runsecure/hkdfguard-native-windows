@@ -347,8 +347,8 @@ void ArgumentChecks() {
     const int pt_len = static_cast<int>(pt.size());
     const aead_vectors::Valid& v = aead_vectors::kValid[1]; // aesgcm256-short-with-aad: 22 bytes of plaintext
     const std::vector<uint8_t> v_aad = FromHex(v.aad_hex);
-    const int v_len = static_cast<int>(std::strlen(v.value));
-    const int v_plain = static_cast<int>(std::strlen(v.plaintext_hex) / 2);
+    const int v_len = static_cast<int>(std::string_view(v.value).size());
+    const int v_plain = static_cast<int>(std::string_view(v.plaintext_hex).size() / 2);
 
     hkdfguard::SetTestSessionPolicyOverride(BasePolicy());
     TakeEvents();
@@ -2453,6 +2453,12 @@ void BudgetRegistryChecks(const Fixture& f) {
     }
 }
 
+// Moves the process to `dir`. A move that fails would leave the checks
+// after it running in the wrong directory, so it fails the run.
+void ChangeDirectory(const std::wstring& dir) {
+    Check(SetCurrentDirectoryW(dir.c_str()) != FALSE, "test setup: change the working directory to " + Utf8(dir));
+}
+
 // AEAD-2 (spec 5.1): a relative path is also keyed on the working
 // directory, and a session reads the file it was opened on, wherever the
 // process has moved since.
@@ -2471,12 +2477,12 @@ void RelativePathChecks(const Fixture& f) {
     const std::string rel = "keys\\app.key";
     const uint64_t period = uint64_t{BasePolicy().refresh_seconds} * 1000 + 1000;
 
-    SetCurrentDirectoryW(f.File(L"cwdA").c_str());
+    ChangeDirectory(f.File(L"cwdA"));
     const Sealed in_a = EncryptVia(false, kService, rel, 1, {}, pt);
     const std::shared_ptr<aead::Session> session_a = FindSession(rel);
-    SetCurrentDirectoryW(f.File(L"cwdB").c_str());
+    ChangeDirectory(f.File(L"cwdB"));
     const Sealed in_b = EncryptVia(false, kService, rel, 1, {}, pt);
-    SetCurrentDirectoryW(saved.c_str());
+    ChangeDirectory(saved);
     Check(in_a.rc == HKDFGUARD_OK && in_b.rc == HKDFGUARD_OK &&
               DecryptVia(false, kService, f.Path(L"cwdB\\keys\\app.key"), 1, {}, in_b.value).rc == HKDFGUARD_OK,
           "relative: after a directory change, the same spelling uses the new directory's key file" + Code(in_b.rc));
@@ -2484,9 +2490,9 @@ void RelativePathChecks(const Fixture& f) {
           "relative: and the first directory's value is under its own key file");
 
     // A refresh run while the process is in the other directory.
-    SetCurrentDirectoryW(f.File(L"cwdB").c_str());
+    ChangeDirectory(f.File(L"cwdB"));
     Tick(period);
-    SetCurrentDirectoryW(saved.c_str());
+    ChangeDirectory(saved);
     Check(session_a && session_a->state != aead::SessionState::Ended,
           "relative: a refresh after a directory change reads the file the session was opened on, and keeps it");
     Flush();
@@ -2505,7 +2511,7 @@ void RelativePathChecks(const Fixture& f) {
     const auto same = [](const std::wstring& a, const std::wstring& b) {
         return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
     };
-    SetCurrentDirectoryW(f.File(L"cwdA").c_str());
+    ChangeDirectory(f.File(L"cwdA"));
     const hkdfguard::RelativeKeyFilePath a = hkdfguard::ResolveRelativeKeyFilePath(L"keys\\app.key");
     const hkdfguard::RelativeKeyFilePath up = hkdfguard::ResolveRelativeKeyFilePath(L"..\\cwdB\\keys\\app.key");
     const std::wstring dir = f.File(L"cwdA");
@@ -2518,9 +2524,9 @@ void RelativePathChecks(const Fixture& f) {
     } catch (const hkdfguard::HkdfGuardError& e) {
         other_drive = e.code();
     }
-    SetCurrentDirectoryW(f.File(L"cwdB").c_str());
+    ChangeDirectory(f.File(L"cwdB"));
     const hkdfguard::RelativeKeyFilePath b = hkdfguard::ResolveRelativeKeyFilePath(L"keys\\app.key");
-    SetCurrentDirectoryW(saved.c_str());
+    ChangeDirectory(saved);
     Check(same(a.full, f.File(L"cwdA\\keys\\app.key")) && same(b.full, f.File(L"cwdB\\keys\\app.key")),
           "relative: a relative path resolves against the working directory");
     Check(a.directory != b.directory && a.directory != std::array<uint8_t, 24>{},

@@ -8,7 +8,6 @@
 
 #include <array>
 #include <cstring>
-#include <mutex>
 #include <set>
 
 namespace hkdfguard {
@@ -19,10 +18,18 @@ namespace hkdfguard {
         using NoteKey = std::array<uint8_t, 33>;
         constexpr size_t kMaxNotes = 65536;
 
-        std::mutex &NotesLock() {
-            static auto *lock = new std::mutex(); // leaked: nothing runs at DLL detach
-            return *lock;
-        }
+        // An SRWLOCK has no destructor: nothing runs at DLL detach.
+        SRWLOCK g_notes_lock = SRWLOCK_INIT;
+
+        class NotesGuard {
+        public:
+            NotesGuard() noexcept { AcquireSRWLockExclusive(&g_notes_lock); }
+            ~NotesGuard() { ReleaseSRWLockExclusive(&g_notes_lock); }
+            NotesGuard(const NotesGuard &) = delete;
+            NotesGuard &operator=(const NotesGuard &) = delete;
+            NotesGuard(NotesGuard &&) = delete;
+            NotesGuard &operator=(NotesGuard &&) = delete;
+        };
 
         std::set<NoteKey> &Notes() {
             static auto *notes = new std::set<NoteKey>();
@@ -71,7 +78,7 @@ namespace hkdfguard {
             std::memcpy(key.data(), digest, sizeof(digest));
             key[32] = limit == AgeLimit::Encrypt ? 0 : 1;
             {
-                const std::scoped_lock lock(NotesLock());
+                const NotesGuard lock;
                 if (Notes().contains(key) || Notes().size() >= kMaxNotes) {
                     return;
                 }
@@ -105,7 +112,7 @@ namespace hkdfguard {
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
     void TestResetAgeLimitNotes() noexcept {
-        const std::scoped_lock lock(NotesLock());
+        const NotesGuard lock;
         Notes().clear();
     }
 #endif

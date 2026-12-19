@@ -11,6 +11,7 @@
 
 #include <cstring>
 #include <memory>
+#include <string_view>
 
 namespace hkdfguard::delivery {
     namespace {
@@ -239,7 +240,7 @@ namespace hkdfguard::delivery {
             if (OpenRelative(state, kStateSentinelName, READ_CONTROL | FILE_WRITE_DATA, 0, FILE_CREATE,
                              FILE_NON_DIRECTORY_FILE, sd.get(), file, error)) {
                 DWORD written = 0;
-                const DWORD len = static_cast<DWORD>(std::strlen(kSentinelText));
+                const DWORD len = static_cast<DWORD>(std::string_view(kSentinelText).size());
                 if (!WriteFile(file.get(), kSentinelText, len, &written, nullptr) || written != len) {
                     FailWin32(Utf8(path) + " could not be written", GetLastError());
                 }

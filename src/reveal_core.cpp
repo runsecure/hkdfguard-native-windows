@@ -51,7 +51,7 @@ namespace hkdfguard {
 
         void NoteLowerProviderPayload(const std::string &normalized_service, uint8_t version,
                                       uint8_t provider_type) noexcept {
-            if (provider_type != kProviderTypeSoftware || g_lower_provider_warned.load(std::memory_order_relaxed)) {
+            if (provider_type != kProviderTypeSoftware || g_lower_provider_warned.load()) {
                 return;
             }
             try {

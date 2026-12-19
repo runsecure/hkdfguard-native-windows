@@ -54,6 +54,15 @@ namespace hkdfguard::delivery {
         std::vector<std::string> require_services; // the REG_MULTI_SZ form, normalized
         std::map<std::string, std::vector<Fingerprint>> pinned_signers; // by normalized service
 
+        DeliveryPolicy() = default;
+        ~DeliveryPolicy() = default;
+        DeliveryPolicy(const DeliveryPolicy &) = default;
+        DeliveryPolicy &operator=(const DeliveryPolicy &) = default;
+        // noexcept: moving the map can only fail allocating its sentinel
+        // node, and a process out of memory for that is ended.
+        DeliveryPolicy(DeliveryPolicy &&) noexcept = default;
+        DeliveryPolicy &operator=(DeliveryPolicy &&) noexcept = default;
+
         // Whether `service` (normalized) may not be given a plaintext DEK.
         [[nodiscard]] bool RequiresSignedDelivery(const std::string &service) const;
         // The signers pinned for `service` (normalized); empty if none.

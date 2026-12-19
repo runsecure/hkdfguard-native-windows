@@ -94,7 +94,7 @@ neg("truncated-by-one", b64(raw.subarray(0, raw.length - 1)), base.aad, "CIPHERT
 neg("too-short", b64(raw.subarray(0, 27)), base.aad, "CIPHERTEXT_MALFORMED", "27 bytes decoded: shorter than the 28-byte minimum");
 neg("empty", "", base.aad, "CIPHERTEXT_MALFORMED", "zero-length input");
 neg("enc-prefix", `enc::v3::${base.value}`, base.aad, "CIPHERTEXT_MALFORMED", "the enc::v<n>:: prefix is the caller's to strip");
-neg("unpadded", base.value.replace(/=+$/, ""), base.aad, "CIPHERTEXT_MALFORMED", "base64 must be padded");
+neg("unpadded", base.value.replace(/={1,2}$/, ""), base.aad, "CIPHERTEXT_MALFORMED", "base64 must be padded");
 neg("url-safe-alphabet", mutate((b) => { b[0] = 0xfb; b[1] = 0xff; }).replace(/\+/g, "-").replace(/\//g, "_"), base.aad, "CIPHERTEXT_MALFORMED", "'-' and '_' are not in the standard alphabet");
 neg("embedded-newline", base.value.slice(0, 8) + "\n" + base.value.slice(8), base.aad, "CIPHERTEXT_MALFORMED", "no whitespace is accepted");
 neg("trailing-newline", base.value + "\n", base.aad, "CIPHERTEXT_MALFORMED", "the library accepts no whitespace; the CLI strips one line ending from stdin or a file");

@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -76,8 +77,8 @@ namespace {
     }
 
     template <typename Fn>
-    Fn Get(HMODULE module, const char *name) {
-        return reinterpret_cast<Fn>(GetProcAddress(module, name)); // NOLINT: GetProcAddress's contract
+    Fn Get(HMODULE library, const char *name) {
+        return reinterpret_cast<Fn>(GetProcAddress(library, name)); // NOLINT: GetProcAddress's contract
     }
 
     // The host's part of the sessions' memory protection: the library locks
@@ -102,8 +103,8 @@ namespace {
     // no CNG provider for `algorithm`.
     int RoundTrip(const Api &api, const char *service, const char *key_file, int algorithm, const char *name) {
         const char *secret = "Server=db.internal;Password=correct horse battery staple";
-        const int secret_len = static_cast<int>(std::strlen(secret));
-        const int aad_len = static_cast<int>(std::strlen(kAad));
+        const int secret_len = static_cast<int>(std::string_view(secret).size());
+        const int aad_len = static_cast<int>(std::string_view(kAad).size());
 
         // A size probe: `out` NULL, capacity 0. Answered from the lengths
         // alone, without reading the key file. HKDFGUARD_AEAD_VALUE_LEN gives
@@ -150,7 +151,8 @@ namespace {
         // Another AAD (here: another secret's name) fails authentication, and
         // `out` comes back zeroed. So would the other algorithm.
         plain_len = static_cast<int>(sizeof(plain));
-        rc = api.decrypt(service, key_file, algorithm, Bytes(kOtherAad), static_cast<int>(std::strlen(kOtherAad)),
+        const int other_aad_len = static_cast<int>(std::string_view(kOtherAad).size());
+        rc = api.decrypt(service, key_file, algorithm, Bytes(kOtherAad), other_aad_len,
                          value.data(), value_len, plain, &plain_len);
         if (rc != HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED) {
             std::fprintf(stderr, "%s: decrypt under another AAD returned %d\n", name, rc);
@@ -175,16 +177,16 @@ int wmain(int argc, wchar_t **argv) { // NOLINT(misc-use-internal-linkage): proc
 
     // A full path, searched nowhere else: LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
     // refuses a relative one. Its own dependencies come from System32.
-    HMODULE module =
+    HMODULE library =
         LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (module == nullptr) {
+    if (library == nullptr) {
         std::fprintf(stderr, "could not load HkdfGuard.dll by its full path: error %lu\n", GetLastError());
         return 1;
     }
     Api api;
-    api.encrypt = Get<EncryptFn>(module, "hkdfguard_encrypt");
-    api.decrypt = Get<DecryptFn>(module, "hkdfguard_decrypt");
-    api.harden = Get<HardenFn>(module, "hkdfguard_harden_process");
+    api.encrypt = Get<EncryptFn>(library, "hkdfguard_encrypt");
+    api.decrypt = Get<DecryptFn>(library, "hkdfguard_decrypt");
+    api.harden = Get<HardenFn>(library, "hkdfguard_harden_process");
     if (api.encrypt == nullptr || api.decrypt == nullptr || api.harden == nullptr) {
         std::fprintf(stderr, "this HkdfGuard.dll has no encrypt/decrypt (0.9.3 or later is needed)\n");
         return 1;

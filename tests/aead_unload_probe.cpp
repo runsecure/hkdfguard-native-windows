@@ -39,8 +39,8 @@ namespace {
     }
 
     template <typename Fn>
-    Fn Get(HMODULE module, const char* name) {
-        return reinterpret_cast<Fn>(GetProcAddress(module, name));
+    Fn Get(HMODULE library, const char* name) {
+        return reinterpret_cast<Fn>(GetProcAddress(library, name));
     }
 } // namespace
 
@@ -53,8 +53,8 @@ int wmain(int argc, wchar_t** argv) { // NOLINT(misc-use-internal-linkage): proc
     const wchar_t* dll = argv[2];
     const std::string service = Narrow(argv[3]);
 
-    HMODULE module = LoadLibraryW(dll);
-    if (module == nullptr) {
+    HMODULE library = LoadLibraryW(dll);
+    if (library == nullptr) {
         std::fprintf(stderr, "LoadLibraryW failed: %lu\n", GetLastError());
         return 3;
     }
@@ -62,7 +62,7 @@ int wmain(int argc, wchar_t** argv) { // NOLINT(misc-use-internal-linkage): proc
     if (mode == L"encrypt" && argc == 6) {
         const std::string path = Narrow(argv[4]);
         const DWORD wait_ms = static_cast<DWORD>(std::wcstoul(argv[5], nullptr, 10));
-        auto encrypt = Get<EncryptFn>(module, "hkdfguard_encrypt");
+        auto encrypt = Get<EncryptFn>(library, "hkdfguard_encrypt");
         if (encrypt == nullptr) {
             return 3;
         }
@@ -73,10 +73,10 @@ int wmain(int argc, wchar_t** argv) { // NOLINT(misc-use-internal-linkage): proc
                                static_cast<int>(sizeof(plaintext)), out.data(), &len);
         if (rc != HKDFGUARD_OK) {
             std::printf("encrypt returned %d\n", rc);
-            FreeLibrary(module);
+            FreeLibrary(library);
             return 2;
         }
-        FreeLibrary(module);
+        FreeLibrary(library);
         Sleep(wait_ms); // the session's refresh timer fires in here
         const bool still_loaded = GetModuleHandleW(dll) != nullptr;
         std::printf("after FreeLibrary and %lu ms: the DLL is %s\n", wait_ms, still_loaded ? "still loaded" : "gone");
@@ -84,8 +84,8 @@ int wmain(int argc, wchar_t** argv) { // NOLINT(misc-use-internal-linkage): proc
     }
 
     if (mode == L"wrap" && argc == 4) {
-        auto wrap = Get<WrapFn>(module, "hkdfguard_wrap_dek");
-        auto unwrap = Get<UnwrapFn>(module, "hkdfguard_unwrap_dek");
+        auto wrap = Get<WrapFn>(library, "hkdfguard_wrap_dek");
+        auto unwrap = Get<UnwrapFn>(library, "hkdfguard_unwrap_dek");
         if (wrap == nullptr || unwrap == nullptr) {
             return 3;
         }
@@ -101,16 +101,16 @@ int wmain(int argc, wchar_t** argv) { // NOLINT(misc-use-internal-linkage): proc
         }
         if (rc != HKDFGUARD_OK) {
             std::printf("wrap/unwrap returned %d\n", rc);
-            FreeLibrary(module);
+            FreeLibrary(library);
             return 2;
         }
-        FreeLibrary(module);
+        FreeLibrary(library);
         const bool still_loaded = GetModuleHandleW(dll) != nullptr;
         std::printf("after wrap, unwrap and FreeLibrary: the DLL is %s\n", still_loaded ? "still loaded" : "gone");
         return still_loaded ? 1 : 0;
     }
 
-    FreeLibrary(module);
+    FreeLibrary(library);
     std::fprintf(stderr, "usage: aead_unload_probe encrypt|wrap <dll> <service> [<key file> <wait ms>]\n");
     return 3;
 }

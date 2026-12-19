@@ -152,9 +152,9 @@ namespace hkdfguard::aead {
 
     BudgetResult ConsumeBudget(Budget &budget) noexcept {
         const uint64_t limit = BudgetLimit();
-        const uint64_t now = budget.count.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t now = budget.count.fetch_add(1) + 1;
         if (now > limit) {
-            budget.count.fetch_sub(1, std::memory_order_relaxed);
+            budget.count.fetch_sub(1);
             return BudgetResult::Exhausted;
         }
         return now == BudgetWarning() ? BudgetResult::Warning : BudgetResult::Ok;

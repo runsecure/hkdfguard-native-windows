@@ -198,12 +198,12 @@ namespace hkdfguard::aead {
         // holds none. Two calls racing to take it both acquire; the loser
         // gives its hold back.
         Budget &SessionBudget(Session &session, size_t index) {
-            if (Budget *held = session.budgets[index].load(std::memory_order_acquire); held != nullptr) {
+            if (Budget *held = session.budgets[index].load(); held != nullptr) {
                 return *held;
             }
             Budget &taken = AcquireBudget(session.budget_index[index]);
             Budget *expected = nullptr;
-            if (!session.budgets[index].compare_exchange_strong(expected, &taken, std::memory_order_acq_rel)) {
+            if (!session.budgets[index].compare_exchange_strong(expected, &taken)) {
                 ReleaseBudget(session.budget_index[index]);
                 return *expected;
             }

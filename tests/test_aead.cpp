@@ -51,6 +51,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -579,7 +580,7 @@ void FormatChecks() {
         Check(text == v.value, name + ": encrypts to the vector's value");
 
         std::vector<uint8_t> opened;
-        const int code = FormatDecrypt(v.algorithm, dek_span, v.value, std::strlen(v.value), aad, opened);
+        const int code = FormatDecrypt(v.algorithm, dek_span, v.value, std::string_view(v.value).size(), aad, opened);
         Check(code == HKDFGUARD_OK && opened == plaintext, name + ": decrypts to the vector's plaintext");
     }
 
