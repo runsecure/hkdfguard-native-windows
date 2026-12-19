@@ -1088,6 +1088,54 @@ Start this group only once owner decisions 1 to 3 have been answered.
 | BLD-3 | Info, *Verified* | `crash-5e14d35084c325e0dad331049c2597b0ecfe52df` (tracked); `.gitignore` | A libFuzzer artifact from `fuzz_cli_decrypt`, byte-identical to the `value-then-unknown` seed. A read-through found no live bug. | Build the fuzz targets per `tests/fuzz/README.md` and replay: `.\fuzz_cli_decrypt.exe <path>\crash-5e14...`. If it is clean, `git rm` it and add `crash-*`, `leak-*`, `timeout-*` and `oom-*` to `.gitignore`. If it crashes, it becomes a finding of its own. |
 | BLD-4 | Info | GitHub settings; `scripts/ArtifactSigning.ps1` | Any `v*.*.*` tag push signs that commit; tag rulesets and required reviewers on the `release` environment are only recommended. `Assert-ArtifactSignature` does not pin the expected signer subject. | Add a tag ruleset and required reviewers; pin the signer subject. Never use a self-hosted runner for `pull_request` workflows. |
 
+- **Status (2026-12-18):**
+  - **BLD-1:** done.
+    - KnownDLLs on the dev machine covers `advapi32` and `kernel32`, but not `ncrypt`,
+      `bcrypt`, `wer` or `netapi32`.
+    - `HkdfGuard.dll` links with `/DEPENDENTLOADFLAG:0x800` (not in ASan builds), and
+      `dumpbin /loadconfig` shows "0800 Dependent Load Flag".
+    - `Build-Dist.ps1` requires that flag on the DLL. The CLI doesn't get the flag,
+      because it loads `HkdfGuard.dll` from its own folder.
+    - Linux: not applicable.
+  - **BLD-2:** done.
+    - Every seam-bearing source (19 of them) ends with
+      `HKDFGUARD_TEST_SEAM_MARKER(<file>)` from `src/test_seam_marker.h`. The marker puts
+      `hkdfguard-test-seam:<file>` into any binary that compiles that file's seams.
+      `/INCLUDE` keeps it, so `/OPT:REF` can't drop it.
+    - `test_no_seams.ps1` checks four things:
+      - every such source has its marker;
+      - every marker is in at least one seam build (`test_roundtrip`, `test_v2_kek`,
+        `test_aead_sessions`, `test_delivery`);
+      - neither the DLL nor the CLI contains the prefix;
+      - neither contains the refresh injection's message.
+    - `Build-Dist.ps1` runs the absence check on both staged release binaries.
+    - Checked on Debug and on the Release build `Build-Dist.ps1` made. The script fails,
+      as it should, when given a seam build as the CLI.
+    - Linux: not applicable. Its seams are Rust `cfg`-gated, with no PE marker
+      mechanism to match.
+  - **BLD-3:** done.
+    - The `build-fuzz` `fuzz_cli_decrypt.exe` replays the artifact clean: exit 0,
+      3 ms, no ASan report.
+    - The artifact is deleted from the working tree.
+    - `.gitignore` adds `crash-*`, `leak-*`, `timeout-*`, `oom-*` and `slow-unit-*`.
+  - **BLD-4:** code done; the GitHub settings are the owner's to apply.
+    - `Assert-ArtifactSignature` now calls `Assert-ArtifactSigner`, which pins three
+      things:
+      - the signer subject;
+      - the Artifact Signing identity-validation EKU (`1.3.6.1.4.1.311.97.<id>`, the
+        same across the 3-day renewals);
+      - the chain's root, Microsoft Identity Verification Root CA 2020.
+    - Forks override the subject and EKU with `HKDFGUARD_SIGNING_SUBJECT` and
+      `HKDFGUARD_SIGNING_IDENTITY_EKU`.
+    - The values come from the installed, validly signed v1 binaries.
+    - Tested: those binaries pass; a file signed by someone else, and a wrong EKU, are
+      refused.
+    - `release.yml`'s header lists the settings: the `release` environment limited to
+      `v*.*.*` tags with required reviewers, and a tag ruleset restricting
+      create/update/delete.
+    - `build.yml` no longer suggests a self-hosted ARM64 runner, since `ci.yml` runs it
+      for pull requests.
+
 ---
 
 ## Group 9: DOC, Documentation corrections

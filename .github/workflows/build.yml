@@ -10,8 +10,11 @@
 # access; signing happens only in release.yml's sign job.
 #
 # The ARM64 leg uses the "windows-11-arm" hosted runner label, whose
-# availability depends on the plan and repository visibility; substitute a
-# self-hosted ARM64 runner's label if it isn't available.
+# availability depends on the plan and repository visibility. Never
+# substitute a self-hosted runner: ci.yml calls this workflow for pull
+# requests, so a self-hosted runner would run a fork's code on a machine
+# that outlives the job. If the hosted label is unavailable, drop the ARM64
+# leg from CI rather than self-host it.
 name: Build
 
 on:

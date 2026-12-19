@@ -198,14 +198,17 @@ set_tests_properties(delivery PROPERTIES
     TIMEOUT 600
 )
 
-# test_no_seams.ps1: none of the test seams (spec 11.3) is in HkdfGuard.dll,
-# checked against a binary built with them so the search can't pass vacuously.
+# test_no_seams.ps1: none of the test seams (spec 11.3) is in HkdfGuard.dll
+# or hkdfguard.exe, checked against binaries built with them - which between
+# them hold every seam family's marker - so the search can't pass vacuously.
 add_test(
     NAME no_seams
     COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
             -File "${CMAKE_CURRENT_SOURCE_DIR}/test_no_seams.ps1"
             -DllPath "$<TARGET_FILE:hkdfguard>"
-            -SeamExePath "$<TARGET_FILE:test_aead_sessions>"
+            -CliPath "$<TARGET_FILE:hkdfguard-cli>"
+            "-SeamBinaries" "$<TARGET_FILE:test_roundtrip>;$<TARGET_FILE:test_v2_kek>;$<TARGET_FILE:test_aead_sessions>;$<TARGET_FILE:test_delivery>"
+            -SourceDir "${CMAKE_CURRENT_SOURCE_DIR}/../src"
 )
 
 # v2_provider_probe checks the providers' own behavior that version 2

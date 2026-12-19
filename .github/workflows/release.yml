@@ -45,8 +45,20 @@
 #       repo:<owner>/hkdfguard-native-windows:environment:release
 #     (in this repository's ID-qualified form). A credential for a branch or
 #     tag does not match a job that runs in an environment.
-#   - Recommended: restrict the "release" environment (Settings >
-#     Environments) to tags matching v*, so only a release can sign.
+#
+# Repository settings that limit who can make it sign (GitHub, not code;
+# the signing identity itself is pinned in scripts/ArtifactSigning.ps1):
+#   - The "release" environment (Settings > Environments): deployment
+#     branches and tags limited to tags matching v*.*.*, and required
+#     reviewers - the maintainers - so no tag signs without a person's
+#     approval.
+#   - A tag ruleset (Settings > Rules > Rulesets, target tags, pattern
+#     v*.*.*) that restricts creation, update and deletion to the
+#     maintainers, so a write-access account can't push a release tag, or
+#     move one to other code.
+#   - No self-hosted runners for any workflow a pull request triggers
+#     (ci.yml, build.yml): a fork's code would run on a machine that
+#     outlives the job.
 #
 # See build.yml for the ARM64 runner-label caveat.
 name: Release

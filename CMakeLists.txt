@@ -310,6 +310,17 @@ endfunction()
 
 hkdfguard_apply_hardening(hkdfguard)
 
+# HkdfGuard.dll's own imports (ncrypt, bcrypt, wer, netapi32, ...) load from
+# System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32), never from the host
+# application's folder or PATH: several of them aren't KnownDLLs, so a
+# same-named DLL planted beside an application would otherwise be loaded
+# into it with the KEK operations. Not for an ASan build, whose DLL imports
+# the ASan runtime from its own folder. scripts/Build-Dist.ps1 checks the
+# released DLL carries it.
+if(MSVC AND NOT HKDFGUARD_ENABLE_ASAN)
+    target_link_options(hkdfguard PRIVATE /DEPENDENTLOADFLAG:0x800)
+endif()
+
 # An ASan build's binaries load the ASan runtime DLL from the toolset. It is
 # copied next to HkdfGuard.dll, whose folder every test puts on PATH, so the
 # tests and the CLI find it without the developer environment.

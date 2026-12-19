@@ -211,14 +211,21 @@ foreach ($bin in $dllPath, $cliPath) {
     $name = Split-Path -Leaf $bin
     $headers = (dumpbin /headers $bin) -join "`n"
     $missing = @($requiredHeaderMarks | Where-Object { $headers -notmatch [regex]::Escape($_) })
-    if ($Arch -eq "x64") {
-        $loadConfig = (dumpbin /loadconfig $bin) -join "`n"
-        if ($loadConfig -notmatch "EH Continuation table present") { $missing += "EH continuation table (/guard:ehcont)" }
+    $loadConfig = (dumpbin /loadconfig $bin) -join "`n"
+    if ($Arch -eq "x64" -and $loadConfig -notmatch "EH Continuation table present") {
+        $missing += "EH continuation table (/guard:ehcont)"
+    }
+    # The DLL's own imports load from System32 only (/DEPENDENTLOADFLAG:0x800,
+    # LOAD_LIBRARY_SEARCH_SYSTEM32), never from its host's folder. Not the
+    # CLI, which loads HkdfGuard.dll from its own folder.
+    $isDll = $bin -eq $dllPath
+    if ($isDll -and $loadConfig -notmatch "0800 Dependent Load Flag") {
+        $missing += "dependent load flag 0x800 (/DEPENDENTLOADFLAG, imports from System32 only)"
     }
     if ($missing.Count -gt 0) {
         throw "$name is missing exploit mitigations: $($missing -join ', ')"
     }
-    Write-Ok "$name has: $($requiredHeaderMarks -join ', ')$(if ($Arch -eq 'x64') { ', EH continuation table' })"
+    Write-Ok "$name has: $($requiredHeaderMarks -join ', ')$(if ($Arch -eq 'x64') { ', EH continuation table' })$(if ($isDll) { ', imports from System32 only' })"
 }
 
 # ---- Stage the dist folder --------------------------------------------------
@@ -248,12 +255,32 @@ if ($offendingDeps) {
     Write-Ok "no MSVC/UCRT redistributable dependencies - both binaries are self-contained"
 }
 
-# ---- Sign the staged binaries (only with -Sign) ---------------------------
-# Signs the copies in the dist folder - the files that ship - after every
-# check above has passed on them, so nothing modifies them afterwards.
 $stagedBinaries = @(
     (Join-Path $distPath (Split-Path -Leaf $dllPath)),
     (Join-Path $distPath (Split-Path -Leaf $cliPath)))
+
+# ---- No test seams in what ships -------------------------------------------
+# Every source file with test seams (spec aead-sessions-v1 section 11.3)
+# ends with HKDFGUARD_TEST_SEAM_MARKER (src/test_seam_marker.h), which puts
+# "hkdfguard-test-seam:<file>" into any binary that compiles its seams;
+# 'injected refresh failure' is the refresh injection's own message.
+# tests/test_no_seams.ps1 shows, on the debug build, that seam builds carry
+# every family's marker; this checks the staged release binaries carry none.
+Write-Section "Checking the staged binaries for test seams"
+foreach ($bin in $stagedBinaries) {
+    $name = Split-Path -Leaf $bin
+    $text = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($bin))
+    foreach ($needle in 'hkdfguard-test-seam:', 'injected refresh failure') {
+        if ($text.Contains($needle)) {
+            throw "$name contains '$needle': test seams (HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE) are compiled into a release binary"
+        }
+    }
+    Write-Ok "$name carries no test seams"
+}
+
+# ---- Sign the staged binaries (only with -Sign) ---------------------------
+# Signs the copies in the dist folder - the files that ship - after every
+# check above has passed on them, so nothing modifies them afterwards.
 if ($Sign) {
     Write-Section "Signing with Azure Artifact Signing"
     Invoke-ArtifactSigning -Files $stagedBinaries -Config $signingConfig

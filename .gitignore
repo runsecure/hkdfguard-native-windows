@@ -114,3 +114,12 @@ dist/
 # runs WiX from hash-pinned packages in %LOCALAPPDATA%\HkdfGuard\wix)
 .wix/
 *.wixpdb
+
+# libFuzzer artifacts (a run writes them to its working folder). Replay one
+# with the target (tests/fuzz/README.md); a real finding becomes a fix and
+# a seed, never a tracked artifact.
+crash-*
+leak-*
+timeout-*
+oom-*
+slow-unit-*

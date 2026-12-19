@@ -56,3 +56,9 @@ namespace hkdfguard {
     }
 #endif
 } // namespace hkdfguard
+
+// The marker tests/test_no_seams.ps1 and Build-Dist.ps1 look for.
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+#include "test_seam_marker.h"
+HKDFGUARD_TEST_SEAM_MARKER(wall_clock)
+#endif
