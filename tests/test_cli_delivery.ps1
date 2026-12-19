@@ -235,19 +235,6 @@ try {
     $r = Run-Cli @("attach-signature", "--envelope", $vUnsigned, "--signature", $vSig, "--out", $vBad)
     Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_SIGNATURE_INVALID") -and ($r.Err -match "non-empty context") -and -not (Test-Path $vBad)) "a signature that does not verify: exit 1, the usual causes, nothing written"
 
-    # ---- wrap's envelope refusals before the delivery directory. ----
-    $keyOut = Join-Path $workDir "never.key"
-    $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "other.service", "--dek-envelope-file", $env1)
-    Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_WRONG_SERVICE") -and -not (Test-Path $keyOut)) "wrap: an envelope sealed for another service is ENVELOPE_WRONG_SERVICE"
-    if ($r.Err -notmatch "ENVELOPE_WRONG_SERVICE") { Write-Host "    exit $($r.ExitCode); stderr: $($r.Err)" }
-    $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "svc", "--dek-envelope-file", $unsignedEnv)
-    Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED") -and -not (Test-Path $keyOut)) "wrap: an unsigned envelope is ENVELOPE_MALFORMED"
-    if ($r.Err -notmatch "ENVELOPE_MALFORMED") { Write-Host "    exit $($r.ExitCode); stderr: $($r.Err)" }
-    $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "com.company.orders", "--dek-envelope-stdin") -StdIn ([System.IO.File]::ReadAllBytes($env1) + [byte[]](0))
-    Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED")) "wrap: an envelope on stdin with a byte too many is ENVELOPE_MALFORMED"
-    $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "svc", "--dek-envelope-file", (Join-Path $workDir "absent.envelope"))
-    Check (($r.ExitCode -eq 1) -and ($r.Err -match "failed to open --dek-envelope-file")) "wrap: a missing envelope file is reported as such"
-
     # ===================== Part 2: elevated - the host flow =====================
     if (-not $elevated) {
         Write-Host "[SKIP] the host flow: not elevated (it provisions a KEK and sets machine policy)"
@@ -294,6 +281,21 @@ try {
         Set-TestKeyRootPaths -Roots @($workDir, $keyDir)
         & icacls.exe $testRoot /setowner "*S-1-5-32-544" /T | Out-Null
         Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $deliveryDir
+
+        # ---- wrap's envelope refusals, before the delivery directory. ----
+        # wrap checks its output path first (folder chain, then
+        # KeyRootPaths), so these need a key folder that passes under any
+        # security model: $keyDir, not the run's %TEMP% folder - a user
+        # profile is untrusted under the production model.
+        $keyOut = Join-Path $keyDir "never.key"
+        $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "other.service", "--dek-envelope-file", $env1)
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_WRONG_SERVICE") -and -not (Test-Path $keyOut)) "wrap: an envelope sealed for another service is ENVELOPE_WRONG_SERVICE"
+        $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "svc", "--dek-envelope-file", $unsignedEnv)
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED") -and -not (Test-Path $keyOut)) "wrap: an unsigned envelope is ENVELOPE_MALFORMED"
+        $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "com.company.orders", "--dek-envelope-stdin") -StdIn ([System.IO.File]::ReadAllBytes($env1) + [byte[]](0))
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED")) "wrap: an envelope on stdin with a byte too many is ENVELOPE_MALFORMED"
+        $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "svc", "--dek-envelope-file", (Join-Path $workDir "absent.envelope"))
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "failed to open --dek-envelope-file")) "wrap: a missing envelope file is reported as such"
 
         $r = Run-Cli @("provision", "-sn", $service)
         if ($r.Out -match "fingerprint: ([0-9a-f]{64})") { $kekFp = $Matches[1] }
