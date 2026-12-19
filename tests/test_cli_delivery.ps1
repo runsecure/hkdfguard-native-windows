@@ -50,10 +50,15 @@ function Run-Cli([string[]]$Arguments, [byte[]]$StdIn = $null) {
     $p = [System.Diagnostics.Process]::Start($psi)
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
-    if ($null -ne $StdIn) {
-        $p.StandardInput.BaseStream.Write($StdIn, 0, $StdIn.Length)
+    try {
+        if ($null -ne $StdIn) {
+            $p.StandardInput.BaseStream.Write($StdIn, 0, $StdIn.Length)
+        }
+        $p.StandardInput.Close()
+    } catch [System.IO.IOException] {
+        # The CLI refused before reading its input (a path check, say) and
+        # closed the pipe: its exit code and stderr say why.
     }
-    $p.StandardInput.Close()
     $p.WaitForExit()
     return [pscustomobject]@{ ExitCode = $p.ExitCode; Out = $outTask.Result; Err = $errTask.Result }
 }
@@ -234,8 +239,10 @@ try {
     $keyOut = Join-Path $workDir "never.key"
     $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "other.service", "--dek-envelope-file", $env1)
     Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_WRONG_SERVICE") -and -not (Test-Path $keyOut)) "wrap: an envelope sealed for another service is ENVELOPE_WRONG_SERVICE"
+    if ($r.Err -notmatch "ENVELOPE_WRONG_SERVICE") { Write-Host "    exit $($r.ExitCode); stderr: $($r.Err)" }
     $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "svc", "--dek-envelope-file", $unsignedEnv)
     Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED") -and -not (Test-Path $keyOut)) "wrap: an unsigned envelope is ENVELOPE_MALFORMED"
+    if ($r.Err -notmatch "ENVELOPE_MALFORMED") { Write-Host "    exit $($r.ExitCode); stderr: $($r.Err)" }
     $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "com.company.orders", "--dek-envelope-stdin") -StdIn ([System.IO.File]::ReadAllBytes($env1) + [byte[]](0))
     Check (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED")) "wrap: an envelope on stdin with a byte too many is ENVELOPE_MALFORMED"
     $r = Run-Cli @("wrap", "-kf", $keyOut, "-sn", "svc", "--dek-envelope-file", (Join-Path $workDir "absent.envelope"))
