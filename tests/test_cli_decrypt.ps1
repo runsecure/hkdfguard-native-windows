@@ -443,6 +443,13 @@ public static class HkdfGuardDecryptNative {
 try {
     # ===================== Part 1: any privilege level =====================
     $missingKey = Join-Path $workDir "absent.key"
+    # A value that is accepted goes on to the key file, which is refused.
+    # How depends on the machine's policy, which this part (any privilege)
+    # can't pin: under the production model, a %TEMP% folder this account
+    # owns is FILE_UNTRUSTED (as on a fresh CI runner), outside KeyRootPaths
+    # FILE_OUTSIDE_ROOTS, and otherwise the file is FILE_NOT_FOUND. Any of
+    # them shows the value got past parsing and into the library.
+    $reachedKeyFile = "HKDFGUARD_ERR_FILE_(NOT_FOUND|UNTRUSTED|OUTSIDE_ROOTS)"
     $sample = $validById["aesgcm256-configuration"]
     $base = @("decrypt", "-kf", $missingKey, "-sn", "svc", "-alg", "aesgcm256")
 
@@ -531,21 +538,21 @@ try {
     # bytes), so it reaches the key file - after the CLI has locked a buffer
     # of over 2 MiB for its plaintext, past the default minimum working set.
     $r = Invoke-Cli ($base + @("-sid", "N", "--value-stdin")) -StdInBytes (Utf8 ("A" * $oneMiB))
-    Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "HKDFGUARD_ERR_FILE_NOT_FOUND")) "exactly 1 MiB of input is accepted as a value, its plaintext buffer locked"
-    if ($r.StdErr -notmatch "HKDFGUARD_ERR_FILE_NOT_FOUND") { Write-Host "    exit $($r.ExitCode); stderr: $($r.StdErr.Trim())" }
+    Check (($r.ExitCode -eq 1) -and ($r.StdErr -match $reachedKeyFile)) "exactly 1 MiB of input is accepted as a value, its plaintext buffer locked"
+    if ($r.StdErr -notmatch $reachedKeyFile) { Write-Host "    exit $($r.ExitCode); stderr: $($r.StdErr.Trim())" }
 
     # One trailing LF or CRLF is stripped from stdin and files: a valid value
     # so passed gets as far as the (missing) key file.
     foreach ($ending in @(@{ Name = "LF"; Bytes = [byte[]]@(10) }, @{ Name = "CRLF"; Bytes = [byte[]]@(13, 10) }, @{ Name = "nothing"; Bytes = [byte[]]@() })) {
         $r = Invoke-Cli ($base + @("-sid", "N", "--value-stdin")) -StdInBytes (Join-Bytes (Utf8 $good) $ending.Bytes)
-        Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "HKDFGUARD_ERR_FILE_NOT_FOUND")) "stdin ending in $($ending.Name): accepted as a value, reaching the key file"
+        Check (($r.ExitCode -eq 1) -and ($r.StdErr -match $reachedKeyFile)) "stdin ending in $($ending.Name): accepted as a value, reaching the key file"
         $file = Join-Path $workDir "value-$($ending.Name).b64"
         [System.IO.File]::WriteAllBytes($file, (Join-Bytes (Utf8 $good) $ending.Bytes))
         $r = Invoke-Cli ($base + @("-sid", "N", "--value-file", $file))
-        Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "HKDFGUARD_ERR_FILE_NOT_FOUND")) "--value-file ending in $($ending.Name): accepted as a value, reaching the key file"
+        Check (($r.ExitCode -eq 1) -and ($r.StdErr -match $reachedKeyFile)) "--value-file ending in $($ending.Name): accepted as a value, reaching the key file"
     }
     $r = Invoke-Cli ($base + @("-sid", "N", "-v", $good))
-    Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "HKDFGUARD_ERR_FILE_NOT_FOUND: ") -and ($r.StdOutBytes.Length -eq 0)) "a library failure names its HKDFGUARD_ERR_* code; stdout stays empty"
+    Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "${reachedKeyFile}: ") -and ($r.StdOutBytes.Length -eq 0)) "a library failure names its HKDFGUARD_ERR_* code; stdout stays empty"
 
     # ---- --value-file's own rules. ----
     $emptyFile = Join-Path $workDir "empty.b64"

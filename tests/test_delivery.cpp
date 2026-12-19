@@ -90,6 +90,8 @@ namespace {
     namespace v = delivery_vectors;
 
     int g_failures = 0;
+    // Set by --simulate-unsupported; what the capability checks restore.
+    std::optional<std::string> g_simulated_unsupported;
 
     void Check(bool condition, const std::string &what) {
         if (condition) {
@@ -334,18 +336,20 @@ namespace {
         const std::vector<uint8_t> message = d::BuildMessage(unsigned_envelope);
         Check(Same(message, Hex(vec.message_hex)), n + "M");
         Check(Same(d::MessageOf(unsigned_envelope), message), n + "MessageOf is M");
-        Check(Same(d::ComputeMu(signer_pub, message), Hex(vec.mu_hex)), n + "mu");
-        Check(Same(d::MuOf(unsigned_envelope), Hex(vec.mu_hex)), n + "MuOf is mu");
         const std::array<uint8_t, 32> header_hash = d::Sha256(parsed->header());
         Check(Same(d::EnvelopeKdfInput(header_hash), Hex(vec.kdf_input_hex)), n + "the KDF input");
 
+        // Past here every step needs the delivery CNG: mu is SHAKE256, which
+        // CNG has only alongside ML-KEM and ML-DSA, and K's HMAC is opened
+        // with them.
+        if (!supported) return;
         HeapStaging staging(1024);
         std::array<uint8_t, 32> key{};
         const auto ss = HexArray<d::kSharedSecretLen>(vec.shared_secret_hex);
         d::DeriveEnvelopeKey(ss, parsed->header(), staging.get(), key);
         Check(Same(key, Hex(vec.key_hex)), n + "K");
-
-        if (!supported) return;
+        Check(Same(d::ComputeMu(signer_pub, message), Hex(vec.mu_hex)), n + "mu");
+        Check(Same(d::MuOf(unsigned_envelope), Hex(vec.mu_hex)), n + "MuOf is mu");
         Check(d::VerifySignature(signer_pub, message, parsed->signature()), n + "the signature verifies over M");
         const uint8_t context[] = {'x'};
         Check(!d::VerifySignatureWithContext(signer_pub, message, context, parsed->signature()),
@@ -1031,7 +1035,7 @@ namespace {
 
     // ==== 5. The plaintext refusal and DELIVERY_UNSUPPORTED ==============
 
-    void PlaintextAndCapabilityChecks() {
+    void PlaintextAndCapabilityChecks(bool supported) {
         std::printf("5. The plaintext refusal, and DELIVERY_UNSUPPORTED\n");
         HostFixture fx;
         TakeEvents();
@@ -1041,11 +1045,20 @@ namespace {
         fx.Policy([](d::DeliveryPolicyValues &values) {
             values.require_signed_delivery = d::RegistryValue::MultiString({L"com.company.orders"});
         });
-        Check(!d::PlaintextDeliveryAllowed("com.company.orders"), "a listed service's plaintext DEK is refused");
-        std::vector<hkdfguard::CapturedEvent> events = TakeEvents();
-        Check(CountId(events, 2013) == 1 && FindId(events, 2013)->type == EVENTLOG_WARNING_TYPE,
-              "the refusal writes one 2013 warning");
-        Check(d::PlaintextDeliveryAllowed("other.svc"), "another service's plaintext DEK is allowed");
+        if (supported) {
+            Check(!d::PlaintextDeliveryAllowed("com.company.orders"), "a listed service's plaintext DEK is refused");
+            std::vector<hkdfguard::CapturedEvent> events = TakeEvents();
+            Check(CountId(events, 2013) == 1 && FindId(events, 2013)->type == EVENTLOG_WARNING_TYPE,
+                  "the refusal writes one 2013 warning");
+            Check(d::PlaintextDeliveryAllowed("other.svc"), "another service's plaintext DEK is allowed");
+        } else {
+            // No envelope could reach the listed services, so the policy
+            // itself is invalid, and refuses every plaintext DEK.
+            const int got = CodeOf([&] { d::PlaintextDeliveryAllowed("com.company.orders"); });
+            Check(got == HKDFGUARD_ERR_POLICY_INVALID,
+                  "no CNG ML-KEM: RequireSignedDelivery is POLICY_INVALID" + Code(got));
+            TakeEvents();
+        }
 
         fx.Policy([](d::DeliveryPolicyValues &values) {
             values.max_envelope_lifetime_seconds = d::RegistryValue::Dword(5);
@@ -1062,7 +1075,7 @@ namespace {
         got = CodeOf([&] { d::CreateDeliveryKey("a"); });
         Check(got == HKDFGUARD_ERR_DELIVERY_UNSUPPORTED, "and so is create" + Code(got));
         Check(d::PlaintextDeliveryAllowed("com.company.orders"), "but a plaintext DEK still wraps");
-        d::SetTestDeliveryUnsupported(std::nullopt);
+        d::SetTestDeliveryUnsupported(g_simulated_unsupported);
 
         hkdfguard::SetTestPayloadVersionOverride(hkdfguard::PayloadVersionPolicy::Version1);
         got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
@@ -1365,7 +1378,13 @@ namespace {
     }
 } // namespace
 
-int main() try {
+int main(int argc, char *argv[]) try {
+    // --simulate-unsupported: run as on a Windows without CNG ML-KEM,
+    // ML-DSA and SHAKE256 (before 11 24H2 / Server 2025), on any host.
+    if (argc > 1 && std::string_view(argv[1]) == "--simulate-unsupported") {
+        g_simulated_unsupported = "simulated by --simulate-unsupported";
+        d::SetTestDeliveryUnsupported(g_simulated_unsupported);
+    }
     hkdfguard::SetTestEventCapture(true);
     const bool supported = d::DeliverySupported();
     std::printf("CNG ML-KEM-1024 and ML-DSA-87: %s\n", supported ? "available" : "NOT available");
@@ -1377,7 +1396,7 @@ int main() try {
         std::printf("3. The host procedure\n  skip  (no CNG ML-KEM on this host)\n");
     }
     LifecycleChecks(supported);
-    PlaintextAndCapabilityChecks();
+    PlaintextAndCapabilityChecks(supported);
     SetupChecks();
     hkdfguard::SetTestEventCapture(false);
 

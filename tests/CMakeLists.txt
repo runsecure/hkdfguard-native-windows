@@ -201,6 +201,13 @@ set_tests_properties(delivery PROPERTIES
     ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
     TIMEOUT 600
 )
+# The same, as on a Windows without CNG ML-KEM (Server 2022, Windows 10):
+# what runs there must not reach for it, and every host checks that.
+add_test(NAME delivery_unsupported COMMAND test_delivery --simulate-unsupported)
+set_tests_properties(delivery_unsupported PROPERTIES
+    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+    TIMEOUT 600
+)
 
 # test_no_seams.ps1: none of the test seams (spec 11.3) is in HkdfGuard.dll
 # or hkdfguard.exe, checked against binaries built with them - which between
