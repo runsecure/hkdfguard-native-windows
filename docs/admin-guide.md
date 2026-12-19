@@ -124,7 +124,7 @@ with a restart required. For anything else, see `install.log`.
 | Registry | `HKLM\Software\hkdfguard-native-windows`, value `InstallPath` (`REG_SZ`). Applications read it to find the DLL. |
 | Event log | Registers the Application log source `hkdfguard-native-windows`. |
 | Local groups | Creates `HkdfGuardUsers` (applications: wrap and unwrap) and `HkdfGuardDeployers` (deployers: wrap, unwrap, and write key files) if they don't already exist. |
-| Delivery folders | Creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes), and sets their permissions: SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and modify on `state`, nothing inherited. A repair creates a missing folder and grants these entries again, but doesn't remove other entries someone added or reset the owner: check a folder you suspect with `icacls` rather than relying on a repair. |
+| Delivery folders | Runs `hkdfguard setup-delivery-dirs`, which creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes) and sets their permissions: owned by Administrators, SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and add-files on `state`, nothing inherited (see [The delivery folder](#the-delivery-folder)). A repair resets both folders' owner and permissions completely, though not the files in them. The install, upgrade or repair fails if either folder has been replaced by a junction or other link: see [Troubleshooting](#troubleshooting). |
 
 The installer doesn't set any policy values. Those are left to whatever already manages
 machine policy, such as Group Policy, Intune or SCCM.
@@ -644,16 +644,24 @@ older than one already used, is refused as replayed.
 Delivery\                   SYSTEM, Administrators: full; HkdfGuardDeployers: read
 Delivery\<service>.dk       the delivery key (its private half sealed under the KEK)
 Delivery\<service>.dk-prev  the previous key, after a rotation
-Delivery\state\             as above, plus HkdfGuardDeployers: modify
+Delivery\state\             SYSTEM, Administrators: full; HkdfGuardDeployers: add files,
+                            and modify the files they add
 Delivery\state\<service>.state, .lock   replay state and lock
+Delivery\state\.sentinel   keeps state from ever being empty; only an administrator
+                            can delete it, and setup-delivery-dirs puts it back
 ```
 
 - The folder and everything above it must be owned and writable only by SYSTEM,
   Administrators and TrustedInstaller. `state` may also be written by deployers.
-- If the folder is missing, `wrap` and `delivery-key` print the commands that create
-  it. Repairing the install also creates it, and grants the installer's entries again; it
-  doesn't remove other entries or reset the owner, so a folder whose permissions were
-  changed must be fixed by hand.
+- If the folder is missing, `wrap` and `delivery-key` say how to create it: repair the
+  install, or run `hkdfguard setup-delivery-dirs` from an elevated prompt. Either one
+  creates both folders and resets their owner and permissions completely. That also
+  applies to a `DeliveryKeyDir` elsewhere. Neither one changes the files in the folders;
+  the library checks each file when it opens it.
+- Deployers can add files to `state` and change the files they added, but can't delete,
+  rename or re-permission the folder, or make subfolders in it. Don't add rights for them
+  there: with only add-files on an *empty* folder, an account can turn it into a junction.
+  The `.sentinel` file keeps it from being empty.
 - Keep it on a local disk that survives restarts. Losing it loses the delivery keys,
   and the pipeline must then pin a new one.
 - A deployer can delete a service's replay state, so the state cannot stop replay
@@ -1115,6 +1123,23 @@ upgrading a machine whose key files are anywhere else, set `KeyRootPaths` to lis
 folders, or move them: otherwise every read fails with `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`
 (-40) and event 2003.
 
+**Upgrading resets the delivery folders, and stops at a junction.** Earlier versions let
+`HkdfGuardDeployers` modify the `state` folder itself. A deployer could therefore have
+emptied it and turned it into a junction pointing elsewhere. The library never used such a
+folder, but the installer would have changed permissions through it. The upgrade now
+refuses a `Delivery` or `state` folder that is a junction or other link: the install fails
+with a message naming it, and nothing is changed through it.
+
+Treat that as a possible attack. To clean up:
+
+1. See where it points: `fsutil reparsepoint query "C:\Program Files\HkdfGuard\Delivery\state"`.
+2. Check the target folder's permissions with `icacls`.
+3. Remove the link itself, never its target, with `rmdir "C:\Program Files\HkdfGuard\Delivery\state"`. Do not use `/s`.
+4. Upgrade again.
+
+The replay state goes with it; see [The delivery folder](#the-delivery-folder) for what that
+means.
+
 **0.9.4 changes the wrapped-key format.** Payloads now record when their DEK was created,
 and grow from 132 to 140 bytes. Key files written by earlier builds fail with
 `HKDFGUARD_ERR_FILE_TOO_SHORT` and must be wrapped again with `wrap` from the DEK's source
@@ -1165,6 +1190,8 @@ was attempted) and `1` for an operational failure. On failure it prints an `erro
 | `ENVELOPE_EXPIRED` | Expired, not yet valid, or a lifetime over `DeliveryMaxEnvelopeLifetimeSeconds`; or the clocks differ by more than `DeliveryClockSkewSeconds`. | Check both clocks, then seal again with a shorter `--expires-in`. |
 | `ENVELOPE_REPLAYED` | This envelope, or a newer one for the service, was already used. | Seal a new envelope. Deliver envelopes in the order they were sealed. If the message says envelopes are accepted again once the clock reaches a time, the newer envelope was sealed by a clock running ahead of this host's: retry after that time, at most `DeliveryClockSkewSeconds` away. |
 | `SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so plaintext `--dek-stdin`/`--dek-file` is refused. | Use `--dek-envelope-file` or `--dek-envelope-stdin`. |
+| `is a junction, symbolic link or other reparse point` from `setup-delivery-dirs`, or an install, upgrade or repair that fails at the delivery folders (in the `/l*v` log) | The delivery directory or its `state` folder was replaced by a link, which a deployer could do under earlier versions. Nothing was changed through it. | Treat it as a possible attack, and clean up as in [Upgrade](#upgrade): `fsutil reparsepoint query` to see the target, `rmdir` (without `/s`) to remove the link, then run it again. |
+| `.sentinel is present but is not the file setup makes` | Someone other than SYSTEM or an administrator created, or changed, `state\.sentinel`. Nothing was changed. | Look at it, delete it as an administrator, and run `setup-delivery-dirs` (or repair) again. |
 | `not the payload version this host uses` | The key file was wrapped while `ClassicalMode` had the other value. | Set `ClassicalMode` back to what it was when the file was wrapped, or provision this version's KEK and wrap the DEK again. |
 | `kek: access list invalid` from `status` | The ACL on a version 2 KEK grants someone it shouldn't, such as use for an over-broad group like Users or Everyone. | Restore the access list; do not retire the key. |
 | `a KeyUseGroups or DeployerGroups policy entry is ...` | An entry in either value is invalid, or a deployer group's members couldn't be read. | Fix the entry. See [KeyUseGroups](#keyusegroups) and [DeployerGroups](#deployergroups). |

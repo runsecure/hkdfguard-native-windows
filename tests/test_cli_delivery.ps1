@@ -121,6 +121,10 @@ try {
     }
     $r = Run-Cli @("frobnicate")
     Check (($r.ExitCode -eq 2) -and ($r.Err -match "a delivery command \(``delivery-key``")) "the unknown-subcommand message names the delivery commands"
+    # The installer runs it as SYSTEM: nothing on its command line may steer
+    # it (INST-1).
+    $r = Run-Cli @("setup-delivery-dirs", "C:\Windows")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "takes no arguments")) "setup-delivery-dirs takes no arguments: a path is a usage error"
 
     if (-not $supported) {
         $r = Run-Cli @("signer-key", "create", "--private-key-out", (Join-Path $workDir "s.key"), "--public-key-out", (Join-Path $workDir "s.pub"))
@@ -288,15 +292,48 @@ try {
         if ($r.Out -match "fingerprint: ([0-9a-f]{64})") { $kekFp = $Matches[1] }
         HostCheck (($r.ExitCode -eq 0) -and $kekFp) "host: provision a version 2 KEK on the software key store"
 
-        # A missing delivery directory: the refusal prints the installer's
-        # commands, and the one on state carries /L, so an administrator who
-        # runs it on a state folder a deployer has turned into a junction
-        # acts on the junction, never its target (INST-1).
+        # A missing delivery directory: the refusal names the installer's
+        # own step, which works by handle and never through a junction
+        # (INST-1) - not icacls commands that act by path.
         $missingDir = Join-Path $testRoot "NoDelivery"
         Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $missingDir
         $r = Run-Cli @("delivery-key", "create", "-sn", $service, "--public-key-out", (Join-Path $workDir "never.ek"))
-        $stateFix = 'icacls "' + $missingDir + '\state" /grant:r HkdfGuardDeployers:(OI)(CI)M /L'
-        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "does not exist") -and $r.Err.Contains($stateFix)) "host: a missing delivery directory is refused with the commands that create it, /L on state"
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "does not exist") -and ($r.Err -match "hkdfguard setup-delivery-dirs") -and ($r.Err -notmatch "icacls")) "host: a missing delivery directory is refused, naming setup-delivery-dirs"
+
+        # setup-delivery-dirs (INST-1), the installer's step, run here as an
+        # administrator on a delivery directory of this test's own. The
+        # host flow below uses its own folder, which grants deployers
+        # nothing, so it runs under either security model.
+        $setupDir = Join-Path $testRoot "SetupDelivery"
+        $setupState = Join-Path $setupDir "state"
+        Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $setupDir
+        & net.exe localgroup HkdfGuardDeployers *> $null
+        $hasDeployers = $LASTEXITCODE -eq 0
+        $r = Run-Cli @("setup-delivery-dirs")
+        if (-not $hasDeployers) {
+            HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "HkdfGuardDeployers does not exist")) "host: setup-delivery-dirs needs the HkdfGuardDeployers group"
+        } else {
+            HostCheck (($r.ExitCode -eq 0) -and $r.Out.Contains("$setupDir`: created") -and $r.Out.Contains("$setupState`: created") -and $r.Out.Contains("$setupState\.sentinel: created")) "host: setup-delivery-dirs creates the delivery directory, its state folder and the sentinel"
+            $depSid = (New-Object System.Security.Principal.NTAccount("HkdfGuardDeployers")).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            $dirSddl = (Get-Acl -LiteralPath $setupDir).Sddl
+            $stateSddl = (Get-Acl -LiteralPath $setupState).Sddl
+            HostCheck ($dirSddl.StartsWith("O:BA") -and $dirSddl.Contains("D:P") -and $dirSddl.Contains("(A;OICI;0x1200a9;;;$depSid)")) "host: the delivery directory is owned by Administrators, protected, read-only for deployers"
+            HostCheck ($stateSddl.StartsWith("O:BA") -and $stateSddl.Contains("D:P") -and $stateSddl.Contains("(A;;0x1200ab;;;$depSid)") -and $stateSddl.Contains("(A;OIIO;0x1301bf;;;$depSid)") -and -not $stateSddl.Contains("(A;OICI;0x1301bf;;;$depSid)")) "host: deployers may add files to state, with Modify on those files only"
+            $r = Run-Cli @("setup-delivery-dirs")
+            HostCheck (($r.ExitCode -eq 0) -and ($r.Out -match "permissions reset") -and ($r.Out -match "present, as setup makes it")) "host: run again, it resets both folders and keeps the sentinel"
+
+            # The attack: state replaced by a junction to another folder.
+            $target = Join-Path $testRoot "SetupTarget"
+            New-Item -ItemType Directory -Path $target | Out-Null
+            $targetBefore = (Get-Acl -LiteralPath $target).Sddl
+            Remove-Item -LiteralPath (Join-Path $setupState ".sentinel") -Force
+            [System.IO.Directory]::Delete($setupState)
+            & cmd.exe /d /c mklink /J $setupState $target | Out-Null
+            $r = Run-Cli @("setup-delivery-dirs")
+            HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "reparse point") -and ($r.Err -match "rmdir")) "host: a state folder that is a junction fails setup-delivery-dirs, saying how to remove it"
+            HostCheck (((Get-Acl -LiteralPath $target).Sddl -eq $targetBefore) -and -not (Test-Path -LiteralPath (Join-Path $target ".sentinel"))) "host: and the folder it points to is untouched"
+            & cmd.exe /d /c rmdir $setupState | Out-Null # the junction itself, not its target
+        }
         Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $deliveryDir
 
         $hostEk = Join-Path $workDir "host-real.ek"

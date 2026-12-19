@@ -522,16 +522,9 @@ namespace hkdfguard::delivery {
     std::vector<std::string> RemoveDeliveryFiles(const std::string &service) {
         std::wstring key_dir;
         try {
-            const DeliveryPolicyValues values = ReadDeliveryPolicyValues();
             // Only the directory matters here, so a policy that is invalid
             // for other reasons doesn't stop the clean-up.
-            if (values.key_dir.has_value()) {
-                DeliveryPolicyValues only_dir;
-                only_dir.key_dir = values.key_dir;
-                key_dir = ValidateDeliveryPolicy(only_dir, DeliveryCapability{}, std::wstring()).key_dir;
-            } else {
-                key_dir = DefaultDeliveryKeyDir();
-            }
+            key_dir = EffectiveDeliveryKeyDir();
         } catch (const HkdfGuardError &e) {
             return {std::string("the delivery directory could not be determined (") + e.what() + ")"};
         }

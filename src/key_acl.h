@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <ncrypt.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -152,5 +153,11 @@ namespace hkdfguard {
     // that fails vetting, or a group whose members can't be read.
     DeployerPrincipals ResolveDeployerPrincipals(
         const std::vector<std::wstring>& deployerGroups);
+
+    // The SID of the local group HkdfGuardDeployers, looked up as
+    // <COMPUTERNAME>\HkdfGuardDeployers exactly as ResolveDeployerPrincipals
+    // looks it up: a group in this machine's own SAM, or nothing. std::nullopt
+    // if there is no such group. Never throws.
+    std::optional<std::vector<BYTE>> FindHkdfGuardDeployersSid();
 
 }

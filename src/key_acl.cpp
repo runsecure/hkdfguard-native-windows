@@ -953,6 +953,14 @@ namespace hkdfguard {
         }
     } // namespace
 
+    std::optional<std::vector<BYTE>> FindHkdfGuardDeployersSid() {
+        try {
+            return TryResolveAccountSid(kHkdfGuardDeployersGroup);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
     DeployerPrincipals ResolveDeployerPrincipals(
         const std::vector<std::wstring> &deployerGroups) {
         std::vector<SidBuffer> groups;

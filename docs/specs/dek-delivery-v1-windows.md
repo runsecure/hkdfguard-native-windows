@@ -196,25 +196,61 @@ The commands and their checks are those of spec §8, with Windows paths and ACLs
 ## 7. Installer
 
 The MSI (`installer/hkdfguard-native-windows.wxs`) runs a deferred, non-impersonated
-custom action after it creates the `HkdfGuardUsers` and `HkdfGuardDeployers` groups. On
-install and repair, the action:
+custom action after it installs the files and creates the `HkdfGuardUsers` and
+`HkdfGuardDeployers` groups. On install, upgrade and repair it runs:
 
 ```text
-mkdir "%ProgramFiles%\HkdfGuard\Delivery\state"        (if missing)
-icacls "%ProgramFiles%\HkdfGuard\Delivery" /inheritance:r
-       /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F HkdfGuardDeployers:(OI)(CI)RX
-icacls "%ProgramFiles%\HkdfGuard\Delivery\state" /grant:r HkdfGuardDeployers:(OI)(CI)M /L
+"%ProgramFiles%\HkdfGuard\v1\hkdfguard.exe" setup-delivery-dirs
 ```
 
-- `/L` on `state` is required. Deployers may modify `state`, so one can turn it into a
-  junction. The action runs as LocalSystem, and a grant that followed the junction would
-  give deployers Modify on its target. `/L` makes `icacls` change only the junction, which
-  the library refuses as a reparse point. `scripts/Build-Msi.ps1` pins this command.
-- A repair therefore resets these ACLs.
+The command takes no arguments (`src/delivery_setup.h`). It:
+
+1. Finds the delivery directory: `DeliveryKeyDir`, else
+   `%ProgramFiles%\HkdfGuard\Delivery`. The Program Files folder comes from the known
+   folder, never the environment.
+2. Walks to it one folder at a time without following a link. It checks every folder
+   above it as the library does: the KEK administrators' rule, and not removable media.
+3. Opens the delivery directory, then `state` inside it, by handle and as themselves,
+   creating either if it is missing.
+4. Fails if either is a junction, symbolic link or other reparse point. Nothing is changed
+   through it or inside it, and the message says how to remove it.
+5. Sets each folder's owner and whole DACL on its handle:
+
+   | Object | Owner | DACL (protected) |
+   |---|---|---|
+   | delivery directory | Administrators | SYSTEM, Administrators: full `(OI)(CI)`. `HkdfGuardDeployers`: read and execute `(OI)(CI)`. |
+   | `state` | Administrators | SYSTEM, Administrators: full `(OI)(CI)`. `HkdfGuardDeployers`, on the folder only: list, traverse, read attributes, read extended attributes, read permissions, add file (`0x1200ab`). `HkdfGuardDeployers`, inherit-only on files: Modify `(OI)(IO)`. |
+   | `state\.sentinel` | Administrators | SYSTEM, Administrators: full |
+
+6. Creates `state\.sentinel` if it is missing. It fails if one is there that it did not
+   make: not owned by Administrators, other permissions, a folder, a link or a hard link.
+
+Why it is built this way:
+
+- The action runs as LocalSystem on folders deployers write into. So it works by handle,
+  and refuses a reparse point, and nothing a deployer does can redirect it.
+- Deployers must add files to `state`. That right, `FILE_ADD_FILE`, is the same bit as
+  `FILE_WRITE_DATA`, which is enough to make an *empty* folder a mount point. NTFS refuses
+  to make a folder that isn't empty a mount point. So `state` always holds the sentinel,
+  which deployers can't remove: they have no `DELETE` on it and no `FILE_DELETE_CHILD` on
+  `state`.
+- Deployers get no other right on `state` itself. They have no `FILE_WRITE_ATTRIBUTES`,
+  no subfolders, no `DELETE`, and no permission or owner change.
+- The DACLs are set with `SetKernelObjectSecurity`. `SetSecurityInfo` would also rewrite
+  the inherited entries of everything inside, walking it by name. The files inside are left
+  as they are, and the library checks each one when it opens it.
+
+Consequences:
+
+- A repair resets both folders' owner and DACL completely. `scripts/Build-Msi.ps1` pins
+  the command.
 - Uninstall leaves both folders and their files, as it leaves KEKs.
-- A `DeliveryKeyDir` elsewhere must be prepared with the same commands.
+- A `DeliveryKeyDir` elsewhere is set up the same way, by `hkdfguard setup-delivery-dirs`
+  from an elevated prompt, or by a repair once the policy names it.
 - It should be on a fixed local drive that survives restarts. Otherwise the delivery
   keys and replay state are lost, and the pipeline must pin a new key.
+- Under the developer security model the library trusts no deployer group to write
+  `state`, so envelope delivery there needs `state` without the deployer entries.
 
 ## 8. Audit events
 
@@ -227,8 +263,8 @@ under the source `hkdfguard-native-windows`, with the usual caller fields. Their
 
 | Test | What |
 |---|---|
-| `delivery` (`tests/test_delivery.cpp`) | the vectors, the parsers, the policy rules, the §7.1 order with every refusal and its audit record, replay, rotation and retirement, the plaintext refusal, and `DELIVERY_UNSUPPORTED` |
-| `cli_delivery` (`tests/test_cli_delivery.ps1`) | usage errors, the pipeline commands against the vectors (reproducing the vector envelope with `attach-signature`), output ACLs, and wrap refusals; elevated, the whole host flow with a scratch `DeliveryKeyDir` |
+| `delivery` (`tests/test_delivery.cpp`) | the vectors, the parsers, the policy rules, the §7.1 order with every refusal and its audit record, replay, rotation and retirement, the plaintext refusal, and `DELIVERY_UNSUPPORTED`; §7's descriptors, and elevated, setting them up: exact descriptors, a full reset on repair with nothing inside changed, the sentinel holding off a mount point, and a junction (as `state`, as the delivery directory, or above it) refused with its target untouched |
+| `cli_delivery` (`tests/test_cli_delivery.ps1`) | usage errors, the pipeline commands against the vectors (reproducing the vector envelope with `attach-signature`), output ACLs, and wrap refusals; `setup-delivery-dirs` refusing an argument; elevated, `setup-delivery-dirs` end to end (a junction `state` refused, its target untouched) and the whole host flow with a scratch `DeliveryKeyDir` |
 | `fuzz_delivery_formats` | the envelope, unsigned-envelope, `.dk`, state and signer-key parsers (with `HKDFGUARD_BUILD_FUZZERS=ON`) |
 
 The test seams are compiled in only with `HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE`, which

@@ -123,13 +123,15 @@
 #include "delivery_crypto.h" // Sha256
 #include "delivery_format.h" // Hex, SignerPubkeyFromFile, the envelope's sizes
 #include "delivery_host.h"   // WrapFromEnvelope, PlaintextDeliveryAllowed, the delivery key
+#include "delivery_policy.h" // EffectiveDeliveryKeyDir - setup-delivery-dirs
 #include "delivery_seal.h"   // SealUnsigned, SignEnvelope, AttachSignature
+#include "delivery_setup.h"  // SetUpDeliveryDirs - setup-delivery-dirs
 #include "delivery_store.h"  // RenameThroughHandle - rewrap's replacement of the key file
 #include "service_name.h"    // NormalizeService
 #include "wire_format.h"     // kTotalLen
 #include "hkdf_errors.h"  // hkdfguard::HkdfGuardError
 #include "kek_v2.h"  // InspectV2Kek, DeleteV2Kek
-#include "key_acl.h" // IsOverBroadSid, IsHostLocalAccountDomain - the --group check
+#include "key_acl.h" // IsOverBroadSid, IsHostLocalAccountDomain - the --group check; FindHkdfGuardDeployersSid
 #include "key_file.h" // KeyFileOutsideRoots - the library's key file roots rule
 #include "policy.h"  // LoadPayloadVersionPolicy
 #include "event_log.h" // LogOperationFailure, LogRewrapNotWritten - rewrap's failures
@@ -371,6 +373,7 @@ namespace {
             L"       (--sign-key <signing-key-file>\n"
             L"        | --unsigned --signer-public-key <path> --message-out <path> --mu-out <path>)\n"
             L"  %ls attach-signature --envelope <unsigned-envelope-file> --signature <path> --out <path>\n"
+            L"  %ls setup-delivery-dirs\n"
             L"\n"
             L"provision  ensures a KEK exists for the service. Run once, at deployment time, from an\n"
             L"           elevated prompt; this is the only command that creates keys. Prints the\n"
@@ -427,6 +430,10 @@ namespace {
             L"                 its 64-byte mu for a KMS or HSM to sign (ML-DSA-87, pure, empty context).\n"
             L"attach-signature (pipeline) checks such a signature and completes the envelope.\n"
             L"The pipeline commands need no policy, provider or KEK.\n"
+            L"setup-delivery-dirs (host, elevated; every install, upgrade and repair runs it) creates\n"
+            L"                 the delivery directory and its state folder if they are missing, and\n"
+            L"                 resets the owner and permissions of both. Takes no arguments; refuses a\n"
+            L"                 folder that is a junction or other link, changing nothing.\n"
             L"\n"
             L"The DEK is base64 of exactly 32 bytes, read from stdin or a file -- never\n"
             L"from a command-line argument or an environment variable, both of which are\n"
@@ -458,7 +465,7 @@ namespace {
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
-            kProgramName);
+            kProgramName, kProgramName);
     }
 
     // An argument as an error message may show it: as given if it could be
@@ -5096,6 +5103,48 @@ namespace {
         Printf(stdout, "%s\n", HexString(key.id).c_str());
     }
 
+    // setup-delivery-dirs takes no arguments: the installer runs it as
+    // LocalSystem, so nothing a user could supply may steer it (INST-1 in
+    // docs/agents/security-review-2026-12-remediation.md). The delivery
+    // directory comes from DeliveryKeyDir or the Program Files known
+    // folder, both of which only an administrator can change.
+    struct SetupDeliveryDirsArgs {};
+
+    ParseOutcome ParseSetupDeliveryDirsArgs(int argc, char *argv[], SetupDeliveryDirsArgs & /*out*/) {
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                return ParseOutcome::Help;
+            }
+            throw CliError("`setup-delivery-dirs` takes no arguments; got " + ShownArgument(arg));
+        }
+        return ParseOutcome::Run;
+    }
+
+    void RunSetupDeliveryDirs(SetupDeliveryDirsArgs & /*args*/) {
+        namespace delivery = hkdfguard::delivery;
+        std::wstring keyDir;
+        try {
+            keyDir = delivery::EffectiveDeliveryKeyDir();
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            throw CliError("the delivery directory could not be determined: " + DeliveryFailure(e));
+        }
+        std::optional<std::vector<BYTE>> deployers = hkdfguard::FindHkdfGuardDeployersSid();
+        if (!deployers) {
+            throw CliError("the local group HkdfGuardDeployers does not exist; reinstall or repair HkdfGuard, "
+                           "which creates it");
+        }
+        std::vector<std::string> done;
+        try {
+            done = delivery::SetUpDeliveryDirs(keyDir, deployers->data());
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            throw CliError("the delivery directory was not set up: " + DeliveryFailure(e));
+        }
+        for (const std::string &line : done) {
+            Printf(stdout, "%s\n", line.c_str());
+        }
+    }
+
     void RunDeliveryKey(DeliveryKeyArgs &args) {
         namespace delivery = hkdfguard::delivery;
         const std::string service = DeliveryService(args.serviceName);
@@ -5496,6 +5545,9 @@ int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): pr
     }
     if (command == "attach-signature") {
         return Dispatch<AttachSignatureArgs>(argc, argv.data(), ParseAttachSignatureArgs, RunAttachSignature);
+    }
+    if (command == "setup-delivery-dirs") {
+        return Dispatch<SetupDeliveryDirsArgs>(argc, argv.data(), ParseSetupDeliveryDirsArgs, RunSetupDeliveryDirs);
     }
 
     Printf(stderr, "error: unknown subcommand %s: expected %s\n", ShownArgument(command).c_str(), kSubcommandList);

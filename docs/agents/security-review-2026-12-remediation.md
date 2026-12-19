@@ -271,6 +271,53 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
   - Still to do: the VM repro, as SYSTEM through an MSI repair, to decide whether to
     downgrade. The durable fix stays planned either way: the `(OI)(CI)M` on the
     `state` object itself is still wrong, and so is INST-3.
+- **Status (2026-12-19):** durable fix applied; awaiting the elevated run, `Build-Msi.ps1`
+  and the VM repro.
+  - The custom action now runs `"[#HkdfGuardCliFile]" setup-delivery-dirs`, a new
+    subcommand of the installed `hkdfguard.exe` (`src/delivery_setup.h/.cpp`).
+    - It takes no arguments. The directory comes from `DeliveryKeyDir`, else the Program
+      Files known folder; only administrators can change either.
+    - It walks to the directory with `OpenFolderChain` and applies the library's
+      KEK-administrators check to every folder above it.
+    - It opens `Delivery` and `state` with `OpenRelative` (`FILE_OPEN_REPARSE_POINT`) and
+      refuses either if it is a reparse point, saying how to clean up. The message is in
+      the admin guide's Upgrade and Troubleshooting sections.
+    - It sets owner `BA` and a complete protected DACL with `SetKernelObjectSecurity` on
+      each handle. `SetSecurityInfo` would propagate by name into the folder.
+      Each folder is opened once with `WRITE_OWNER | WRITE_DAC`. If its DACL refuses
+      that, it is opened again with `FILE_OPEN_FOR_BACKUP_INTENT`, with
+      `SeBackupPrivilege` and `SeRestorePrivilege` enabled.
+      Two earlier approaches failed when run elevated:
+      - `ReOpenFile` was refused.
+      - Taking ownership through a `WRITE_OWNER`-only handle was refused, because the open
+        always adds `SYNCHRONIZE`, which a DACL with no Administrators entry doesn't
+        grant.
+  - Deployers on `state` now get `0x1200ab` on the folder only. That is list, add file,
+    read EA, traverse, read attributes, read control and synchronize. They also get
+    Modify `(OI)(IO)` on files.
+  - **`FILE_ADD_FILE` alone does allow a mount point.** Checked here, unelevated, on
+    Windows 11 26300: a handle with only `FILE_WRITE_DATA` (or only
+    `FILE_WRITE_ATTRIBUTES`) set `IO_REPARSE_TAG_MOUNT_POINT` on an empty folder.
+    - On a non-empty folder it failed with `ERROR_DIR_NOT_EMPTY` (145).
+    - So `state` always holds `.sentinel`, owned by `BA`, with `D:P(A;;FA;;;SY)(A;;FA;;;BA)`.
+    - A sentinel that is present but not exactly that (or is a folder, a link or a hard
+      link) fails setup rather than being adopted.
+  - `HowToCreate` now names `setup-delivery-dirs` instead of printing `icacls` commands.
+  - Linux parity: not applicable. Its postinst `chown`s and `chmod`s only directories
+    that are still dpkg's `root:root 0755`. Deployers can't write `delivery/`, so they
+    can't replace `state`, and Linux has no in-place conversion of a folder to a link.
+  - Tests:
+    - `test_delivery` section 6. Unelevated: the descriptors grant deployers nothing
+      that could redirect, which fails on the old `(OI)(CI)M`, and setup is refused with
+      nothing created. Elevated: exact descriptors; a `FILE_WRITE_DATA` handle can't
+      mount `state`; a repair resets an added ACE, an inherited DACL and another owner,
+      while a file inside keeps its descriptor; a foreign sentinel is refused; a junction
+      as `state`, as `Delivery` or above it is refused, with the target's descriptor
+      unchanged.
+    - `test_cli_delivery.ps1`: an argument is a usage error. Elevated, the same flow
+      end to end through `hkdfguard.exe`, using `mklink /J`.
+  - Not covered: a test as a real deployer account (the brief's `test_roles.ps1`
+    idea). The MSI repair as SYSTEM is left to the VM repro.
 
 ### INST-2 · Low · Verified: the MSI content gate is stale and does not cover the delivery custom action
 
@@ -297,6 +344,9 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
     any unexpected or missing row.
   - `Build-Msi.ps1` (unsigned, x64) passes.
   - The durable INST-1 fix changes the command, and must update this list.
+  - 2026-12-19: updated for the durable fix. The pinned row is now
+    `SetCreateHkdfGuardDeliveryDirs|51|CreateHkdfGuardDeliveryDirs|"[#HkdfGuardCliFile]" setup-delivery-dirs`.
+    Rerun `Build-Msi.ps1` to confirm.
 
 ### INST-3 · Info · Reported: a repair does not fully reset the Delivery ACLs
 
@@ -306,6 +356,9 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
   avoids `icacls` for this reason.
 - **Fix:** INST-1's durable fix, which sets the whole descriptor, resolves this.
   Otherwise correct the admin-guide sentence (DOC-4).
+- **Status (2026-12-19):** resolved by INST-1's durable fix. Each folder's owner and
+  DACL are set whole. The files inside are deliberately left alone, and the library
+  checks each when it opens it. `test_delivery` section 6 checks both.
 
 ### REL-1 · Low · Reported: WiX runs unverified inside the signing job, and the MSI is signed before its contents are checked
 
@@ -1248,6 +1301,8 @@ Code comments named in earlier findings, such as `rewrap.cpp:47` and
   resets the delivery folders' permissions: it grants the installer's entries again but
   removes nothing and resets no owner. The key-folder recipe now says to deploy key files
   with `wrap`, never by copying (KEY-1). Restore "resets" when the durable fix lands.
+  - Restored 2026-12-19 with the durable fix: the admin guide says a repair resets both
+    folders' owner and permissions completely, though not the files in them.
 - **DOC-5:** `dek-delivery-v1-windows.md` §6 now says an envelope file gets the path
   checks only, is read up to 9,048 bytes, and why. Signing keys and DEK files do get
   the owner and DACL check, as it said.

@@ -107,6 +107,13 @@ namespace hkdfguard::delivery {
     // environment, which the caller controls).
     std::wstring DefaultDeliveryKeyDir();
 
+    // The delivery directory in force: DeliveryKeyDir, validated on its
+    // own (a policy that is invalid for any other reason doesn't stop it),
+    // else DefaultDeliveryKeyDir(). Both come from what only an
+    // administrator can change. Throws HkdfGuardError
+    // (HKDFGUARD_ERR_POLICY_INVALID) for an invalid DeliveryKeyDir.
+    std::wstring EffectiveDeliveryKeyDir();
+
     // This host's capability: DeliverySupported() and the payload version.
     // A ClassicalMode value that is itself invalid is reported by the
     // callers that read it, not here: it counts as "not possible".

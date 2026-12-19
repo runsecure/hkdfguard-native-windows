@@ -79,18 +79,13 @@ namespace hkdfguard::delivery {
             return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
         }
 
-        // The commands that create the delivery directory and its state
-        // directory as the MSI does. HkdfGuardDeployers may modify state, so
-        // a deployer can turn it into a junction; /L makes icacls change the
-        // junction itself, never what it points at, so an administrator
-        // running this can't grant deployers Modify on the target.
-        std::string HowToCreate(const std::wstring &dir) {
-            const std::string d = Utf8(dir);
-            return "Reinstall or repair HkdfGuard, which creates it, or create both as an administrator: mkdir \"" + d +
-                   "\\state\" && icacls \"" + d +
-                   "\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "
-                   "HkdfGuardDeployers:(OI)(CI)RX && icacls \"" + d +
-                   "\\state\" /grant:r HkdfGuardDeployers:(OI)(CI)M /L";
+        // How to create the delivery directory and its state directory: the
+        // installer's own step, which works by handle and never through a
+        // link (delivery_setup.h, INST-1). It sets up the directory
+        // DeliveryKeyDir names, else the default: the one the library uses.
+        std::string HowToCreate() {
+            return "Repair HkdfGuard, which creates both, or run `hkdfguard setup-delivery-dirs` from an elevated "
+                   "prompt";
         }
 
         // `handle` is a regular file, not a folder and not a reparse point
@@ -344,7 +339,7 @@ namespace hkdfguard::delivery {
         std::optional<DeliveryDir> dir = OpenIfPresent(key_dir);
         if (!dir.has_value()) {
             Fail(HKDFGUARD_ERR_PROVIDER_ERROR,
-                 "the delivery directory " + Utf8(key_dir) + " does not exist. " + HowToCreate(key_dir));
+                 "the delivery directory " + Utf8(key_dir) + " does not exist. " + HowToCreate());
         }
         return std::move(*dir);
     }
@@ -470,7 +465,7 @@ namespace hkdfguard::delivery {
         std::optional<StateDir> state = OpenStateIfPresent();
         if (!state.has_value()) {
             Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "the delivery directory has no state directory (" +
-                                                   Utf8(path_ + L"\\" + kStateDirName) + "). " + HowToCreate(path_));
+                                                   Utf8(path_ + L"\\" + kStateDirName) + "). " + HowToCreate());
         }
         return std::move(*state);
     }

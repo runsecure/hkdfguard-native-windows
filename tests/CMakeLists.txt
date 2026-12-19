@@ -183,6 +183,7 @@ add_executable(test_delivery test_delivery.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_host.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_policy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_seal.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_setup.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_store.cpp
 )
 target_include_directories(test_delivery PRIVATE
@@ -341,6 +342,7 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_host.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_policy.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_seal.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_setup.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_store.cpp
         fuzz/event_log_stub.cpp
     )

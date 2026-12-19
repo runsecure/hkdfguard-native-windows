@@ -37,6 +37,8 @@ add_executable(hkdfguard-cli
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_host.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_policy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_seal.cpp
+    # setup-delivery-dirs: the installer's set-up of the delivery directory.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_setup.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_store.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/wrap_core.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/aes_gcm.cpp

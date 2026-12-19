@@ -419,6 +419,16 @@ namespace hkdfguard::delivery {
         return dir + L"\\HkdfGuard\\Delivery";
     }
 
+    std::wstring EffectiveDeliveryKeyDir() {
+        const DeliveryPolicyValues values = ReadDeliveryPolicyValues();
+        if (!values.key_dir.has_value()) {
+            return DefaultDeliveryKeyDir();
+        }
+        DeliveryPolicyValues only_dir;
+        only_dir.key_dir = values.key_dir;
+        return ValidateDeliveryPolicy(only_dir, DeliveryCapability{}, std::wstring()).key_dir;
+    }
+
     DeliveryCapability CurrentDeliveryCapability() {
         DeliveryCapability capability;
         std::string why;

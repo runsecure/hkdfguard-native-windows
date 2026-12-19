@@ -30,6 +30,14 @@
 //      the clean-up retire does.
 //   5. The plaintext refusal (RequireSignedDelivery, event 2013), and
 //      DELIVERY_UNSUPPORTED.
+//   6. setup-delivery-dirs (INST-1): what the descriptors grant deployers;
+//      unelevated, refused with nothing created. Elevated (the rest needs
+//      Administrators as an owner): both folders and the sentinel created
+//      with exactly their descriptors; a FILE_WRITE_DATA handle can't make
+//      the state folder a junction; a repair resets both folders' whole
+//      descriptors and nothing inside them; a sentinel setup didn't make is
+//      refused; a state folder, delivery directory or folder above it that
+//      is a junction is refused, and the folder it points to is untouched.
 
 #include "../include/hkdfguard.h"
 #include "delivery_crypto.h"
@@ -37,10 +45,12 @@
 #include "delivery_host.h"
 #include "delivery_policy.h"
 #include "delivery_seal.h"
+#include "delivery_setup.h"
 #include "delivery_store.h"
 #include "event_log.h"
 #include "hkdf_errors.h"
 #include "kek_v2.h"
+#include "key_acl.h"
 #include "policy.h"
 #include "reveal_core.h"
 #include "reveal_staging.h"
@@ -51,8 +61,10 @@
 #include "test_support.h"
 
 #include <windows.h>
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <sddl.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <array>
@@ -1052,6 +1064,299 @@ namespace {
         hkdfguard::SetTestPayloadVersionOverride(hkdfguard::PayloadVersionPolicy::Version2);
         TakeEvents();
     }
+
+    // ---- 6. Setting up the delivery directory (INST-1) -----------------
+
+    // Turns the empty folder `dir` into a mount point (a junction) to
+    // `target`, as a deployer could with FILE_WRITE_DATA on it. Returns the
+    // Win32 error, 0 on success. `access` is what the folder is opened with.
+    DWORD MakeMountPoint(const std::wstring &dir, const std::wstring &target, DWORD access = GENERIC_WRITE) {
+        HANDLE h = CreateFileW(dir.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return GetLastError();
+        const std::wstring substitute = L"\\??\\" + target;
+        const auto sub_bytes = static_cast<USHORT>(substitute.size() * sizeof(wchar_t));
+        const auto print_bytes = static_cast<USHORT>(target.size() * sizeof(wchar_t));
+        // REPARSE_DATA_BUFFER's MountPointReparseBuffer: tag, length,
+        // reserved, then four offsets/lengths and both names, each
+        // NUL-terminated.
+        const USHORT path_bytes = static_cast<USHORT>(sub_bytes + sizeof(wchar_t) + print_bytes + sizeof(wchar_t));
+        std::vector<BYTE> buffer(8 + 8 + path_bytes, 0);
+        const ULONG tag = IO_REPARSE_TAG_MOUNT_POINT;
+        const USHORT data_len = static_cast<USHORT>(8 + path_bytes);
+        const USHORT print_offset = static_cast<USHORT>(sub_bytes + sizeof(wchar_t));
+        std::memcpy(buffer.data(), &tag, 4);
+        std::memcpy(buffer.data() + 4, &data_len, 2);
+        const USHORT zero = 0;
+        std::memcpy(buffer.data() + 8, &zero, 2);
+        std::memcpy(buffer.data() + 10, &sub_bytes, 2);
+        std::memcpy(buffer.data() + 12, &print_offset, 2);
+        std::memcpy(buffer.data() + 14, &print_bytes, 2);
+        std::memcpy(buffer.data() + 16, substitute.c_str(), sub_bytes);
+        std::memcpy(buffer.data() + 16 + print_offset, target.c_str(), print_bytes);
+        DWORD returned = 0;
+        const BOOL ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buffer.data(), static_cast<DWORD>(buffer.size()),
+                                        nullptr, 0, &returned, nullptr);
+        const DWORD error = ok ? 0 : GetLastError();
+        CloseHandle(h);
+        return error;
+    }
+
+    // An object's owner and DACL as SDDL, read by name (never through a
+    // link: FILE_FLAG_OPEN_REPARSE_POINT), or "" if it can't be read.
+    std::string SddlOf(const std::wstring &path) {
+        HANDLE h = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                               nullptr);
+        if (h == INVALID_HANDLE_VALUE) return {};
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        const DWORD rc = GetSecurityInfo(h, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                         nullptr, nullptr, nullptr, nullptr, &sd);
+        CloseHandle(h);
+        if (rc != ERROR_SUCCESS) return {};
+        wchar_t *text = nullptr;
+        std::string out;
+        if (ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd, SDDL_REVISION_1, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &text, nullptr)) {
+            for (const wchar_t *p = text; *p != 0; ++p) out.push_back(static_cast<char>(*p)); // SDDL is ASCII
+            LocalFree(text);
+        }
+        LocalFree(sd);
+        return out;
+    }
+
+    // Whether the object at `path` (opened as itself) has exactly `sddl`'s
+    // owner and DACL, by the library's own comparison.
+    bool HasSecurity(const std::wstring &path, const std::wstring &sddl, std::string &why) {
+        HANDLE h = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                               nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            why = "can't be opened";
+            return false;
+        }
+        const bool same = d::SecurityIs(h, sddl, why);
+        CloseHandle(h);
+        return same;
+    }
+
+    // Sets the owner and/or DACL of `path` (opened as itself) from `sddl`,
+    // on that object alone.
+    bool SetSecurity(const std::wstring &path, const std::wstring &sddl, SECURITY_INFORMATION what) {
+        HANDLE h = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        bool ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) &&
+                  SetKernelObjectSecurity(h, what, sd);
+        if (sd != nullptr) LocalFree(sd);
+        CloseHandle(h);
+        return ok;
+    }
+
+    bool IsReparsePoint(const std::wstring &path) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    }
+
+    std::string SetupMessage(const std::wstring &dir, PSID deployers, int &code) {
+        try {
+            d::SetUpDeliveryDirs(dir, deployers);
+            code = HKDFGUARD_OK;
+            return {};
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            code = e.code();
+            return e.what();
+        }
+    }
+
+    std::wstring TokenUserSid() {
+        BYTE buffer[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)] = {};
+        DWORD size = 0;
+        if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, buffer, sizeof(buffer), &size)) return {};
+        wchar_t *text = nullptr;
+        if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER *>(buffer)->User.Sid, &text)) return {};
+        std::wstring out = text;
+        LocalFree(text);
+        return out;
+    }
+
+    void SetupChecks() {
+        std::printf("6. Setting up the delivery directory (setup-delivery-dirs, INST-1)\n");
+        constexpr ACCESS_MASK kMayRedirect = FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | FILE_ADD_SUBDIRECTORY |
+                                             FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER;
+        // What the deployers' ACEs grant, on the descriptors themselves.
+        {
+            const std::wstring users = L"S-1-5-32-545"; // a stand-in for the deployer group's SID
+            PSID users_sid = nullptr;
+            ConvertStringSidToSidW(users.c_str(), &users_sid);
+            for (const bool state : {false, true}) {
+                const std::wstring sddl = state ? d::StateDirSddl(users) : d::DeliveryDirSddl(users);
+                PSECURITY_DESCRIPTOR sd = nullptr;
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr);
+                BOOL present = FALSE;
+                BOOL defaulted = FALSE;
+                PACL dacl = nullptr;
+                GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+                ACCESS_MASK on_folder = 0;
+                bool inherit_ok = true;
+                for (DWORD i = 0; dacl != nullptr && i < dacl->AceCount; ++i) {
+                    void *raw = nullptr;
+                    GetAce(dacl, i, &raw);
+                    const auto *ace = static_cast<const ACCESS_ALLOWED_ACE *>(raw);
+                    if (!EqualSid(const_cast<DWORD *>(&ace->SidStart), users_sid)) continue;
+                    if ((ace->Header.AceFlags & INHERIT_ONLY_ACE) == 0) {
+                        on_folder |= ace->Mask;
+                    }
+                    // A deployer right that reaches a subfolder could reach
+                    // a folder a deployer may make a link of.
+                    if (state && (ace->Header.AceFlags & INHERIT_ONLY_ACE) != 0 &&
+                        (ace->Header.AceFlags & CONTAINER_INHERIT_ACE) != 0) {
+                        inherit_ok = false;
+                    }
+                }
+                if (state) {
+                    Check((on_folder & FILE_ADD_FILE) != 0 && (on_folder & kMayRedirect) == 0 && inherit_ok,
+                          "state: deployers may add files to the folder, and no more: no write attributes, no "
+                          "subfolders, no delete, no permission change; their Modify is inherit-only, on files");
+                } else {
+                    Check((on_folder & (FILE_ADD_FILE | FILE_APPEND_DATA | kMayRedirect)) == 0,
+                          "delivery directory: deployers may only read it");
+                }
+                LocalFree(sd);
+            }
+            LocalFree(users_sid);
+        }
+
+        const std::wstring root = TestDirectory(L"hkdfguard-setup-");
+        const std::wstring dir = root + L"\\Delivery";
+        const std::wstring state = dir + L"\\state";
+        const std::wstring sentinel = state + L"\\" + d::kStateSentinelName;
+        hkdfguard::SetTestSecurityModelOverride(hkdfguard::SecurityModel::Developer);
+        std::optional<std::vector<BYTE>> deployers = hkdfguard::FindHkdfGuardDeployersSid();
+        std::vector<BYTE> users(SECURITY_MAX_SID_SIZE);
+        DWORD users_size = SECURITY_MAX_SID_SIZE;
+        CreateWellKnownSid(WinBuiltinUsersSid, nullptr, users.data(), &users_size);
+        PSID group = deployers ? deployers->data() : users.data();
+        wchar_t *group_text = nullptr;
+        ConvertSidToStringSidW(group, &group_text);
+        const std::wstring group_sid = group_text != nullptr ? group_text : L"";
+        if (group_text != nullptr) LocalFree(group_text);
+        int code = 0;
+        std::string message;
+
+        if (!IsElevated()) {
+            message = SetupMessage(dir, group, code);
+            Check(code == HKDFGUARD_ERR_FILE_ACCESS_DENIED && message.find("elevated administrator") != std::string::npos &&
+                      !Exists(dir),
+                  "not elevated: refused as FILE_ACCESS_DENIED, nothing created" + Code(code));
+            std::printf("  skip  the rest: not elevated (it sets Administrators as the owner)\n");
+            hkdfguard::SetTestSecurityModelOverride(std::nullopt);
+            RemoveTree(root);
+            return;
+        }
+
+        std::string why;
+        message = SetupMessage(dir, group, code);
+        Check(code == HKDFGUARD_OK, "a missing delivery directory is created, with its state folder" + Code(code) +
+                                        " " + message);
+        Check(HasSecurity(dir, d::DeliveryDirSddl(group_sid), why), "the delivery directory has exactly its owner and DACL " + why);
+        Check(HasSecurity(state, d::StateDirSddl(group_sid), why), "so has the state folder " + why);
+        Check(HasSecurity(sentinel, d::StateSentinelSddl(), why), "and the sentinel in it " + why);
+
+        // A deployer's FILE_WRITE_DATA on the state folder - FILE_ADD_FILE,
+        // which it holds - can't make it a mount point while the sentinel
+        // is there.
+        const std::wstring elsewhere = root + L"\\elsewhere";
+        CreateDirectoryW(elsewhere.c_str(), nullptr);
+        DWORD error = MakeMountPoint(state, elsewhere, FILE_WRITE_DATA | SYNCHRONIZE);
+        Check(error == ERROR_DIR_NOT_EMPTY && !IsReparsePoint(state),
+              "with FILE_WRITE_DATA, the state folder can't be made a junction: the sentinel keeps it non-empty (got " +
+                  std::to_string(error) + ")");
+
+        message = SetupMessage(dir, group, code);
+        Check(code == HKDFGUARD_OK, "run again: nothing to create, and it succeeds" + Code(code));
+
+        // INST-3: a repair resets the folders' whole descriptors - an extra
+        // ACE and another owner go - and changes nothing inside them.
+        const std::wstring me = TokenUserSid();
+        const std::wstring child = state + L"\\other.state";
+        WriteBytes(child, std::vector<uint8_t>{1, 2, 3});
+        const std::wstring child_sddl = L"O:" + me + L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)";
+        SetSecurity(child, child_sddl, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);
+        const std::string child_before = SddlOf(child);
+        const bool widened = SetSecurity(dir, L"O:" + me + L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;WD)",
+                                         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION) &&
+                             SetSecurity(state, L"D:(A;OICI;0x1301bf;;;" + group_sid + L")", DACL_SECURITY_INFORMATION);
+        Check(widened && !HasSecurity(dir, d::DeliveryDirSddl(group_sid), why), "test setup: another owner, Everyone "
+                                                                                 "and inheritance put on the folders");
+        // The state folder now grants Administrators nothing but what its
+        // owner always has: setup must still get in (backup intent).
+        why.clear();
+        message = SetupMessage(dir, group, code);
+        Check(code == HKDFGUARD_OK && HasSecurity(dir, d::DeliveryDirSddl(group_sid), why) &&
+                  HasSecurity(state, d::StateDirSddl(group_sid), why),
+              "a repair resets both folders' owner and DACL exactly (INST-3), even one that no longer grants "
+              "Administrators access" + Code(code) + " " + message + " " + why);
+        Check(!child_before.empty() && SddlOf(child) == child_before, "and leaves a file inside them as it was");
+        DeleteFileW(child.c_str());
+
+        // A sentinel setup didn't make is refused, not adopted.
+        SetSecurity(sentinel, L"O:" + me, OWNER_SECURITY_INFORMATION);
+        message = SetupMessage(dir, group, code);
+        Check(code == HKDFGUARD_ERR_FILE_UNTRUSTED && message.find(".sentinel") != std::string::npos,
+              "a sentinel not owned by Administrators is refused, changing nothing" + Code(code));
+        DeleteFileW(sentinel.c_str());
+        message = SetupMessage(dir, group, code);
+        Check(code == HKDFGUARD_OK && HasSecurity(sentinel, d::StateSentinelSddl(), why),
+              "deleted, setup makes it again" + Code(code));
+
+        // The attack: state emptied and made a junction to a folder outside
+        // the delivery directory. Setup refuses it, and neither the target's
+        // descriptor nor the junction changes.
+        const std::wstring target = root + L"\\target";
+        CreateDirectoryW(target.c_str(), nullptr);
+        SetSecurity(target, L"O:" + me + L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + me + L")",
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION);
+        const std::string target_before = SddlOf(target);
+        DeleteFileW(sentinel.c_str());
+        RemoveDirectoryW(state.c_str());
+        CreateDirectoryW(state.c_str(), nullptr);
+        error = MakeMountPoint(state, target);
+        Check(error == 0 && IsReparsePoint(state), "test setup: state made a junction to another folder (got " +
+                                                       std::to_string(error) + ")");
+        message = SetupMessage(dir, group, code);
+        Check(code == HKDFGUARD_ERR_FILE_UNTRUSTED && message.find("reparse point") != std::string::npos &&
+                  message.find("rmdir") != std::string::npos,
+              "a state folder that is a junction is refused, with how to remove it" + Code(code));
+        Check(!target_before.empty() && SddlOf(target) == target_before && IsReparsePoint(state) &&
+                  !Exists(target + L"\\" + d::kStateSentinelName),
+              "and the folder it points to is untouched: same owner and DACL, no sentinel in it");
+        RemoveDirectoryW(state.c_str()); // the junction itself, never its target
+
+        // The delivery directory itself a junction: refused the same way.
+        RemoveTree(dir);
+        CreateDirectoryW(dir.c_str(), nullptr);
+        error = MakeMountPoint(dir, target);
+        message = SetupMessage(dir, group, code);
+        Check(error == 0 && code == HKDFGUARD_ERR_FILE_UNTRUSTED && message.find("reparse point") != std::string::npos &&
+                  SddlOf(target) == target_before && !Exists(target + L"\\state"),
+              "a delivery directory that is a junction is refused, and its target untouched" + Code(code));
+        RemoveDirectoryW(dir.c_str());
+
+        // A folder on the way to it that is a junction: refused by the walk.
+        const std::wstring via = root + L"\\via";
+        CreateDirectoryW(via.c_str(), nullptr);
+        error = MakeMountPoint(via, target);
+        message = SetupMessage(via + L"\\Delivery", group, code);
+        Check(error == 0 && code == HKDFGUARD_ERR_FILE_UNTRUSTED && !Exists(target + L"\\Delivery"),
+              "a junction above the delivery directory is refused, and nothing is created through it" + Code(code));
+        RemoveDirectoryW(via.c_str());
+
+        hkdfguard::SetTestSecurityModelOverride(std::nullopt);
+        RemoveTree(root);
+    }
 } // namespace
 
 int main() try {
@@ -1067,6 +1372,7 @@ int main() try {
     }
     LifecycleChecks(supported);
     PlaintextAndCapabilityChecks();
+    SetupChecks();
     hkdfguard::SetTestEventCapture(false);
 
     if (g_failures == 0) {
