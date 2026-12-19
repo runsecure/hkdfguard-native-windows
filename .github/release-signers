@@ -1,0 +1,12 @@
+# Release signers: the SSH public keys allowed to sign release tags (vX.Y.Z).
+# Read by .github/workflows/release.yml (job tag-signature) from the default
+# branch, never from the tagged commit: a change here takes effect once it is
+# merged there. Protect this file: a key added here can release.
+#
+# One line per key, in ssh-keygen's allowed-signers format:
+#   <email> namespaces="git" <key type> <base64 public key> [comment]
+# for example:
+#   maintainer@example.com namespaces="git" ssh-ed25519 AAAAC3Nza... maintainer@laptop
+#
+# With no key listed, every release fails at tag-signature and nothing is
+# signed.

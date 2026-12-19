@@ -12,6 +12,9 @@
 #   build          build.yml, the same reusable workflow ci.yml runs: per
 #                  architecture, build, test, stage the UNSIGNED binaries.
 #                  Holds no signing access at all.
+#   tag-signature  the tag must be an annotated tag, SSH-signed by a key in
+#                  .github/release-signers as the default branch holds it,
+#                  on a commit the default branch contains.
 #   version        checks the tag against CMakeLists.txt.
 #   sign-binaries  "release" environment: signs all four binaries with
 #                  scripts/ArtifactSigning.ps1 (the same code as a local
@@ -29,7 +32,12 @@
 # Before tagging: run the suite on a machine with a TPM (see README.md,
 # "TPM tests are the developer's and maintainer's responsibility") - this
 # workflow's runners have none, so it cannot cover the TPM-only checks.
-# To cut a release: git tag v0.9.1; git push origin v0.9.1
+# To cut a release, from the default branch, with an SSH signing key listed
+# in .github/release-signers:
+#   git tag -s v0.9.1 -m "v0.9.1"; git push origin v0.9.1
+# (git config gpg.format ssh; git config user.signingkey <path to the .pub>).
+# An unsigned, lightweight or otherwise-signed tag fails tag-signature, and
+# nothing is signed.
 # Any v0.x.y tag is published as a GitHub pre-release (pre-release testing);
 # v1.0.0 and later as normal releases. The version must increase with every
 # release, or the MSI upgrade won't replace the installed one.
@@ -55,7 +63,12 @@
 #   - A tag ruleset (Settings > Rules > Rulesets, target tags, pattern
 #     v*.*.*) that restricts creation, update and deletion to the
 #     maintainers, so a write-access account can't push a release tag, or
-#     move one to other code.
+#     move one to other code. tag-signature also requires every release tag
+#     to be signed by a key in .github/release-signers, read from the
+#     default branch.
+#   - A branch ruleset on the default branch (pull requests and review
+#     required) and a CODEOWNERS entry for .github/, so adding a release
+#     signer, or changing this workflow, needs a maintainer's review.
 #   - No self-hosted runners for any workflow a pull request triggers
 #     (ci.yml, build.yml): a fork's code would run on a machine that
 #     outlives the job.
@@ -89,6 +102,64 @@ jobs:
     uses: ./.github/workflows/build.yml
     permissions:
       contents: read
+
+  # The tag must be signed by a release signer (remediation BLD-4). The
+  # allowed signers come from the default branch, never from the tagged
+  # commit: a tag pushed on a commit of its own could otherwise carry its
+  # own key. So who may sign releases is whoever may change that file on
+  # the default branch - protect it (branch ruleset, CODEOWNERS). And the
+  # tagged commit must be on the default branch, so a signed tag can't
+  # release code that never went through it. Runs before anything is
+  # signed; Linux, for git and OpenSSH's ssh-keygen -Y.
+  tag-signature:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Every branch and tag, annotated tag objects included, so the
+          # tag, its signature and the default branch can all be read.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the tag's signature
+        shell: bash
+        # Untrusted values reach the script through the environment only.
+        env:
+          TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          ref="refs/tags/${TAG}"
+          fail() { echo "::error::$1"; exit 1; }
+
+          [ "$(git cat-file -t "$ref")" = "tag" ] ||
+            fail "Tag '${TAG}' is a lightweight tag. Release tags must be annotated and signed: git tag -s ${TAG} -m ${TAG}"
+
+          commit="$(git rev-parse "${ref}^{commit}")"
+          [ "$commit" = "$GITHUB_SHA" ] ||
+            fail "Tag '${TAG}' points at ${commit}, not the pushed ${GITHUB_SHA}."
+
+          signers="${RUNNER_TEMP}/release-signers"
+          git show "origin/${DEFAULT_BRANCH}:.github/release-signers" > "$signers" ||
+            fail ".github/release-signers is missing from ${DEFAULT_BRANCH}."
+          grep -Eqv '^[[:space:]]*(#|$)' "$signers" ||
+            fail ".github/release-signers on ${DEFAULT_BRANCH} lists no signer; add a maintainer's SSH public key."
+
+          # git picks the verifier from the signature itself: an SSH
+          # signature is checked by ssh-keygen against the allowed signers
+          # alone; a GPG or X.509 one would need a keyring this runner
+          # doesn't have, so it fails too.
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" verify-tag --verbose "$ref" ||
+            fail "Tag '${TAG}' is not signed by a key in .github/release-signers on ${DEFAULT_BRANCH}."
+
+          git merge-base --is-ancestor "$commit" "origin/${DEFAULT_BRANCH}" ||
+            fail "Tag '${TAG}' is on a commit that ${DEFAULT_BRANCH} does not contain; tag a commit of ${DEFAULT_BRANCH}."
+
+          echo "Tag '${TAG}' is signed by a release signer and is on ${DEFAULT_BRANCH}."
 
   # The tag must be a version MSI accepts and the project() VERSION in
   # CMakeLists.txt, which the binaries' version resources carry. Checked
@@ -127,7 +198,7 @@ jobs:
   # Signs the four binaries. Runs only Microsoft's signing tools: no build
   # tool, no WiX.
   sign-binaries:
-    needs: [build, version]
+    needs: [build, version, tag-signature]
     runs-on: windows-2022
     # Signing a handful of files takes minutes; a hang should fail the run
     # long before GitHub's 6-hour job limit.
@@ -243,7 +314,7 @@ jobs:
   # -SignExisting skips the build and WiX. Then packages the release
   # assets and attests their provenance.
   sign-msi:
-    needs: [msi, version]
+    needs: [msi, version, tag-signature]
     runs-on: windows-2022
     timeout-minutes: 30
     environment: release

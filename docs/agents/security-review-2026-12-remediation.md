@@ -1304,6 +1304,26 @@ Start this group only once owner decisions 1 to 3 have been answered.
       create/update/delete.
     - `build.yml` no longer suggests a self-hosted ARM64 runner, since `ci.yml` runs it
       for pull requests.
+  - **BLD-4, 2026-12-19:** release tags must now be signed (owner request).
+    - New `release.yml` job `tag-signature` (ubuntu-24.04, `contents: read`). Both
+      `sign-binaries` and `sign-msi` need it, so nothing is signed before it passes.
+    - It requires the pushed tag to:
+      - be annotated, not lightweight;
+      - point at `GITHUB_SHA`;
+      - be SSH-signed by a key in `.github/release-signers`, read from the default
+        branch, never from the tagged commit (`git verify-tag` with
+        `gpg.ssh.allowedSignersFile`). A GPG or X.509 signature fails, because the
+        runner has no keyring.
+      - be on a commit the default branch contains.
+    - The signer list starts empty, so every release fails until the owner adds a key.
+    - Dry-run of the script, locally, against a scratch repo: a signed tag on `main`
+      passes; a lightweight tag, a tag signed by an unlisted key, a signed tag off
+      `main`, and a mismatched SHA all fail with their own message. Not yet run under
+      actionlint (CI runs it) or on GitHub.
+    - Still the owner's in GitHub: the tag ruleset, required reviewers on `release`, a
+      branch ruleset on the default branch, and CODEOWNERS for `.github/` (there is no
+      CODEOWNERS file yet). Without those, anyone who can push to the default branch
+      can add a signer.
 
 ---
 
