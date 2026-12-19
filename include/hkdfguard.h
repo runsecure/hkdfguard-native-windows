@@ -60,9 +60,11 @@ extern "C" {
  * hkdfguard-native-windows - Windows-native DEK wrapper.
  *
  * Wraps and unwraps a 32-byte Data Encryption Key (DEK) using a persistent,
- * machine-wide-scoped, non-exportable P-256 Key Encryption Key (KEK) held by
- * the Microsoft Platform Crypto Provider (TPM/vTPM) when available, or the
- * Microsoft Software Key Storage Provider otherwise. All Windows-specific
+ * machine-wide-scoped, non-exportable Key Encryption Key (KEK) - an
+ * HMAC-SHA-256 key under payload version 2, the default, or a P-256 ECDH key
+ * under version 1 (ClassicalMode 1) - held by the Microsoft Platform Crypto
+ * Provider (TPM/vTPM) when available, or the Microsoft Software Key Storage
+ * Provider otherwise. All Windows-specific
  * details (CNG/NCrypt handles, COM, provider selection) are fully contained
  * behind this ABI. No exception ever crosses this boundary; every function
  * returns one of the HKDFGUARD_* status codes below.
@@ -128,7 +130,7 @@ extern "C" {
 #define HKDFGUARD_ERR_BUFFER_TOO_SMALL           (-2) /* *out_len on input is too small for the result */
 #define HKDFGUARD_ERR_PROVIDER_UNAVAILABLE       (-3) /* no key storage provider could be used at all; on Windows, payload version 2 is unavailable on this host: the TPM can't be used for it and KeyStoragePolicy, or an existing TPM KEK, rules out the software key store (event 2008 names the reason) */
 #define HKDFGUARD_ERR_PROVIDER_ERROR             (-4) /* KEK provider/key open or create failed */
-#define HKDFGUARD_ERR_CRYPTO_ERROR               (-5) /* ECDH/HKDF/AES/RNG operation failed (not an authentication failure) */
+#define HKDFGUARD_ERR_CRYPTO_ERROR               (-5) /* a key derivation (SP 800-108 HMAC under version 2, ECDH/HKDF under version 1), AES or RNG operation failed (not an authentication failure) */
 #define HKDFGUARD_ERR_INTERNAL_ERROR             (-6) /* unexpected internal failure */
 /* -7 reserved */
 // ---- Service name and policy (-8..-9) ----
@@ -144,7 +146,7 @@ extern "C" {
 #define HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH  (-16) /* payload's KEK fingerprint does not match the KEK it routes to */
 #define HKDFGUARD_ERR_KEK_NOT_FOUND             (-17) /* no KEK is provisioned for this service (call hkdfguard_create_kek first) */
 #define HKDFGUARD_ERR_KEK_ACCESS_DENIED         (-18) /* this KEK exists, but the calling account is not authorized to use it (or, for a new KEK, the process is not elevated) */
-#define HKDFGUARD_ERR_KEK_INVALID               (-19) /* an existing KEK is unusable as found: on Windows, its ACL is missing, lacks SYSTEM/Administrators, or grants an over-broad principal */
+#define HKDFGUARD_ERR_KEK_INVALID               (-19) /* an existing KEK is unusable as found: on Windows, its ACL is missing, lacks SYSTEM/Administrators, or grants an over-broad principal; or, under payload version 2, it is not a non-exportable HMAC key of the expected kind */
 #define HKDFGUARD_ERR_PROCESS_HARDENING_FAILED  (-20) /* hkdfguard_harden_process(_with_flags): a hardening step failed (steps already applied stay applied), or (with HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE) the process could not be closed to its own user */
 /* -21..-31 reserved */
 // ---- Key file, hkdfguard_open_file (-32..-40) ----
@@ -254,7 +256,7 @@ HKDFGUARD_API int hkdfguard_kek_exists(
  *
  * Returns HKDFGUARD_OK, or a negative HKDFGUARD_ERR_* code - notably
  * HKDFGUARD_ERR_KEK_NOT_FOUND if no KEK is provisioned for the service,
- * HKDFGUARD_ERR_KEK_ACCESS_DENIED if the calling account may not open it, and
+ * HKDFGUARD_ERR_KEK_ACCESS_DENIED if the calling account may not open it,
  * and, if a key exists under the service's name but fails the same property
  * checks hkdfguard_wrap_dek applies, HKDFGUARD_ERR_KEK_INVALID under payload
  * version 2 (not a non-exportable HMAC key of the expected kind) or
@@ -297,8 +299,8 @@ HKDFGUARD_API int hkdfguard_kek_fingerprint(
  *     HKLM\Software\Policies\HkdfGuard\KeyUseGroups
  *
  * is granted key-use access when the KEK is created. An entry is either a
- * group name (e.g. "MYDOMAIN\KeyUsers", "Cryptographic Operators") or a SID
- * string (e.g. "S-1-5-21-...-1234"); surrounding whitespace is ignored.
+ * name of a group on this machine (e.g. "AppKeyUsers", "Cryptographic
+ * Operators") or a SID string (e.g. "S-1-5-21-...-1234"); surrounding whitespace is ignored.
  * Each entry must resolve to a group - a user or computer account is
  * rejected - and must not be an over-broad principal: Everyone,
  * Authenticated Users, Users, Guests, Anonymous, NULL SID, Local account,
@@ -442,7 +444,7 @@ HKDFGUARD_API int hkdfguard_wrap_dek(
  * one this build understands. HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH
  * means the payload is well-formed but was wrapped under a different KEK
  * than the one this service currently routes to (its embedded KEK
- * fingerprint doesn't match) - detected before any ECDH or decryption is
+ * fingerprint doesn't match) - detected before any key derivation or decryption is
  * attempted, and distinct from HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED, which now
  * indicates tampering with a payload that *does* belong to this KEK.
  * HKDFGUARD_ERR_KEK_NOT_FOUND and HKDFGUARD_ERR_KEK_ACCESS_DENIED are as

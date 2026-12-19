@@ -180,8 +180,14 @@ The commands and their checks are those of spec §8, with Windows paths and ACLs
   running account, plus read for Everyone on a public key.
 - A signing key file and a plaintext DEK file are read under `--dek-file`'s rules: no
   reparse point, a regular file on a local drive, owned and writable only by trusted
-  principals, and read with a size limit. An envelope file is read the same way, up to
-  9047 bytes. `--dek-envelope-stdin` refuses a console.
+  principals, and read with a size limit.
+- An envelope file (`--dek-envelope-file`), like a public key or a signature file, gets
+  the path checks only: no reparse point, no 8.3 short name, a regular file on a local
+  drive. Its owner and DACL are not checked, since what it holds is ciphertext and the
+  signature over it is what authenticates it (spec §8.2). It is read up to 9,048 bytes,
+  one more than the largest envelope, so that the parser sees an over-long file and
+  refuses it as `ENVELOPE_MALFORMED`. `--dek-envelope-stdin` reads the same way and
+  refuses a console.
 - A plaintext `wrap` that `RequireSignedDelivery` covers is refused after argument
   parsing and before the DEK, the key file or its folder is touched. It exits with
   status 1 and `HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED`, and logs event 2013

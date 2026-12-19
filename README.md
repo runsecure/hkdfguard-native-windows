@@ -1469,7 +1469,7 @@ It is read on every setup call.
   unwrap alike, taken out raw (`BCRYPT_KDF_RAW_SECRET`) and reversed to big-endian, then
   fed to one self-contained HKDF-SHA512 implementation: salt = the payload salt, info =
   `"hkdfguard-wrap-v1:"` || `u16le(len(service))` || normalized service || the payload's
-  header (bytes 0..39) || KEK fingerprint, pinned by a golden payload in the test suite.
+  header (bytes 0..47, `dek_created_at` included) || KEK fingerprint, pinned by a golden payload in the test suite.
   Nobody knows the discrete log of
   `H(salt)`, so **only an account authorized to use the KEK can create a payload**:
   knowing the KEK's public key is not enough to forge one. Every wrap is therefore a use

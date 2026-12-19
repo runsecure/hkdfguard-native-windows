@@ -1230,6 +1230,28 @@ Code comments named in earlier findings, such as `rewrap.cpp:47` and
 | DOC-4 | `docs/admin-guide.md:127`, `:340-356` | "A repair resets these permissions" is true only after INST-1's durable fix. Update the key-folder recipe per KEY-1's decision: deploy key files with `wrap`, which writes a protected DACL, not by copying. |
 | DOC-5 | `docs/specs/dek-delivery-v1-windows.md` §6 | It says an envelope file is read like `--dek-file`: owner and DACL checked, up to 9,047 bytes. The CLI checks neither and reads 9,048 bytes so the parser can reject an over-long file. That is safe, because the signature authenticates the file. Correct the document to match. |
 
+**Group 9 status (2026-12-19):** done; documentation only, no code or tests changed.
+- **DOC-1:** the fingerprint text (bytes 108..139, version 2's PRF, `KEK_INVALID`) and
+  `hkdfguard_wrap_dek`'s description were already right. Also fixed: the header's opening
+  comment (it described a P-256 KEK only), `KEK_INVALID`'s and `CRYPTO_ERROR`'s one-line
+  meanings, "before any ECDH" in `hkdfguard_unwrap_dek`, and a doubled "and". Found on
+  the way: SecurityAssumptions §10 and the README said the header is bytes 0..39; since
+  `dek_created_at` it is 0..47. §10 now also says its fingerprint is version 1's.
+- **DOC-2:** the example is now a local group (`"AppKeyUsers"`). The admin guide's
+  `CONTOSO\...` examples add domain *users* to local groups, which is supported.
+- **DOC-3:** §16 was done with KEY-2, §10's copy and §7's split service with ABI-1 and
+  KEK-1. §18 now says what the identity leaves out (groups and deny-only groups,
+  restricting SIDs, the AppContainer package and capabilities, privileges, the
+  impersonation level beyond identification), what sharing grants, and what to use
+  instead. The shared spec's §5.1 Windows row already says the same.
+- **DOC-4:** INST-1's durable fix isn't done, so the admin guide no longer says a repair
+  resets the delivery folders' permissions: it grants the installer's entries again but
+  removes nothing and resets no owner. The key-folder recipe now says to deploy key files
+  with `wrap`, never by copying (KEY-1). Restore "resets" when the durable fix lands.
+- **DOC-5:** `dek-delivery-v1-windows.md` §6 now says an envelope file gets the path
+  checks only, is read up to 9,048 bytes, and why. Signing keys and DEK files do get
+  the owner and DACL check, as it said.
+
 ---
 
 ## Checked and found sound

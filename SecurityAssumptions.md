@@ -437,9 +437,12 @@ use) are still granted by *name*, now restricted to local groups.
 
 ## 10. Payload integrity and the KEK fingerprint (verified where noted)
 
-- The payload's *authenticated bytes* are `header || SHA-256(KEK public
-  key, raw X||Y)`, where the header is payload bytes 0..39 (`Version`,
-  `ProviderType`, `Reserved`, `KeyId`, `Salt`). They are the AES-256-GCM
+- The payload's *authenticated bytes* are `header || KEK fingerprint`,
+  where the header is payload bytes 0..47 (`Version`, `ProviderType`,
+  `Reserved`, `KeyId`, `Salt`, `dek_created_at`) and the fingerprint, under
+  payload version 1, is `SHA-256(KEK public key, raw X||Y)` (version 2's is
+  a PRF output of the KEK, and its wrapping key an SP 800-108 derivation:
+  section 17). For version 1 they are the AES-256-GCM
   AAD, **and** they end HKDF's info: `"hkdfguard-wrap-v1:" ||
   u16le(len(service)) || normalized service || authenticated bytes`. The
   payload layout, the authenticated bytes and the fingerprint encoding are
@@ -1279,8 +1282,9 @@ named).
 **Claim.** `hkdfguard_encrypt` and `hkdfguard_decrypt` keep each key file's DEK in the
 library, in locked, dump-excluded, guard-paged memory, and never hand it to the caller.
 Every copy of the DEK or of the wrapping key that this library makes while revealing it
-lies in that memory. A session is used only by the caller identity that opened it, is
-re-checked against the KEK, the key file and the policy every `SessionRefreshSeconds`,
+lies in that memory. A session is used only by callers with the identity that opened it
+(18.4: logon session, user, integrity level, and whether the token is restricted or an
+AppContainer's - not every property of the token), is re-checked against the KEK, the key file and the policy every `SessionRefreshSeconds`,
 and stops being usable within `SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)`
 of its last successful check. The design is in
 `docs/adr/0003-native-aead-sessions.md`, and the normative rules in
@@ -1383,6 +1387,34 @@ that revoking its access to the key file suspends only that session, that the re
 threads revert to the process token after every attempt, and that an
 identification-level token fails the open with `HKDFGUARD_ERR_KEK_ACCESS_DENIED` before
 reading anything.
+
+**What the identity leaves out (design decision; remediation DOC-3).** Two tokens that
+agree on those five elements are one identity, and share a session, even where Windows
+would grant them different access:
+
+- **Groups**, including deny-only and disabled ones: a token with a group set to
+  deny-only (or a filtered token's) matches the full token of the same user, logon
+  session and integrity level, if neither is restricted.
+- **Restricting SIDs**: only *whether* a token is restricted is recorded, not which
+  SIDs restrict it, so two restricted tokens of the same user and logon session with
+  different restricting SIDs share a session.
+- **AppContainer package and capabilities**: only *whether* the token is an
+  AppContainer's, so two AppContainers in the same logon session, at the same integrity
+  level, share a session.
+- **Impersonation level**: an identification-level token is refused at open (it can't be
+  duplicated for the refresher), but any other level matches.
+- Privileges.
+
+What sharing grants: the session was opened, and is refreshed, with the token of the
+caller that opened it, so a narrower token of the same identity can encrypt and decrypt
+with a key file it might not have been allowed to read itself, until the next refresh
+fails *for the opening token*. Narrowing a token is therefore not a boundary between
+callers of these two functions within one logon session. Code that runs work under
+deny-only groups, restricting SIDs or a separate AppContainer in a shared logon session
+and must keep that work from a key file should use a different account (a different
+logon session), or keep the key file out of reach of the process. Recording every token
+property would make every group change a new session, at a reveal each; the spec's
+identity (spec §5.1) is the same five elements.
 
 **How the identity is read (design decision).** The brief asked for `OpenThreadToken` on
 every call. Instead, every call queries the calling thread's effective token through the

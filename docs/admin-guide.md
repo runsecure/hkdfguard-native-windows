@@ -124,7 +124,7 @@ with a restart required. For anything else, see `install.log`.
 | Registry | `HKLM\Software\hkdfguard-native-windows`, value `InstallPath` (`REG_SZ`). Applications read it to find the DLL. |
 | Event log | Registers the Application log source `hkdfguard-native-windows`. |
 | Local groups | Creates `HkdfGuardUsers` (applications: wrap and unwrap) and `HkdfGuardDeployers` (deployers: wrap, unwrap, and write key files) if they don't already exist. |
-| Delivery folders | Creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes), and sets their permissions: SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and modify on `state`, nothing inherited. A repair resets these permissions. |
+| Delivery folders | Creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes), and sets their permissions: SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and modify on `state`, nothing inherited. A repair creates a missing folder and grants these entries again, but doesn't remove other entries someone added or reset the owner: check a folder you suspect with `icacls` rather than relying on a repair. |
 
 The installer doesn't set any policy values. Those are left to whatever already manages
 machine policy, such as Group Policy, Intune or SCCM.
@@ -397,6 +397,13 @@ example `"App_1234:(OI)(CI)RX"` in place of the Users entry. The key file itself
 protected separately: `wrap` gives it its own non-inherited ACL (the owner, plus
 `--group`, read-only).
 
+**Deploy key files with `wrap` (or `rewrap`), never by copying them into place.** Under the
+production model a key file needs a protected ACL whose only writers are SYSTEM,
+Administrators and its owner: a deployer group's own entry on a file trusts every member of
+every group nested in it, so the library doesn't accept one. A copied file inherits the
+folder's ACL, the deployer group's create rights included, and is refused (-39). `wrap`
+writes the protected ACL itself.
+
 **Key folders prepared by an earlier release** gave `HkdfGuardDeployers` Modify
 (`(OI)(CI)M`). The library now refuses them under the production model: Modify lets the
 group, and so every member of a group nested in it, rename the folder or change its
@@ -644,7 +651,9 @@ Delivery\state\<service>.state, .lock   replay state and lock
 - The folder and everything above it must be owned and writable only by SYSTEM,
   Administrators and TrustedInstaller. `state` may also be written by deployers.
 - If the folder is missing, `wrap` and `delivery-key` print the commands that create
-  it. Repairing the install also does.
+  it. Repairing the install also creates it, and grants the installer's entries again; it
+  doesn't remove other entries or reset the owner, so a folder whose permissions were
+  changed must be fixed by hand.
 - Keep it on a local disk that survives restarts. Losing it loses the delivery keys,
   and the pipeline must then pin a new one.
 - A deployer can delete a service's replay state, so the state cannot stop replay
