@@ -15,7 +15,9 @@ see the [README](../README.md).
 - [Install](#install)
 - [Set up a service](#set-up-a-service)
 - [Check or retire a KEK](#check-or-retire-a-kek)
+- [Deliver DEKs in signed envelopes](#deliver-deks-in-signed-envelopes)
 - [Machine policy settings](#machine-policy-settings)
+- [Encrypt and decrypt sessions](#encrypt-and-decrypt-sessions)
 - [Monitoring and auditing](#monitoring-and-auditing)
 - [Upgrade](#upgrade)
 - [Uninstall](#uninstall)
@@ -34,21 +36,25 @@ You install two files:
 
 | File | Used by | Purpose |
 |---|---|---|
-| `HkdfGuard.dll` | Applications | Wraps and unwraps DEKs. Applications load it at runtime. |
-| `hkdfguard.exe` | Administrators | Creates a service's KEK (`provision`) and wraps a DEK to a file (`wrap`). |
+| `HkdfGuard.dll` | Applications | Wraps and unwraps DEKs, and encrypts and decrypts data with the DEK in a key file without handing the DEK to the application. Applications load it at runtime. |
+| `hkdfguard.exe` | Administrators | Creates a service's KEK (`provision`), wraps a DEK to a file (`wrap`), and decrypts one encrypted value (`decrypt`). |
 
 The usual flow is:
 
 1. **Once per machine:** install the MSI.
 2. **Once per service:** an administrator provisions that service's KEK.
 3. **Every release:** a deployment step wraps a fresh DEK into a key file.
-4. **At runtime:** the service's account unwraps the key file through the DLL.
+4. **At runtime:** the service's account unwraps the key file through the DLL, or
+   encrypts and decrypts its data with the key file's DEK.
 
 ## Requirements
 
 - 64-bit Windows, x64 or ARM64. Pick the MSI that matches the processor architecture of
   the applications that will load the DLL. An x64 process can't load the ARM64 DLL, and
   an ARM64 process can't load the x64 DLL. 32-bit processes aren't supported.
+- For encrypt and decrypt: Windows 11, or Windows Server 2022 or later. Windows 10 isn't
+  supported for them: its CNG is expected to lack ChaCha20-Poly1305. Wrap and unwrap
+  aren't affected.
 - Administrator rights to install, and to provision each service's KEK.
 - A TPM is optional. Without one, keys are held by the Microsoft Software Key Storage
   Provider, unless policy requires a TPM (see [`KeyStoragePolicy`](#keystoragepolicy)).
@@ -118,6 +124,7 @@ with a restart required. For anything else, see `install.log`.
 | Registry | `HKLM\Software\hkdfguard-native-windows`, value `InstallPath` (`REG_SZ`). Applications read it to find the DLL. |
 | Event log | Registers the Application log source `hkdfguard-native-windows`. |
 | Local groups | Creates `HkdfGuardUsers` (applications: wrap and unwrap) and `HkdfGuardDeployers` (deployers: wrap, unwrap, and write key files) if they don't already exist. |
+| Delivery folders | Runs `hkdfguard setup-delivery-dirs`, which creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes) and sets their permissions: owned by Administrators, SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and add-files on `state`, nothing inherited (see [The delivery folder](#the-delivery-folder)). A repair resets both folders' owner and permissions completely, though not the files in them. The install, upgrade or repair fails if either folder has been replaced by a junction or other link: see [Troubleshooting](#troubleshooting). |
 
 The installer doesn't set any policy values. Those are left to whatever already manages
 machine policy, such as Group Policy, Intune or SCCM.
@@ -153,13 +160,13 @@ an administrator sets the value to `1`.
 
 The application's limit is enforced two ways:
 
-- **By Windows:** the key folder gives deployers Modify and applications only Read (see
-  [Where to keep key files](#where-to-keep-key-files)), so an application can't overwrite
-  a deployed key file.
+- **By Windows:** the key folder lets deployers create files and applications only read
+  (see [Where to keep key files](#where-to-keep-key-files)), and each key file `wrap`
+  writes carries its own ACL, so an application can't overwrite a deployed key file.
 - **By the library:** `hkdfguard_open_file` trusts a key file only if it, and every
-  folder above it, is owned by SYSTEM, Administrators, TrustedInstaller, or a deployer
-  group or a direct member of one. A key file the application wrote anywhere else is
-  owned by the application, so it's refused.
+  folder above it, is owned by SYSTEM, Administrators, TrustedInstaller, or a direct
+  member of a deployer group. A key file the application wrote anywhere else is owned by
+  the application, so it's refused.
 
 Under the **developer** model (`SecurityModel` = `1`) the caller's own key files are
 trusted too, so one account can provision, wrap to a file and read it back. Use it on
@@ -260,7 +267,7 @@ net localgroup App_1234 "NT SERVICE\MyAppService" /add
 
 # One-time: the key folder - see "Where to keep key files" below.
 New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(OI)(CI)M"
+icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
 icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
 
 # Every release, as a deployer: generate a random 32-byte DEK and wrap it.
@@ -271,7 +278,13 @@ $dek = New-Object byte[] 32
     --dek-stdin --group App_1234 --force
 ```
 
-`--force` overwrites an existing key file. The wrapped file is always 132 bytes. The key
+`--force` replaces an existing key file in one step: the new file is written beside it and
+renamed over it, so the path always holds one whole key file, old or new. If the
+replacement fails, the old file is left as it was. The old file's contents are then
+overwritten before it is removed. A file at the path larger than 4 KiB is not a key file,
+and `--force` refuses to replace it. The wrapped file is always 140 bytes, and records,
+authenticated, when its DEK was first wrapped (see [Payload age limits](#payload-age-limits)).
+The key
 file must be on a real local path. Symbolic links, junctions, SUBST drives, mapped network
 drives and hard-linked files are refused, and so are 8.3 short names such as `PROGRA~1`:
 spell every folder with its full name. Don't build the path from `%TEMP%` or another
@@ -298,15 +311,30 @@ path helpers do this: some keep short names (PowerShell's `Resolve-Path`, for on
 **Who may own and change the folders.** The library also refuses the file with -39 unless:
 
 - the file and every folder above it, **up to and including the drive root**, are owned by
-  SYSTEM, Administrators, TrustedInstaller or - under the production model - a deployer
-  group or a direct member of one (under the developer model: the account the application
+  SYSTEM, Administrators, TrustedInstaller or - under the production model - a direct
+  member of a deployer group (under the developer model: the account the application
   runs as), and no other account may write the file or delete, rename, re-permission or
-  take ownership of it or those folders; and
+  take ownership of it or those folders;
 - every folder **below the drive root** - the key file's own folder and each folder above
   it - lets no other account **create** files or folders in it ("Create files / write
-  data" or "Create folders / append data"). This is the Windows form of the Linux build's
-  rule that no directory above a key file may be writable by group or others, sticky
-  (`/tmp`-style) or not.
+  data" or "Create folders / append data") or change its attributes ("Write attributes",
+  "Write extended attributes"). This is the Windows form of the Linux build's rule that
+  no directory above a key file may be writable by group or others, sticky (`/tmp`-style)
+  or not;
+- under the production model, a **deployer group** itself (`HkdfGuardDeployers` or a
+  `DeployerGroups` entry) holds nothing on the key file or the folders but, on a folder
+  below the drive root, the right to create files and folders in it. Windows grants a
+  group's permissions to every member of every group nested in it, and the library can
+  vouch only for the group's direct members, so a group may not own, write, delete,
+  rename or re-permission anything in the path;
+- under the production model, the key file's own ACL is **protected**: it inherits
+  nothing from its folder, as the ACL `wrap` writes. A key file copied into the folder
+  inherits the folder's ACL and is refused: deploy with `wrap`, or remove the
+  inheritance with `icacls <file> /inheritance:r` after checking what is left; and
+- the drive is not **removable or optical media** (what Windows reports as a removable or
+  CD-ROM drive). A volume prepared on another machine can carry any owner and
+  permissions, SYSTEM and Administrators included. A USB disk that Windows reports as a
+  fixed drive is judged like any other.
 
 Read access for other accounts is fine everywhere: the file is ciphertext.
 
@@ -328,26 +356,35 @@ What this rules out:
   create entries in it, or rename the folder away and put their own in its place.
 - Any folder that inherited create rights from one of those.
 
-**Recommended location: a folder of its own directly under the drive root, with inherited
-permissions removed**, for example `C:\HkdfGuardKeys\<app>\`. From an elevated prompt:
+**Only under a key file root.** The library reads key files only beneath a folder the
+[`KeyRootPaths`](#keyrootpaths) setting lists - by default just `HkdfGuardKeys` at the
+root of the system drive (`C:\HkdfGuardKeys`) - and `wrap` and `rewrap` won't write one
+anywhere else. A key file elsewhere is refused with `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`
+(-40) without being opened. The roots are an allow list **on top of** the rules above, not
+instead of them: a folder someone else could change is refused as -39 wherever it is.
+
+**Recommended location: a folder per application under `C:\HkdfGuardKeys`, with inherited
+permissions removed**, for example `C:\HkdfGuardKeys\<app>\`. The installer does not create
+`C:\HkdfGuardKeys`: its permissions depend on who your deployers are. From an elevated
+prompt:
 
 ```powershell
 # Create the folders. As an elevated administrator, they are owned by Administrators.
 New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
 
 # Remove every inherited permission (Authenticated Users: Modify from C:\) and grant
-# exactly: SYSTEM and Administrators full control, deployers Modify (to write key files),
-# Users read. Subfolders and files inherit these.
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(OI)(CI)M"
+# exactly: SYSTEM and Administrators full control, Users read, and deployers read and
+# create files and folders (to write key files with wrap) - in this folder and every
+# subfolder, not on files: each key file wrap writes carries its own ACL.
+icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
 
 # Make Administrators the owner of the folder and everything in it, in case it was
 # created by a non-elevated account.
 icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
 
-# Check: only SYSTEM, Administrators, Users (RX) and HkdfGuardDeployers (M) are listed,
-# none of them (I)nherited
-# from C:\ - and the same for C:\HkdfGuardKeys\myapp, where they show as inherited from
-# C:\HkdfGuardKeys.
+# Check: only SYSTEM, Administrators, Users (RX) and HkdfGuardDeployers (RX,WD,AD) are
+# listed, none of them (I)nherited from C:\ - and the same for C:\HkdfGuardKeys\myapp,
+# where they show as inherited from C:\HkdfGuardKeys.
 icacls C:\HkdfGuardKeys
 icacls C:\HkdfGuardKeys\myapp
 ```
@@ -359,6 +396,21 @@ the Users grant gives; to restrict that to the application, grant its group inst
 example `"App_1234:(OI)(CI)RX"` in place of the Users entry. The key file itself is
 protected separately: `wrap` gives it its own non-inherited ACL (the owner, plus
 `--group`, read-only).
+
+**Deploy key files with `wrap` (or `rewrap`), never by copying them into place.** Under the
+production model a key file needs a protected ACL whose only writers are SYSTEM,
+Administrators and its owner: a deployer group's own entry on a file trusts every member of
+every group nested in it, so the library doesn't accept one. A copied file inherits the
+folder's ACL, the deployer group's create rights included, and is refused (-39). `wrap`
+writes the protected ACL itself.
+
+**Key folders prepared by an earlier release** gave `HkdfGuardDeployers` Modify
+(`(OI)(CI)M`). The library now refuses them under the production model: Modify lets the
+group, and so every member of a group nested in it, rename the folder or change its
+attributes. Re-run the `icacls ... /inheritance:r /grant:r` command above on the top
+folder, which replaces that grant. Key files written by `wrap` keep their own ACL and need
+nothing; a key file that was copied into the folder inherits the folder's ACL and must be
+written again with `wrap`.
 
 If you must use a folder that already exists, apply the same two `icacls` commands to it.
 `/inheritance:r` drops only *inherited* entries; an entry set on the folder itself survives,
@@ -380,9 +432,12 @@ can replace the file can roll it back to an earlier DEK.
 
 ### 4. Unwrap at runtime
 
-Applications unwrap the key file by calling `hkdfguard_unwrap_dek` in `HkdfGuard.dll`.
-The command-line tool has no unwrap command. Applications must load the DLL by the full
-path built from the `InstallPath` registry value, never by bare file name. See
+Applications unwrap the key file by calling `hkdfguard_unwrap_dek` in `HkdfGuard.dll`, or
+pass its path to `hkdfguard_encrypt` and `hkdfguard_decrypt`, which keep its DEK inside the
+library (see [Encrypt and decrypt sessions](#encrypt-and-decrypt-sessions)). The
+command-line tool has no unwrap command; its `decrypt` reveals one encrypted value, never
+the DEK. Applications must load the DLL by the full path built from the `InstallPath`
+registry value, never by bare file name. See
 [Consuming from other languages](../README.md#consuming-from-other-languages) in the README.
 
 ## Check or retire a KEK
@@ -401,10 +456,63 @@ any other key under the service's name: in the key store the `KeyStoragePolicy` 
 select, or of the other payload version. It never changes anything. It exits `0` when it
 got an answer and `1` when it couldn't tell, for example because access was denied.
 
+### Re-wrap key files under a new KEK
+
+`rewrap` moves a key file's DEK to the service's **current** KEK, with a new salt and
+nonce, without the DEK ever leaving the library. Use it to migrate DEKs before retiring a KEK,
+or after moving a service from the software key store to the TPM. Values encrypted under the
+DEK are unaffected, and the DEK keeps its age: the new file carries the original
+`dek_created_at`. It is not DEK rotation, which is a new DEK and re-encrypted data.
+
+```powershell
+& "C:\Program Files\HkdfGuard\v1\hkdfguard.exe" rewrap --key-file-path C:\HkdfGuardKeys\myapp\myapp.key --service-name myapp --fingerprint <the new KEK's fingerprint, from provision>
+```
+
+- **Who may run it:** the same accounts as `wrap`: an elevated administrator or, under the
+  production model, a member of a `DeployerGroups` group.
+- **What it reads:** the file, with every check an application's read makes. Its access list
+  must be the one `wrap` writes: a protected list that grants its owner read, write and
+  delete, plus read for at most one account or group that isn't over-broad. A file with a
+  Deny entry, any other grant, or wider rights is refused and left unchanged. Wrap the DEK
+  again with `wrap --force` instead.
+- **`--fingerprint`:** names the KEK the file must be under when `rewrap` returns, as
+  `provision` printed it. If the service's current KEK is a different one, nothing changes.
+- **A file already under the current KEK** is left alone. That exits `1`, because a re-wrap
+  that changes nothing usually means the new KEK was never created. With `--fingerprint`
+  naming that KEK, it exits `0`, so a re-run of a migration script succeeds.
+- **The result:** the file is replaced in one step in the same folder. The new file is owned
+  by the account that ran `rewrap`, and readable by the same single account or group as
+  before.
+- **What it prints:** the old and new KEK fingerprints and the DEK's creation time.
+- **Running applications** pick up the new bytes at their next session refresh, and carry on
+  with the same DEK.
+- **An old DEK:** a file whose DEK is past `PayloadMaxAgeSeconds` can't be re-wrapped. Mint a
+  new DEK instead.
+- **Events:** each re-wrap writes event **1016**, but only once the file holds the new
+  payload. It is a **warning** when the file moved between key stores, for example from the
+  software key store to the TPM: check each one against the key files you meant to move. A
+  re-wrap whose new file could not be written writes event **2005**, naming the key file,
+  which is unchanged.
+
+**Moving to the TPM.** Under `PreferTpm`, a host that has a TPM KEK for a service still
+accepts that service's key files wrapped under its older software KEK, so applications keep
+working during the move. The first such file a process opens writes event **1017** (a
+warning, once per process). To finish the move:
+
+1. Re-wrap each remaining key file.
+2. Check each re-wrap's event 1016.
+3. Retire the software KEK with `retire --provider software`.
+
+Applications that hold wrapped DEKs in memory or in their own storage re-wrap them with
+`hkdfguard_rewrap_dek` (see the README).
+
+### Retire a KEK
+
 **Retiring a KEK deletes it, and every DEK wrapped under it becomes permanently
-unrecoverable.** Retire a KEK only after every application has moved to a new, versioned
-service name (for example from `myapp` to `myapp.v2`) and no key file wrapped under the old
-name is still needed. From an elevated prompt:
+unrecoverable.** Retire a KEK only after every key file and stored payload wrapped under it
+has been re-wrapped under a newer KEK (above), or every application has moved to a new,
+versioned service name (for example from `myapp` to `myapp.v2`), and no payload wrapped
+under the old KEK is still needed. From an elevated prompt:
 
 ```powershell
 & "C:\Program Files\HkdfGuard\v1\hkdfguard.exe" retire --service-name myapp --fingerprint <recorded fingerprint>
@@ -434,11 +542,148 @@ Each retirement is logged as event **1004**, with the service, key store, finger
 the account that ran it. Afterwards the service name can be provisioned again, which
 creates a new KEK with a new fingerprint.
 
+## Deliver DEKs in signed envelopes
+
+With a plaintext `wrap`, the DEK passes through the deployment pipeline and travels to the
+host. With envelope delivery, the pipeline instead **seals** the DEK. It encrypts the DEK
+to an ML-KEM-1024 *delivery key* that this machine holds for the service, and signs the
+result with an ML-DSA-87 *signer key*. Then:
+
+1. `wrap --dek-envelope-file` (or `--dek-envelope-stdin`) checks that the signer is
+   pinned in this machine's policy, the signature, the service, the validity window and
+   replay.
+2. Only after those checks does it unseal the delivery key and decrypt the DEK.
+3. It wraps the DEK into the same key file that a plaintext `wrap` writes.
+
+The design is in [ADR-0004](adr/0004-signed-ml-kem-dek-delivery.md). The formats are in
+[dek-delivery-v1.md](specs/dek-delivery-v1.md), and the Windows specifics in
+[dek-delivery-v1-windows.md](specs/dek-delivery-v1-windows.md).
+
+**Requirements.**
+
+- Windows 11 24H2 or Windows Server 2025, with the November 2025 update (CNG's ML-KEM
+  and ML-DSA).
+- Payload version 2 (`ClassicalMode` not `1`). The delivery key's private half is
+  sealed under the service's version 2 KEK.
+
+Elsewhere, the delivery commands fail with `DELIVERY_UNSUPPORTED` and plaintext `wrap`
+works as before.
+
+### On the host (elevated, once per service)
+
+```powershell
+$exe = "C:\Program Files\HkdfGuard\v1\hkdfguard.exe"
+& $exe provision -sn myapp                                  # if not done already
+& $exe delivery-key create -sn myapp --public-key-out C:\Temp\myapp.ek
+```
+
+`create` prints the delivery key's fingerprint. Send the `.ek` file and the fingerprint
+to the pipeline; neither is secret. Running `create` again returns the existing key.
+`delivery-key show` writes it out again at any time.
+
+Pin the pipeline's signer key: the pipeline gives you its fingerprint, or its public key
+file, for which `delivery-signer fingerprint` prints the command:
+
+```powershell
+& $exe delivery-signer fingerprint --public-key signer.pub -sn myapp
+reg add HKLM\Software\Policies\HkdfGuard\PinnedSigners /v myapp /t REG_MULTI_SZ /d <fingerprint> /f
+```
+
+### In the pipeline
+
+```powershell
+# Once: a signer key. Use it for delivery envelopes and nothing else.
+hkdfguard.exe signer-key create --private-key-out signer.key --public-key-out signer.pub
+
+# Every release: seal and sign the DEK for one service on one host.
+$dekBase64 | hkdfguard.exe seal-dek -sn myapp --to myapp.ek --to-fingerprint <delivery key fingerprint> `
+    --expires-in 15m --dek-stdin --sign-key signer.key --out myapp.envelope
+```
+
+The pipeline commands need no policy, KEK or elevation.
+
+To sign in a KMS or HSM instead, run `seal-dek --unsigned --signer-public-key <pub>
+--message-out m.bin --mu-out mu.bin`. Then sign the message, or the 64-byte `mu` (for
+example with AWS KMS's `EXTERNAL_MU`), with ML-DSA-87 (pure, empty context). Finally,
+run `attach-signature --envelope <unsigned> --signature <sig> --out <envelope>`, which
+verifies the signature before writing the envelope. A signer given only `mu` signs
+blind, so keep that key for this one purpose.
+
+### Wrapping from an envelope (every release, as a deployer)
+
+```powershell
+& $exe wrap -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn myapp `
+    --dek-envelope-file myapp.envelope --group App_1234 --force
+```
+
+`wrap` prints the envelope's ID and its signer, and writes event 1015. Deliver a
+service's envelopes in the order they were sealed: an envelope that is already used, or
+older than one already used, is refused as replayed.
+
+### Delivery settings
+
+| Value | Type | Default | Meaning |
+|---|---|---|---|
+| `DeliveryKeyDir` | `REG_SZ` | `%ProgramFiles%\HkdfGuard\Delivery` | Where delivery keys and replay state are kept. Prepare another folder as the installer prepares the default (below). |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | 3600 | 60 to 86400. Envelopes valid for longer are refused. |
+| `DeliveryClockSkewSeconds` | `REG_DWORD` | 300 | 0 to 3600. Clock difference tolerated between pipeline and host. |
+| `RequireSignedDelivery` | `REG_DWORD` or `REG_MULTI_SZ` | none | `1`: refuse plaintext `wrap` for every service. A list of service names: for those services only. Every service it covers must have pinned signers. |
+| `PinnedSigners\<service>` | `REG_MULTI_SZ` | none | 1 to 16 signer fingerprints accepted for the service. |
+
+- Any invalid value makes **every** `wrap` and delivery-key command fail with
+  `POLICY_INVALID` (event 2004), plaintext included, until it is fixed. The message
+  names the value.
+- `RequireSignedDelivery` is a deployment control, not a security boundary.
+  `hkdfguard.exe` enforces it; an application calling `hkdfguard_wrap_dek` is not
+  bound by it.
+- Upgrade HkdfGuard before setting it: older versions ignore it.
+
+### The delivery folder
+
+```text
+Delivery\                   SYSTEM, Administrators: full; HkdfGuardDeployers: read
+Delivery\<service>.dk       the delivery key (its private half sealed under the KEK)
+Delivery\<service>.dk-prev  the previous key, after a rotation
+Delivery\state\             SYSTEM, Administrators: full; HkdfGuardDeployers: add files,
+                            and modify the files they add
+Delivery\state\<service>.state, .lock   replay state and lock
+Delivery\state\.sentinel   keeps state from ever being empty; only an administrator
+                            can delete it, and setup-delivery-dirs puts it back
+```
+
+- The folder and everything above it must be owned and writable only by SYSTEM,
+  Administrators and TrustedInstaller. `state` may also be written by deployers.
+- If the folder is missing, `wrap` and `delivery-key` say how to create it: repair the
+  install, or run `hkdfguard setup-delivery-dirs` from an elevated prompt. Either one
+  creates both folders and resets their owner and permissions completely. That also
+  applies to a `DeliveryKeyDir` elsewhere. Neither one changes the files in the folders;
+  the library checks each file when it opens it.
+- Deployers can add files to `state` and change the files they added, but can't delete,
+  rename or re-permission the folder, or make subfolders in it. Don't add rights for them
+  there: with only add-files on an *empty* folder, an account can turn it into a junction.
+  The `.sentinel` file keeps it from being empty.
+- Keep it on a local disk that survives restarts. Losing it loses the delivery keys,
+  and the pipeline must then pin a new one.
+- A deployer can delete a service's replay state, so the state cannot stop replay
+  against a deployer. Each envelope still needs a pinned signer's signature, has a short
+  lifetime, and is bound to this host's delivery key.
+
+### Rotation and retirement
+
+- `delivery-key rotate -sn <name> --public-key-out <path>` makes a new current key. The
+  previous key is still accepted, so envelopes already sealed to it still work.
+- Once the pipeline uses the new key, `delivery-key retire -sn <name> -fp <old
+  fingerprint>` removes the previous one. Both changes are logged as event 1014.
+- Retiring the service's last version 2 KEK also deletes its delivery files.
+- To stop trusting a signer, remove its fingerprint from `PinnedSigners`. The next
+  `wrap` refuses its envelopes.
+
 ## Machine policy settings
 
-All seven settings are values under `HKLM\Software\Policies\HkdfGuard`. Set them with Group
-Policy, Intune or SCCM, or with `reg add` for testing. They're read on every call, so a
-change takes effect without a restart.
+All settings are values under `HKLM\Software\Policies\HkdfGuard`. Set them with Group
+Policy, Intune or SCCM, or with `reg add` for testing. The eight below are read on every
+call, so a change takes effect without a restart. The seven `Session*` values for encrypt
+and decrypt are described in [Encrypt and decrypt sessions](#encrypt-and-decrypt-sessions).
 
 ### ClassicalMode
 
@@ -539,7 +784,7 @@ reg add HKLM\Software\Policies\HkdfGuard /v KeyUseGroups /t REG_MULTI_SZ /d "App
 
 | Value | Model | Key files trusted when owned by |
 |---|---|---|
-| absent or `0` | Production | SYSTEM, Administrators, TrustedInstaller, a deployer group, or a direct member of one |
+| absent or `0` | Production | SYSTEM, Administrators, TrustedInstaller, or a direct member of a deployer group (a deployer group itself may only create entries in a key folder) |
 | `1` | Developer | SYSTEM, Administrators, TrustedInstaller, or the account reading the file |
 
 Any other value, or a value of the wrong type, makes every key-file read and every `wrap`
@@ -561,6 +806,44 @@ use access on KEKs created while it is listed, since deployers wrap.
 
 ```powershell
 reg add HKLM\Software\Policies\HkdfGuard /v DeployerGroups /t REG_MULTI_SZ /d "Deploy_1234" /f
+```
+
+### KeyRootPaths
+
+`REG_MULTI_SZ`. The folders key files may be in. The library reads a key file only if one
+of these folders is in its path - the file's own folder or any folder above it - and
+`wrap` and `rewrap` refuse to write one anywhere else, after the folder checks and before
+the DEK is read. A key file outside every root gets `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`
+(-40). It is never opened, not even to see what it is, and event 2003 records the refusal
+with the path and the roots in force. The counterpart of the Linux build's
+`key_files.roots`.
+
+- **Default.** Without the value, `HkdfGuardKeys` at the root of the system drive
+  (`C:\HkdfGuardKeys`), the location [Where to keep key files](#where-to-keep-key-files)
+  recommends. The installer doesn't create it.
+- **Listing roots replaces the default.** To keep it, list it too.
+- **Any depth.** `C:\HkdfGuardKeys` allows `C:\HkdfGuardKeys\orders\dek.key`. A root itself
+  is not a key file.
+- **Compared folder by folder**, without regard to case, not as text: `C:\Keys` does not
+  allow `C:\Keys-old\a.key`.
+- **Compared as written, never resolved.** Name each folder by its long name on a local
+  drive (`C:\Program Files\...`, not `C:\PROGRA~1\...`, and not a mapped or SUBST drive).
+  The library already refuses key-file paths that pass through a link, a short name or a
+  SUBST drive, so a root spelled any other way would match nothing.
+- **Invalid values.** An empty list, a relative path, a UNC, `\\?\` or device path, a drive
+  root (`D:\`), a path with an empty, `.` or `..` component or any of `<>:"|?*`, the same
+  folder twice, more than 64 roots, or a value that isn't a `REG_MULTI_SZ` make every
+  key-file read and every `wrap` fail with `POLICY_INVALID` (-9). An allow list
+  that allows nothing, or everything, is almost certainly a mistake.
+
+A session re-reads its key file at every refresh with the setting as it is then, so a key
+file whose folder is removed from the roots fails each refresh, and after
+`SessionMaxRefreshFailures` its session is suspended, as for any key file that stops
+passing its checks.
+
+```powershell
+# Allow key files under D:\AppKeys as well as the default.
+reg add HKLM\Software\Policies\HkdfGuard /v KeyRootPaths /t REG_MULTI_SZ /d "C:\HkdfGuardKeys\0D:\AppKeys" /f
 ```
 
 ### AuditUnwrapSuccess
@@ -592,6 +875,190 @@ Provisioning with the CLI makes two setup calls, so it takes about two seconds.
 reg add HKLM\Software\Policies\HkdfGuard /v SetupMinDelayMs /t REG_DWORD /d 1000 /f
 ```
 
+### Payload age limits
+
+Every wrapped DEK records, inside the authenticated part of the payload, when it was first
+wrapped (`dek_created_at`, from the machine's clock). Nothing can change it without the KEK,
+and re-wrapping keeps it, so it is the DEK's age. Two optional values bound that age, for
+key files, in-memory wrapped DEKs and `hkdfguard_unwrap_dek` alike:
+
+| Value | Range | Meaning |
+|---|---|---|
+| `PayloadEncryptMaxAgeSeconds` | 60-315360000 | A DEK older than this can no longer encrypt (`HKDFGUARD_ERR_KEY_ROTATION_REQUIRED`, -119); it still decrypts. Prompts rotation without making data unreadable. `hkdfguard_unwrap_dek` can't apply it. |
+| `PayloadMaxAgeSeconds` | 60-315360000 | A DEK older than this can't be used at all (`HKDFGUARD_ERR_PAYLOAD_EXPIRED`, -120): unwrap, opening a session, and every encrypt and decrypt on an open one, which is ended and wiped. |
+
+Both are REG_DWORD values, absent by default (no limit). `PayloadEncryptMaxAgeSeconds`
+above `PayloadMaxAgeSeconds`, or a value out of range, makes the policy invalid
+(`HKDFGUARD_ERR_POLICY_INVALID`, event 2004). While either is set, a payload dated more than
+300 seconds in the future is refused as expired. Open sessions apply the limits to the
+second; a policy change reaches them at their next refresh.
+
+```powershell
+# Stop encrypting with DEKs older than 30 days; refuse DEKs older than a year.
+reg add HKLM\Software\Policies\HkdfGuard /v PayloadEncryptMaxAgeSeconds /t REG_DWORD /d 2592000 /f
+reg add HKLM\Software\Policies\HkdfGuard /v PayloadMaxAgeSeconds /t REG_DWORD /d 31536000 /f
+```
+
+The time is only as right as the machine's clock when the DEK was wrapped, and a wrap whose
+clock reads before 2026-01-01 fails. It is an authenticated claim from the host, not a
+trusted timestamp. The limits bound how old a genuine payload can be; they don't stop an
+older copy of a key file being put back within them. Event 2014 records each DEK refused or
+ended by a limit, once per payload and limit per process.
+
+## Encrypt and decrypt sessions
+
+`hkdfguard_encrypt` and `hkdfguard_decrypt` let an application encrypt and decrypt its own
+data, such as configuration values, with the DEK in a key file, without the DEK ever
+reaching the application. The first call for a key file reads it with every check an
+unwrap makes and keeps its DEK in locked memory inside the library: that is the key file's
+*session*. Later calls reuse it without reading the file or reaching the key store. The
+[README](../README.md#encrypt-and-decrypt) describes the calls; this section covers what an
+administrator configures.
+
+A session is kept honest in the background:
+
+- **Refresh.** Every `SessionRefreshSeconds` the library re-reads the key file and unwraps
+  the DEK again, re-checking the KEK, its access list and the policy. Revoking an account's
+  KEK access, or making its key file untrusted, takes effect within one interval.
+- **Suspension.** After `SessionMaxRefreshFailures` failed refreshes in a row, the keys are
+  wiped and calls fail with `HKDFGUARD_ERR_SESSION_SUSPENDED` (event 2009) until a refresh
+  succeeds (event 1009). However the refresher is delayed, and even across sleep or
+  hibernation, keys are never used more than
+  `SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)` after their last successful
+  refresh. With the defaults, that is 4 minutes.
+- **A new key file** at the path - a new release's DEK - ends the session at the next
+  refresh; the next call uses the new DEK.
+- **Idle eviction.** A session unused for `SessionIdleSeconds` is wiped.
+
+### Session settings
+
+Seven `REG_DWORD` values under `HKLM\Software\Policies\HkdfGuard`. They're read when a
+session opens and by every refresh, so a change reaches open sessions within one refresh
+interval, without a restart. An absent value takes its default; with no policy key at all,
+every value takes its default, as for the other settings.
+
+Unlike `SetupMinDelayMs`, a session value that is present but of the wrong type or out of
+range makes the whole session policy invalid: no session opens, refreshes fail, and open
+sessions are suspended after their next `SessionMaxRefreshFailures` refreshes. Event 2004
+is logged. The same applies to `SessionMaxRefreshFailures` `0` without
+`SessionAllowFailOpen` `1`.
+
+| Value | Default | Range | Meaning |
+|---|---|---|---|
+| `SessionRefreshSeconds` | 60 | 1-300 | Seconds between refreshes. Lower notices revocation sooner, at the cost of a key store operation (a TPM command for a TPM KEK) per session per interval. |
+| `SessionMaxRefreshFailures` | 3 | 0-100 | Failed refreshes in a row before a session is suspended. Higher rides out a longer key store or TPM outage; lower stops using revoked keys sooner. `0` never suspends (see `SessionAllowFailOpen`). |
+| `SessionAllowFailOpen` | 0 | 0-1 | Must be `1` before `SessionMaxRefreshFailures` may be `0`. A fail-open session keeps its keys however many refreshes fail, so a revoked or deleted KEK doesn't stop it; each one is logged as event 1010. Use only where availability matters more than revocation. |
+| `SessionIdleSeconds` | 900 | 1-86400 | Seconds a session may go unused before its keys are wiped. |
+| `SessionMaxSessions` | 8 | 1-64 | Most sessions one process may hold. A session is one key file used by one identity (see [Impersonating services](#impersonating-services)). A first call past the limit fails with `HKDFGUARD_ERR_SESSION_LIMIT_REACHED`. Lowering it ends no open session. Raising it needs more locked memory: see below. |
+| `SessionMaxWrappedSessions` | 16 | 1-256 | Most wrapped-key sessions one process may hold: DEKs an application passes in memory to `hkdfguard_encrypt_wrapped` / `hkdfguard_decrypt_wrapped` rather than as a key file. Counted separately from `SessionMaxSessions`, so neither kind can use up the other's places. Each needs locked memory, as a key-file session does. |
+| `SessionRequireLockedMemory` | 1 | 0-1 | `1` refuses to open a session whose keys can't be locked into RAM (`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`). `0` opens it anyway, with keys that may be paged out, and logs event 1012 once per process. Prefer raising the working set to setting `0`. |
+| `SessionUseVbsEnclave` | 0 | 0-1 | Keep the keys in a VBS enclave. This release has no enclave support: `1` makes every session open fail with `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`, and event 2005 says why. It never silently falls back to ordinary memory. |
+
+```powershell
+# Notice revocation within 30 seconds, and suspend after 2 minutes of failures.
+reg add HKLM\Software\Policies\HkdfGuard /v SessionRefreshSeconds /t REG_DWORD /d 30 /f
+reg add HKLM\Software\Policies\HkdfGuard /v SessionMaxRefreshFailures /t REG_DWORD /d 3 /f
+
+# Wipe keys unused for 5 minutes.
+reg add HKLM\Software\Policies\HkdfGuard /v SessionIdleSeconds /t REG_DWORD /d 300 /f
+
+# A host that uses up to 16 key files (raise its working set to match - see below).
+reg add HKLM\Software\Policies\HkdfGuard /v SessionMaxSessions /t REG_DWORD /d 16 /f
+
+# Fail open: keep keys through any key store outage. Both values are needed.
+reg add HKLM\Software\Policies\HkdfGuard /v SessionAllowFailOpen /t REG_DWORD /d 1 /f
+reg add HKLM\Software\Policies\HkdfGuard /v SessionMaxRefreshFailures /t REG_DWORD /d 0 /f
+```
+
+### Locked memory and the working set
+
+Each session's keys are locked into RAM with `VirtualLock`, so they're never written to
+the page file. Windows limits how much a process can lock by its **minimum working set**,
+and the library never raises that itself: the application (the host) does.
+
+- One session locks **28 KiB**. Most of it is the CNG key objects of the session's pooled
+  key handles, which are key material too.
+- The process locks **4 KiB** more, once, for the library's own per-process keys.
+- Windows' default minimum working set is 200 KiB, which fits about **6 sessions** in a
+  process that locks nothing else - fewer than the default `SessionMaxSessions` of 8.
+
+So an application that uses more than two or three key files (counting each identity that
+uses one separately) should raise its minimum and maximum working set, once, before its
+first encrypt or decrypt call, by:
+
+```
+4 KiB + 28 KiB × (SessionMaxSessions + wrapped-key sessions it holds at once)
+```
+
+That is 228 KiB for the default of 8 key files and no wrapped keys, and 1,796 KiB for the
+ceiling of 64. A wrapped-key session (one per in-memory DEK in use) locks the same 28 KiB. Add room for
+anything else the process locks. If it doesn't, the first call past what fits fails with
+`HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED`, and event 2005 says to raise the working set.
+
+In C or C++:
+
+```c
+SIZE_T min_ws, max_ws;
+DWORD flags;
+const SIZE_T more = 4096 + 8 * 28 * 1024;   /* SessionMaxSessions = 8 */
+GetProcessWorkingSetSizeEx(GetCurrentProcess(), &min_ws, &max_ws, &flags);
+SetProcessWorkingSetSizeEx(GetCurrentProcess(), min_ws + more, max_ws + more,
+                           QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+```
+
+In .NET (raise the maximum first: the minimum can't exceed it):
+
+```csharp
+var self = System.Diagnostics.Process.GetCurrentProcess();
+nint more = 4096 + 8 * 28 * 1024;            // SessionMaxSessions = 8
+self.MaxWorkingSet = self.MaxWorkingSet + more;
+self.MinWorkingSet = self.MinWorkingSet + more;
+```
+
+Raising the working set needs the "Increase a process working set" right
+(`SeIncreaseWorkingSetPrivilege`), which Windows grants to Users by default; a service
+account normally has it. `QUOTA_LIMITS_HARDWS_*_DISABLE` keeps both limits soft, as they
+are by default: the process isn't held to them, and only the locked pages are guaranteed to
+stay in RAM. [examples/encrypt_decrypt.cpp](../examples/encrypt_decrypt.cpp) shows it in a
+complete program.
+
+Event 1008, logged when each session opens, records what the session got as
+`memory_protection`: `0x13` is locked (0x01), kept out of Windows Error Reporting's crash
+reports (0x02) and between guard pages (0x10), which is what every session should show. A
+session without 0x01 was opened unlocked under `SessionRequireLockedMemory` `0`.
+
+### Impersonating services
+
+A session belongs to the identity that opened it: the calling thread's token, which for a
+service acting for its clients (IIS, WCF, RPC or named-pipe servers that impersonate) is
+the client's. Each client identity gets its own session, needs its own read access to the
+key file and use of the KEK, and counts against `SessionMaxSessions`. The identity is the
+token's logon session, user, integrity level, and whether it is restricted or an
+AppContainer, so even one account's elevated and non-elevated tokens are two identities.
+
+- Size `SessionMaxSessions`, and the working set, for the clients served at once, or have
+  the service revert to its own identity (`RevertToSelf`) before encrypting or decrypting
+  its own data, so all its calls share one session.
+- The background refresh of a client's session runs impersonating that client, so removing
+  the client's access suspends only its session. Its failures are logged with the client as
+  the event's User.
+- A client that allows only identification-level impersonation can't open a session: the
+  call fails with `HKDFGUARD_ERR_KEK_ACCESS_DENIED`, since its session could never be
+  refreshed as it.
+
+### Replacing a key file
+
+Deploy a new key file as usual (`hkdfguard.exe wrap --force`, or write it elsewhere in the
+folder and rename it over the old one). Open sessions keep using the old DEK until their
+next refresh notices the new file, then end; the next call uses the new DEK. A refresh
+that finds the old file gone, or unreadable, counts as a failure, so replace the file
+rather than deleting it first.
+
+While the file is being replaced, it is open for writing, and the library never reads a key
+file that another handle can change. A call that opens a session at that instant fails with
+`HKDFGUARD_ERR_FILE_IO`; the next call succeeds. Applications that retry on a failed call
+need no change. A refresh that lands in that instant counts as one failed refresh.
+
 ## Monitoring and auditing
 
 Events go to the Windows **Application** log, source `hkdfguard-native-windows`. Each
@@ -603,17 +1070,33 @@ User field is the calling account.
 | 1000 | Information | A KEK was created. |
 | 1001 | Warning | A KEK was created in the software key store because the TPM couldn't be used under `PreferTpm`. It isn't hardware-protected. |
 | 1002 | Information | A DEK was wrapped. |
-| 1003 | Information | A DEK was unwrapped. Wrap and unwrap events record the payload version. |
+| 1003 | Information | A DEK was unwrapped. Wrap and unwrap events record the payload version and the DEK's `dek_created_at`. |
 | 1004 | Warning | A KEK was retired (deleted) with `hkdfguard.exe retire`. Every DEK wrapped under it is now unrecoverable. Names the service, key store, fingerprint and account. |
 | 1005 | Warning | A process read a key file under the **developer** security model, which trusts the caller's own key files. Logged once per process. **Investigate** on any production machine and remove `SecurityModel`. |
 | 2000 | Warning | Access denied: an unauthorized account used a KEK, or provisioning ran without elevation. |
 | 2002 | Error | An existing KEK has an access list this library would never create. **Investigate.** |
-| 2003 | Warning | Unwrap rejected a tampered, corrupted or misdirected payload, or one of the payload version this machine doesn't use. |
-| 2004 | Error | Policy is misconfigured (`KeyStoragePolicy`, `ClassicalMode`, `SecurityModel` or `KeyUseGroups`), so calls fail. |
-| 2005 | Error | The key store or cryptography layer failed. |
+| 2003 | Warning | Unwrap rejected a tampered, corrupted or misdirected payload, or one of the payload version this machine doesn't use. Also: a key file was refused as outside every [`KeyRootPaths`](#keyrootpaths) folder (`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`, naming the file and the roots), or by a session as untrusted or malformed. |
+| 2004 | Error | Policy is misconfigured (`KeyStoragePolicy`, `ClassicalMode`, `SecurityModel`, `KeyUseGroups` or a `Session*` value), so calls fail. |
+| 2005 | Error | The key store or cryptography layer failed. Also: a session's keys couldn't be locked into RAM (raise the working set - see [Locked memory and the working set](#locked-memory-and-the-working-set)), or `SessionUseVbsEnclave` is `1`. |
 | 2006 | Error | An application asked the library to read a key file that looks like an *unwrapped* key (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so it may be a plaintext key on disk. The event names the file; none of its contents are logged. **Investigate**, remove the file and re-mint that DEK. |
 | 2007 | Warning | An application made more than 10 setup calls (`create_kek` / `kek_exists`) in one process. These should run once at startup; it is probably calling them per request. Logged once per process. |
 | 2008 | Error | Payload version 2 is unavailable: the TPM can't be used for it, and the `KeyStoragePolicy` (or a TPM KEK or key file) rules out the software key store. Names the reason - the Platform Crypto Provider can't be opened, no TPM, or the TPM can't create the HMAC-SHA-256 key - and the fixes. See [ClassicalMode](#classicalmode). |
+| 1008 | Information | An [encrypt and decrypt session](#encrypt-and-decrypt-sessions) opened. Names the key file (or, for a DEK passed in memory, `key_source=payload`), `dek_created_at`, KEK fingerprint, a SHA-256 of the key file, the session settings, and `memory_protection` (`0x13` expected). |
+| 1009 | Information | A suspended session's refresh succeeded; calls work again. |
+| 1010 | Warning | A session opened fail-open (`SessionMaxRefreshFailures` 0): it keeps its keys even if its KEK is revoked. |
+| 1011 | Warning | A key has made 2^28 encryptions in one process. Plan to rotate the DEK: at 2^31 encryption with it stops in that process. |
+| 1012 | Warning | A session's keys couldn't be locked into RAM and `SessionRequireLockedMemory` 0 allowed it, so they may be paged out. Once per process. Raise the process's working set. |
+| 2009 | Error | A session was suspended and its keys wiped: its refreshes kept failing (`reason=refresh_failures`, with the last failure's code) or were overdue (`reason=expired`). The refresh failures themselves are logged as 2000, 2003, 2004 or 2005 with `op=session_refresh`. |
+| 2010 | Error | A key reached its encryption limit (2^31) in one process; encryption with it now fails there. Rotate the DEK. |
+| 2011 | Warning | Values failed authentication on decrypt: tampered with, or decrypted with the wrong key file, name, purpose or algorithm. The first failure, then at most one event per minute per session, with a count. |
+| 1013 | Information | A service's delivery key was created. |
+| 1014 | Warning | A delivery key was rotated or retired. |
+| 1015 | Information | A DEK was wrapped from a signed envelope: names the envelope, signer and delivery key. Written instead of 1002. |
+| 2012 | Error or Warning | `wrap` refused an envelope; `reason` says why. Error (investigate) for an unpinned signer, a bad signature, a replay or a failed decryption; warning for expiry, wrong service and the like. |
+| 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK. |
+| 1016 | Information or Warning | A DEK was re-wrapped under the service's current KEK (`hkdfguard.exe rewrap` or `hkdfguard_rewrap_dek`): old and new payload SHA-256 and KEK fingerprints, old and new key store, `dek_created_at`, and the key file when the CLI did it. A warning when the key store changed: check that the file was one meant to move. The CLI writes it only once the key file holds the new payload. |
+| 1017 | Warning | Under `PreferTpm`, a payload wrapped under the software key store was used for a service that also has a TPM KEK. Re-wrap the remaining key files, then retire the software KEK. Once per process. |
+| 2014 | Warning | A DEK was refused or its session ended by a [payload age limit](#payload-age-limits): `limit=encrypt` or `limit=max`, `dek_created_at`, the key file or `payload_sha256`, and `future=true` for a payload dated ahead. Once per payload and limit per process. |
 
 Wrap and unwrap events include a SHA-256 of the wrapped payload, so each unwrap can be
 traced to the wrap that produced it. To compare against a key file:
@@ -626,12 +1109,41 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='hkdfgua
 
 Any local user can write to the Application log, so treat these events as an operational
 aid, not tamper-proof evidence. Forward them to your SIEM for retention and alerting. Events
-2002, 2006, 2003, 2008, 1005, 1004 and 1001 are good candidates for alerts.
+2002, 2006, 2003, 2008, 2009, 2010, 2011, 2012, 2014, 1010, 1005, 1004 and 1001 are good candidates for
+alerts.
 
 ## Upgrade
 
 Install the newer MSI the same way as the first install. It removes the previous version
-first. Existing KEKs, key files, groups and policy settings aren't affected.
+first. Existing KEKs, groups and policy settings aren't affected.
+
+**Key files must be under a key file root.** Builds from this release on read key files
+only beneath a [`KeyRootPaths`](#keyrootpaths) folder, by default `C:\HkdfGuardKeys`. Before
+upgrading a machine whose key files are anywhere else, set `KeyRootPaths` to list their
+folders, or move them: otherwise every read fails with `HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`
+(-40) and event 2003.
+
+**Upgrading resets the delivery folders, and stops at a junction.** Earlier versions let
+`HkdfGuardDeployers` modify the `state` folder itself. A deployer could therefore have
+emptied it and turned it into a junction pointing elsewhere. The library never used such a
+folder, but the installer would have changed permissions through it. The upgrade now
+refuses a `Delivery` or `state` folder that is a junction or other link: the install fails
+with a message naming it, and nothing is changed through it.
+
+Treat that as a possible attack. To clean up:
+
+1. See where it points: `fsutil reparsepoint query "C:\Program Files\HkdfGuard\Delivery\state"`.
+2. Check the target folder's permissions with `icacls`.
+3. Remove the link itself, never its target, with `rmdir "C:\Program Files\HkdfGuard\Delivery\state"`. Do not use `/s`.
+4. Upgrade again.
+
+The replay state goes with it; see [The delivery folder](#the-delivery-folder) for what that
+means.
+
+**0.9.4 changes the wrapped-key format.** Payloads now record when their DEK was created,
+and grow from 132 to 140 bytes. Key files written by earlier builds fail with
+`HKDFGUARD_ERR_FILE_TOO_SHORT` and must be wrapped again with `wrap` from the DEK's source
+(or a new DEK); `rewrap` can't read them. Pending delivery envelopes are unaffected.
 
 Applications that have the DLL loaded keep it locked. Stop those services before
 upgrading, or Windows Installer will ask to close them or schedule a restart. Installing an
@@ -651,6 +1163,8 @@ You can also uninstall **HkdfGuard for Windows** from **Settings → Apps**. Uni
 - **The `HkdfGuardUsers` group.** A recreated group would get a new SID and lose access to
   existing KEKs.
 - **Policy values** under `HKLM\Software\Policies\HkdfGuard`.
+- **The delivery folder** `C:\Program Files\HkdfGuard\Delivery`, with its delivery keys and
+  replay state.
 
 ## Troubleshooting
 
@@ -668,25 +1182,48 @@ was attempted) and `1` for an operational failure. On failure it prints an `erro
 | `this account may not persist key files` | Under the production model, `wrap` ran as an account that is neither an elevated administrator nor a member of `HkdfGuardDeployers` or a `DeployerGroups` group. Nothing was written. | Run `wrap` as a deployer: add the account to `HkdfGuardDeployers`, then sign in again. |
 | `invalid machine policy` | `KeyStoragePolicy` isn't a `REG_DWORD` of `0`, `1` or `2`, or `SecurityModel` or `ClassicalMode` isn't a `REG_DWORD` of `0` or `1`. | Correct or remove the value. |
 | `payload version 2 is unavailable on this host` | The TPM can't be used for version 2 and the `KeyStoragePolicy` (or a TPM KEK or key file) rules out the software key store. Event 2008 names the reason. | Fix what event 2008 names. Or set `KeyStoragePolicy` to allow the software key store, or set [ClassicalMode](#classicalmode) to `1` before provisioning. |
+| `DELIVERY_UNSUPPORTED` | This Windows has no CNG ML-KEM / ML-DSA, or `ClassicalMode` is `1`. | Use Windows 11 24H2 or Server 2025 with current updates, or keep plaintext `wrap`. |
+| `DELIVERY_KEY_NOT_FOUND` | The service has no delivery key on this machine. | Run `delivery-key create` elevated and give the pipeline the new key. |
+| `ENVELOPE_WRONG_SERVICE` / `ENVELOPE_WRONG_DELIVERY_KEY` | The envelope was sealed for another service, or to another machine's (or a retired) delivery key. | Seal again with this service and this machine's current `.ek` file. |
+| `ENVELOPE_SIGNER_UNTRUSTED` | The signer isn't in `PinnedSigners\<service>`. | Pin it (`delivery-signer fingerprint ... -sn`) if it should be trusted; otherwise investigate (event 2012). |
+| `ENVELOPE_SIGNATURE_INVALID` / `ENVELOPE_AUTH_FAILED` | The envelope was altered, or signed or sealed wrongly. | Investigate (event 2012), then seal again. |
+| `ENVELOPE_EXPIRED` | Expired, not yet valid, or a lifetime over `DeliveryMaxEnvelopeLifetimeSeconds`; or the clocks differ by more than `DeliveryClockSkewSeconds`. | Check both clocks, then seal again with a shorter `--expires-in`. |
+| `ENVELOPE_REPLAYED` | This envelope, or a newer one for the service, was already used. | Seal a new envelope. Deliver envelopes in the order they were sealed. If the message says envelopes are accepted again once the clock reaches a time, the newer envelope was sealed by a clock running ahead of this host's: retry after that time, at most `DeliveryClockSkewSeconds` away. |
+| `SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so plaintext `--dek-stdin`/`--dek-file` is refused. | Use `--dek-envelope-file` or `--dek-envelope-stdin`. |
+| `is a junction, symbolic link or other reparse point` from `setup-delivery-dirs`, or an install, upgrade or repair that fails at the delivery folders (in the `/l*v` log) | The delivery directory or its `state` folder was replaced by a link, which a deployer could do under earlier versions. Nothing was changed through it. | Treat it as a possible attack, and clean up as in [Upgrade](#upgrade): `fsutil reparsepoint query` to see the target, `rmdir` (without `/s`) to remove the link, then run it again. |
+| `.sentinel is present but is not the file setup makes` | Someone other than SYSTEM or an administrator created, or changed, `state\.sentinel`. Nothing was changed. | Look at it, delete it as an administrator, and run `setup-delivery-dirs` (or repair) again. |
 | `not the payload version this host uses` | The key file was wrapped while `ClassicalMode` had the other value. | Set `ClassicalMode` back to what it was when the file was wrapped, or provision this version's KEK and wrap the DEK again. |
 | `kek: access list invalid` from `status` | The ACL on a version 2 KEK grants someone it shouldn't, such as use for an over-broad group like Users or Everyone. | Restore the access list; do not retire the key. |
 | `a KeyUseGroups or DeployerGroups policy entry is ...` | An entry in either value is invalid, or a deployer group's members couldn't be read. | Fix the entry. See [KeyUseGroups](#keyusegroups) and [DeployerGroups](#deployergroups). |
 | `service name is missing or malformed` | The name uses characters other than ASCII letters, digits and `.`, starts with `.`, contains `..`, or is longer than 128. | Use a valid name. |
+| `value is not a valid encrypted value` | `decrypt`'s value isn't strict, padded, standard base64, or is too short. Most often the `enc::v<n>::` prefix is still on it, or it picked up whitespace or a line break. | Strip the prefix (`-replace '^enc::v\d+::', ''`) and pass the value exactly. |
+| `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` from `decrypt` | The key file, service, `--secret-name`, `--purpose` or `--algorithm` isn't the one the value was encrypted with, or the value was altered. | Check each against the application's configuration. The secret name is the configuration key exactly, such as `ConnectionStrings:Db`. |
+| `plaintext is not printable text; use --raw or --base64` | The decrypted value is binary, or holds a control character, and stdout is a console. | Use `--raw` (piped to the program that needs it) or `--base64`. |
 
 An application that can't load the DLL usually has an architecture mismatch (see
 [Requirements](#requirements)) or is loading by bare file name instead of the
 `InstallPath` location.
 
-Applications that read the key file through the library may report these codes, which the
-command-line tool itself never produces:
+Applications that read the key file through the library may report these codes. The
+command-line tool's `decrypt` names them in its `error:` line too; its other commands never
+produce them:
 
 | Code | Meaning | What to do |
 |---|---|---|
+| -40 `FILE_OUTSIDE_ROOTS` | The key file is not under a folder [`KeyRootPaths`](#keyrootpaths) lists (by default only `C:\HkdfGuardKeys`). It was not opened. Event 2003 names the file and the roots in force. | Move the file under one of those folders (wrap it again there), or add its folder to `KeyRootPaths`. Check the root is spelled as Windows names the folder: its long name, on the drive the file is on. |
 | -39 `FILE_UNTRUSTED` | The key file's path is a link, passes through a junction or SUBST drive, uses an 8.3 short name (`PROGRA~1`), is on a network or deduplicated volume, or is a cloud placeholder. Or the file or a folder above it is owned by, or can be changed, deleted or renamed by, an account other than SYSTEM, Administrators, TrustedInstaller or the application's own. Or a folder above it, other than the drive root, lets such an account create files or folders in it - every folder under `C:\ProgramData` or `C:\Windows\Temp`, and a folder under `C:\` with its default permissions. | Configure the application with the full long path (if it comes from `%TEMP%` or another environment variable, expand it first), or move the file to a plain local folder. For an ownership or permissions refusal, move the file to a folder prepared with `icacls /inheritance:r` (or prepare its folder that way) and re-run `wrap` elevated. See [Where to keep key files](#where-to-keep-key-files). |
-| -38 `FILE_MALFORMED` | The file is 132 bytes but does not hold a valid wrapped key (corrupted, edited, or not a key file at all). | Re-run `wrap` to rewrite the file. |
+| -38 `FILE_MALFORMED` | The file is 140 bytes but does not hold a valid wrapped key (corrupted, edited, or not a key file at all). | Re-run `wrap` to rewrite the file. |
 | -37 `FILE_PLAINTEXT_KEY` | The file is 32 raw bytes, optionally followed by one line ending (LF or CRLF), or 32 bytes as hex or base64: probably an unwrapped key on disk. Event 2006 names it. | Treat the key as exposed. Find out how the file was written, remove it, and re-mint the DEK. |
-| -35 / -36 `FILE_TOO_SHORT` / `FILE_TOO_LONG` | The file isn't 132 bytes, so it isn't a wrapped key. | Check the application is pointed at the right file; re-run `wrap`. |
-| -32 / -33 / -34 `FILE_NOT_FOUND` / `FILE_ACCESS_DENIED` / `FILE_IO` | The file is missing, the service account can't read it, or another process has it open for writing. | Check the path and the file's `--group` ACL, and that nothing is rewriting the file while the service starts. |
+| -35 / -36 `FILE_TOO_SHORT` / `FILE_TOO_LONG` | The file isn't 140 bytes, so it isn't a wrapped key. A 132-byte file was made by a build before 0.9.4, which didn't record `dek_created_at`. | Check the application is pointed at the right file; re-run `wrap`. |
+| -32 / -33 / -34 `FILE_NOT_FOUND` / `FILE_ACCESS_DENIED` / `FILE_IO` | The file is missing, the service account can't read it, or another process has it open for writing. | Check the path and the file's `--group` ACL, and that nothing is rewriting the file while the service starts. A single `FILE_IO` from encrypt or decrypt while a key file is being replaced is expected; see [Replacing a key file](#replacing-a-key-file). |
+| -112 `SESSION_SUSPENDED` | The key file's session stopped refreshing: event 2009 names the last failure, and the 2000-2005 events with `op=session_refresh` before it say why (KEK access revoked, key file removed or untrusted, key store or TPM failing, invalid policy). | Fix the cause; the next successful refresh resumes it (event 1009). |
+| -113 `SESSION_LIMIT_REACHED` | The process already holds `SessionMaxSessions` key-file sessions (counted once per identity that uses them), or `SessionMaxWrappedSessions` sessions of DEKs passed in memory. | Raise the matching value in [Session settings](#session-settings) and the process's working set, use fewer key files or identities, or have the application release wrapped DEKs it has finished with (`hkdfguard_wrapped_key_release`). |
+| -114 `ENCRYPTION_LIMIT_REACHED` | The DEK has made 2^31 encryptions in this process (event 2010). | Rotate the DEK: wrap a new one into the key file. Decryption of existing values still works meanwhile. |
+| -115 `ALGORITHM_UNSUPPORTED` | The application named ChaCha20-Poly1305 on a Windows build whose CNG lacks it (expected on Windows 10), or an unknown algorithm. | Run on Windows 11 or Server 2022 or later. |
+| -116 / -117 `CIPHERTEXT_MALFORMED` / `CIPHERTEXT_AUTH_FAILED` | A value isn't valid base64 of an encrypted value, or it fails authentication (event 2011): altered, or decrypted with the wrong key file, AAD or algorithm. | Check the value's source and the application's configuration, as for the CLI's messages above. |
+| -118 `MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked into RAM (event 2005), or `SessionUseVbsEnclave` is `1`. | Raise the process's working set ([Locked memory and the working set](#locked-memory-and-the-working-set)); remove `SessionUseVbsEnclave`. |
+| -119 `KEY_ROTATION_REQUIRED` | The DEK is older than [`PayloadEncryptMaxAgeSeconds`](#payload-age-limits) (event 2014, `limit=encrypt`). Encryption with it stops; decryption still works. | Rotate the DEK: wrap a new one into the key file (or have the application generate a new wrapped DEK). Keep the old one while values encrypted under it must still decrypt. |
+| -120 `PAYLOAD_EXPIRED` | The DEK is older than [`PayloadMaxAgeSeconds`](#payload-age-limits), or dated more than 5 minutes in the future while a limit is set (event 2014, `limit=max`, `future=true` for the latter). Nothing can use it. | Mint a new DEK and re-encrypt what needs keeping. For a future date, check the clock of the machine that wrapped it. Raising or removing the limit makes it usable again. |
 
 For security assumptions and known TPM vendor behavior, see
 [SecurityAssumptions.md](../SecurityAssumptions.md).

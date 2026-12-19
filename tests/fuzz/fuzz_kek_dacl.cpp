@@ -1,6 +1,6 @@
 // libFuzzer target for the two DACL walks that decide whether a KEK's
 // access control is acceptable: key_acl.h's VerifyExistingKekDacl (nothing
-// over-broad) and VerifyKekDaclGrants (every policy principal present).
+// over-broad) and VerifyKekDaclGrants (exactly the policy's principals and rights).
 // Their input is a DACL read from a KSP or PCP key - Windows has validated
 // it, but an administrator, or an attacker who was one, may have chosen it.
 // Built only with -DHKDFGUARD_BUILD_FUZZERS=ON, with AddressSanitizer.

@@ -223,4 +223,127 @@ namespace hkdfguard {
     void SetTestPayloadVersionOverride(std::optional<PayloadVersionPolicy> version) noexcept;
 #endif
 
+    // The encrypt/decrypt session settings (docs/specs/aead-sessions-v1.md
+    // section 9): REG_DWORD values under HKLM\Software\Policies\HkdfGuard,
+    // read when a session opens and by every refresh attempt.
+    struct SessionPolicy {
+        uint32_t refresh_seconds = 60;        // SessionRefreshSeconds, 1..300 (R)
+        uint32_t max_refresh_failures = 3;    // SessionMaxRefreshFailures, 0..100 (F; 0 = fail open)
+        bool allow_fail_open = false;         // SessionAllowFailOpen, 0/1
+        uint32_t idle_seconds = 900;          // SessionIdleSeconds, 1..86400 (I)
+        uint32_t max_sessions = 8;            // SessionMaxSessions, 1..64 (key-file sessions)
+        uint32_t max_wrapped_sessions = 16;   // SessionMaxWrappedSessions, 1..256 (wrapped-key sessions, ADR-0005)
+        bool require_locked_memory = true;    // SessionRequireLockedMemory, 0/1
+        bool use_vbs_enclave = false;         // SessionUseVbsEnclave, 0/1
+    };
+
+    // The hard ceiling on SessionMaxSessions.
+    inline constexpr uint32_t kMaxSessionsCeiling = 64;
+    // The hard ceiling on SessionMaxWrappedSessions (spec 16.7).
+    inline constexpr uint32_t kMaxWrappedSessionsCeiling = 256;
+
+    // Whether every field is in range, and F = 0 only with allow_fail_open.
+    bool SessionPolicyValid(const SessionPolicy &policy) noexcept;
+
+    // One session value's rule, with no registry I/O, so it can be tested
+    // directly: absent (`found` false) is `default_value`; present, it must
+    // have been read whole as a REG_DWORD (`readable`, `type`) in
+    // [lo, hi], or the result is empty - which makes the whole policy
+    // invalid.
+    std::optional<uint32_t> ParseSessionDword(bool found, bool readable, unsigned long type, unsigned long value,
+                                              uint32_t lo, uint32_t hi, uint32_t default_value) noexcept;
+
+    // The session settings, or empty if any is invalid (the caller returns
+    // HKDFGUARD_ERR_POLICY_INVALID). Fail closed, as spec section 9
+    // requires on every platform: a present value of the wrong type or out
+    // of range, F = 0 without SessionAllowFailOpen = 1, or a policy key
+    // that exists but can't be opened. A missing key or value takes its
+    // default, as every other value here does. Never throws.
+    std::optional<SessionPolicy> LoadSessionPolicy() noexcept;
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test-only seam for LoadSessionPolicy, with the same scope as
+    // SetTestPolicyOverride, except that it is thread-safe (refresh
+    // attempts read it on worker threads). The override is validated like
+    // the registry, so an invalid one makes LoadSessionPolicy return
+    // empty. std::nullopt clears it.
+    void SetTestSessionPolicyOverride(std::optional<SessionPolicy> policy);
+#endif
+
+    // The DEK age limits (docs/specs/aead-sessions-v1.md section 17.3;
+    // ADR-0005 decision 12): REG_DWORD values under
+    // HKLM\Software\Policies\HkdfGuard, each absent by default (no limit).
+    // They apply to DEK payloads only - unwrap, rewrap and both kinds of
+    // session - and are read wherever those read their policy.
+    struct PayloadAgePolicy {
+        std::optional<uint32_t> encrypt_max_age_seconds; // PayloadEncryptMaxAgeSeconds, 60..315360000
+        std::optional<uint32_t> max_age_seconds;         // PayloadMaxAgeSeconds, 60..315360000
+
+        [[nodiscard]] bool any() const noexcept {
+            return encrypt_max_age_seconds.has_value() || max_age_seconds.has_value();
+        }
+    };
+
+    inline constexpr uint32_t kPayloadAgeMin = 60;
+    inline constexpr uint32_t kPayloadAgeMax = 315360000; // ten years
+
+    // Each set value in range, and the encrypt limit not above the other
+    // when both are set.
+    bool PayloadAgePolicyValid(const PayloadAgePolicy &policy) noexcept;
+
+    // The age limits, or empty if either value is present but not a
+    // REG_DWORD in range, the encrypt limit exceeds the other, or the policy
+    // key exists but can't be opened (the caller returns
+    // HKDFGUARD_ERR_POLICY_INVALID). Never throws.
+    std::optional<PayloadAgePolicy> LoadPayloadAgePolicy() noexcept;
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test-only seam for LoadPayloadAgePolicy, thread-safe and validated
+    // like the registry. std::nullopt clears it.
+    void SetTestPayloadAgePolicyOverride(std::optional<PayloadAgePolicy> policy);
+#endif
+
+    // Where key files may be (docs/specs/aead-sessions-v1-windows.md,
+    // "Key file roots"; the counterpart of Linux's key_files.roots): the
+    // REG_MULTI_SZ value HKLM\Software\Policies\HkdfGuard\KeyRootPaths, a
+    // list of folders. A key file is read only if a folder in its path, its
+    // own folder included, is one of them - compared folder by folder,
+    // case-insensitively, as written: never resolved, so a root must be a
+    // folder's own long name. A root itself is not a key file. An allow
+    // list on top of the trust checks, never instead of them.
+    inline constexpr size_t kMaxKeyFileRoots = 64;
+
+    // The roots when KeyRootPaths is absent (or the policy key is):
+    // %SystemDrive%\HkdfGuardKeys, the system drive taken from the Windows
+    // folder, not the environment.
+    std::vector<std::wstring> DefaultKeyFileRoots();
+
+    // The value-to-roots rule LoadKeyFileRootsPolicy applies to a present
+    // value's entries, with no registry I/O: each entry trimmed of
+    // surrounding whitespace, '/' read as '\' and trailing separators
+    // dropped, then required to be "<letter>:\<folder>[\...]" - an
+    // absolute local path, not a drive root, with no empty, "." or ".."
+    // component and none of <>:"|?* or a control character. Empty if the
+    // list is empty (entries that trim to nothing count as none), has more
+    // than kMaxKeyFileRoots entries, any entry fails, or two name the same
+    // folder (case-insensitively): an allow list that allows nothing, or
+    // everything, or reads one way and means another, is a mistake, and the
+    // whole policy is refused.
+    std::optional<std::vector<std::wstring>> ParseKeyFileRoots(const std::vector<std::wstring> &entries);
+
+    // The roots in force: DefaultKeyFileRoots() if the policy key or the
+    // value is absent; the parsed value if it is a valid REG_MULTI_SZ.
+    // Empty - the caller returns HKDFGUARD_ERR_POLICY_INVALID - if the value
+    // is of another type, unreadable or invalid, or the key exists but
+    // can't be opened. Read at every key-file read, so a change applies to
+    // the next one. Never throws.
+    std::optional<std::vector<std::wstring>> LoadKeyFileRootsPolicy() noexcept;
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test-only seam for LoadKeyFileRootsPolicy, thread-safe. Used exactly
+    // as given, NOT validated, so a test can allow a whole drive ("C:\"),
+    // as Linux's tests allow "/". std::nullopt clears it.
+    void SetTestKeyFileRootsOverride(std::optional<std::vector<std::wstring>> roots);
+#endif
+
 } // namespace hkdfguard

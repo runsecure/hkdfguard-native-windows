@@ -83,6 +83,138 @@ set_tests_properties(v2_kek PROPERTIES
     ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
 )
 
+# test_aead: encrypt and decrypt (docs/adr/0003-native-aead-sessions.md).
+# So far: the header's constants, protected pages, the reveal's staging, and
+# the reveal shared by hkdfguard_unwrap_dek and the sessions - the DLL's
+# unwrap and this binary's own UnwrapCore must agree on every payload, and
+# the reveal-path probe (a test seam) must find every secret inside the
+# slab. It compiles its own copies of the reveal sources with the seams
+# enabled; the DLL never has them. Elevated, it creates throwaway KEKs of
+# both payload versions.
+# The library sources both encrypt/decrypt test binaries compile, with the
+# seams, beside their own test file.
+set(HKDFGUARD_AEAD_TEST_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/reveal_core.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/secure_pages.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/service_name.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/aes_gcm.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/ecdh_hkdf.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/hash_to_curve.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/kek_store.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/kek_v2.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/sp800_108.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/key_acl.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/policy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/event_log.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/wire_format.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/key_file.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/base64_strict.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_format.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_identity.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_keys.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_slab.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_cache.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_refresh.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/wall_clock.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/dek_age.cpp
+    # rewrap.cpp and the wrap it runs: test_aead_sessions checks the
+    # re-wrap's events on this copy, whose event capture is a seam.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/rewrap.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/wrap_core.cpp
+)
+add_executable(test_aead test_aead.cpp ${HKDFGUARD_AEAD_TEST_SOURCES})
+target_include_directories(test_aead PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+)
+target_compile_definitions(test_aead PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
+target_link_libraries(test_aead PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib wer.lib crypt32.lib)
+hkdfguard_apply_warnings(test_aead)
+add_test(NAME aead COMMAND test_aead)
+set_tests_properties(aead PROPERTIES
+    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+)
+
+# test_aead_sessions: the behaviour tests of docs/specs/aead-sessions-v1.md
+# section 11.2 - buffers, algorithms, malformed values, caching, caller
+# identity, unloading, key file identity, limits, idle eviction, budgets,
+# refresh and suspension, revocation, memory protection, concurrency and
+# the audit records - on the same seam-enabled copy of the sources as
+# test_aead. The argument, key-file-error and failing-open checks run at any
+# privilege level; the rest needs a KEK, so elevation. Its concurrency
+# check is the one to run under an AddressSanitizer build
+# (-DHKDFGUARD_ENABLE_ASAN=ON instruments every target): MSVC has no
+# ThreadSanitizer. aead_unload_probe loads HkdfGuard.dll itself (it doesn't
+# import it), for the unloading checks.
+add_executable(test_aead_sessions test_aead_sessions.cpp ${HKDFGUARD_AEAD_TEST_SOURCES})
+target_include_directories(test_aead_sessions PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+)
+target_compile_definitions(test_aead_sessions PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
+target_link_libraries(test_aead_sessions PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib wer.lib crypt32.lib)
+hkdfguard_apply_warnings(test_aead_sessions)
+
+add_executable(aead_unload_probe aead_unload_probe.cpp)
+target_include_directories(aead_unload_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+hkdfguard_apply_warnings(aead_unload_probe)
+add_dependencies(test_aead_sessions aead_unload_probe)
+
+add_test(NAME aead_sessions COMMAND test_aead_sessions --probe $<TARGET_FILE:aead_unload_probe>)
+set_tests_properties(aead_sessions PROPERTIES
+    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+    TIMEOUT 900
+)
+
+# test_delivery: envelope delivery of DEKs (docs/specs/dek-delivery-v1.md,
+# docs/adr/0004-signed-ml-kem-dek-delivery.md) - the vectors (through
+# tests/delivery_vectors.h, which tests/gen_delivery_vectors.py writes from
+# the spec's JSON), the policy and replay rules, the host procedure, the
+# delivery key's lifecycle and the plaintext refusal. It compiles the
+# delivery sources with the test seams, as hkdfguard.exe compiles them
+# without, and runs the host side against a fake version 2 KEK under
+# %TEMP%: no elevation, no real KEK. On a host without CNG ML-KEM and
+# ML-DSA it checks only what needs neither.
+add_executable(test_delivery test_delivery.cpp
+    ${HKDFGUARD_AEAD_TEST_SOURCES}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_crypto.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_format.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_host.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_policy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_seal.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_setup.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_store.cpp
+)
+target_include_directories(test_delivery PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+)
+target_compile_definitions(test_delivery PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
+target_link_libraries(test_delivery PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib
+    wer.lib crypt32.lib shell32.lib ole32.lib)
+# delivery_vectors.h is a megabyte of string literals.
+target_compile_options(test_delivery PRIVATE /bigobj)
+hkdfguard_apply_warnings(test_delivery)
+add_test(NAME delivery COMMAND test_delivery)
+set_tests_properties(delivery PROPERTIES
+    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+    TIMEOUT 600
+)
+
+# test_no_seams.ps1: none of the test seams (spec 11.3) is in HkdfGuard.dll
+# or hkdfguard.exe, checked against binaries built with them - which between
+# them hold every seam family's marker - so the search can't pass vacuously.
+add_test(
+    NAME no_seams
+    COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/test_no_seams.ps1"
+            -DllPath "$<TARGET_FILE:hkdfguard>"
+            -CliPath "$<TARGET_FILE:hkdfguard-cli>"
+            "-SeamBinaries" "$<TARGET_FILE:test_roundtrip>;$<TARGET_FILE:test_v2_kek>;$<TARGET_FILE:test_aead_sessions>;$<TARGET_FILE:test_delivery>"
+            -SourceDir "${CMAKE_CURRENT_SOURCE_DIR}/../src"
+)
+
 # v2_provider_probe checks the providers' own behavior that version 2
 # relies on - the Software KSP's SP 800-108 key and the PCP's HMAC key -
 # straight through NCrypt, without HkdfGuard.dll or src/, so it is
@@ -158,6 +290,11 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
     # The SP 800-108 framing's injectivity.
     hkdfguard_add_fuzzer(fuzz_v2_kdf 100000 1025
         SOURCES sp800_108.cpp)
+    # Envelope delivery's parsers - the envelope, the delivery key file, the
+    # replay state, a signer's public key - and replay acceptance: the bytes
+    # wrap reads before any signature is checked.
+    hkdfguard_add_fuzzer(fuzz_delivery_formats 50000 9100
+        SOURCES delivery_format.cpp service_name.cpp)
 
     # ---- The C ABI under attack (fuzz/fuzz_abi.h) ----
     #
@@ -183,6 +320,30 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/process_hardening.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/kek_v2.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/sp800_108.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/service_name.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/reveal_core.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/secure_pages.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/base64_strict.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_format.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_identity.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_keys.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_slab.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_cache.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_refresh.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/wrap_core.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/wall_clock.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/dek_age.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/rewrap.cpp
+        # Envelope delivery, for fuzz_cli_decrypt (which compiles the CLI
+        # whole) and the delivery targets below. Not in HkdfGuard.dll.
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_crypto.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_format.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_host.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_policy.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_seal.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_setup.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_store.cpp
         fuzz/event_log_stub.cpp
     )
     target_include_directories(hkdfguard_fuzz_abi PUBLIC
@@ -195,7 +356,7 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
     target_compile_definitions(hkdfguard_fuzz_abi PUBLIC
         HKDFGUARD_EXPORTS HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
     target_compile_options(hkdfguard_fuzz_abi PUBLIC /fsanitize=fuzzer /fsanitize=address /Zi)
-    target_link_libraries(hkdfguard_fuzz_abi PUBLIC ${HKDFGUARD_FUZZ_WIN_LIBS} wer.lib)
+    target_link_libraries(hkdfguard_fuzz_abi PUBLIC ${HKDFGUARD_FUZZ_WIN_LIBS} wer.lib shell32.lib ole32.lib)
     hkdfguard_apply_warnings(hkdfguard_fuzz_abi)
 
     # The seeds - the memory attacks a caller tries first, written down - are
@@ -210,8 +371,11 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
     if(NOT HKDFGUARD_FUZZ_SEEDS_RESULT EQUAL 0)
         message(FATAL_ERROR "tests/fuzz/Make-AbiSeeds.ps1 failed")
     endif()
-    # Reconfigure, and so regenerate the seeds, when the script changes.
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/Make-AbiSeeds.ps1)
+    # Reconfigure, and so regenerate the seeds, when the script or the
+    # encrypt and decrypt vectors it reads change.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${CMAKE_CURRENT_SOURCE_DIR}/fuzz/Make-AbiSeeds.ps1
+        ${CMAKE_CURRENT_SOURCE_DIR}/../docs/specs/aead-sessions-v1-vectors.json)
 
     # One C ABI target. Its ctest run (fuzz/RunSmoke.cmake) starts from a
     # fresh corpus: every seed once, then up to `runs` inputs in all, or
@@ -241,14 +405,23 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
     hkdfguard_add_abi_fuzzer(fuzz_open_file 3000 240)
     hkdfguard_add_abi_fuzzer(fuzz_string_bounds 2000 240)
     hkdfguard_add_abi_fuzzer(fuzz_api_threads 200 240)
+    # Encrypt and decrypt (spec docs/specs/aead-sessions-v1.md 11.4; fuzz/fuzz_aead.h).
+    hkdfguard_add_abi_fuzzer(fuzz_decrypt 5000 240)
+    hkdfguard_add_abi_fuzzer(fuzz_encrypt_round_trip 3000 240)
+    hkdfguard_add_abi_fuzzer(fuzz_aead_threads 300 240)
+    # Wrapped-key sessions and re-wrap (spec sections 16-17; ADR-0005).
+    hkdfguard_add_abi_fuzzer(fuzz_wrapped 3000 240)
+    # hkdfguard decrypt's argument parser: the CLI compiled in whole, without
+    # its wmain (tools/hkdfguard_cli.cpp, HKDFGUARD_CLI_NO_WMAIN).
+    hkdfguard_add_abi_fuzzer(fuzz_cli_decrypt 20000 120)
 endif()
 
 # bench_hkdfguard: latency and throughput benchmarks, built only on request:
 # cmake -DHKDFGUARD_BUILD_BENCHMARKS=ON (use a Release build for real
 # numbers). It times the CPU-only internals through its own copy of src/,
-# hkdfguard_open_file, and - elevated - wrap/unwrap through HkdfGuard.dll for
-# payload versions 1 and 2 on the Software KSP and the TPM, using throwaway
-# KEKs it deletes afterwards. See the comment at the top of the .cpp for its
+# hkdfguard_open_file, and - elevated - wrap/unwrap and encrypt/decrypt
+# through HkdfGuard.dll for payload versions 1 and 2 on the Software KSP and
+# the TPM, using throwaway KEKs it deletes afterwards. See the comment at the top of the .cpp for its
 # options. Built with the DLL's hardening flags so its copy of src/ costs
 # what the DLL's does. Registered as a ctest smoke run (--quick), which only
 # fails if an operation errors; timings are never a pass/fail criterion.
@@ -256,7 +429,11 @@ option(HKDFGUARD_BUILD_BENCHMARKS "Build the bench_hkdfguard benchmark executabl
 if(HKDFGUARD_BUILD_BENCHMARKS)
     add_executable(bench_hkdfguard
         bench_hkdfguard.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_format.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_identity.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/aead_slab.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/aes_gcm.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/base64_strict.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/ecdh_hkdf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/event_log.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/hash_to_curve.cpp
@@ -264,6 +441,7 @@ if(HKDFGUARD_BUILD_BENCHMARKS)
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/kek_v2.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/key_acl.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/policy.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/secure_pages.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/sp800_108.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/wire_format.cpp
     )
@@ -308,6 +486,41 @@ add_test(
             -CliExePath "$<TARGET_FILE:hkdfguard-cli>"
 )
 set_tests_properties(cli_v2 PROPERTIES
+    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+)
+
+# test_cli_delivery.ps1: hkdfguard.exe's envelope delivery commands
+# (docs/specs/dek-delivery-v1.md section 8). The pipeline commands, against
+# the spec's vectors, and wrap's envelope refusals at any privilege level;
+# elevated, the whole host flow on the software key store, with every policy
+# value it sets restored.
+add_test(
+    NAME cli_delivery
+    COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/test_cli_delivery.ps1"
+            -CliExePath "$<TARGET_FILE:hkdfguard-cli>"
+            -VectorsPath "${CMAKE_CURRENT_SOURCE_DIR}/../docs/specs/dek-delivery-v1-vectors.json"
+)
+set_tests_properties(cli_delivery PROPERTIES
+    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+    TIMEOUT 600
+)
+
+# test_cli_decrypt.ps1: hkdfguard.exe decrypt, every test of
+# docs/specs/aead-sessions-v1.md section 15.8, driven from the vectors'
+# `cli` section. Usage errors and malformed values run at any privilege
+# level; the vector cases, values from hkdfguard_encrypt (called through
+# P/Invoke, hence -DllPath), the ConPTY terminal test and the audit checks
+# need elevation and are skipped otherwise.
+add_test(
+    NAME cli_decrypt
+    COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/test_cli_decrypt.ps1"
+            -CliExePath "$<TARGET_FILE:hkdfguard-cli>"
+            -DllPath "$<TARGET_FILE:hkdfguard>"
+            -VectorsPath "${PROJECT_SOURCE_DIR}/docs/specs/aead-sessions-v1-vectors.json"
+)
+set_tests_properties(cli_decrypt PROPERTIES
     ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
 )
 
@@ -357,4 +570,4 @@ set_tests_properties(roles PROPERTIES
 # could save the other's temporary value and "restore" it, leaving the
 # machine in the developer model. A shared lock makes ctest run them one at
 # a time, whatever -j says; harden_process touches none of it.
-set_tests_properties(roundtrip cli cli_v2 roles v2_kek PROPERTIES RESOURCE_LOCK HkdfGuardMachineState)
+set_tests_properties(roundtrip cli cli_v2 cli_decrypt roles v2_kek aead aead_sessions PROPERTIES RESOURCE_LOCK HkdfGuardMachineState)

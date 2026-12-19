@@ -1,9 +1,10 @@
 #include "wire_format.h"
 #include "hkdf_errors.h"
 #include <cstring> // memcpy
+#include <utility> // std::cmp_*
 
 namespace hkdfguard {
-    // Writes the authenticated header - Version through Salt - at the
+    // Writes the authenticated header - Version through DekCreatedAt - at the
     // fields' offsets. Nothing in this file handles a secret, so nothing
     // here is wiped.
     void SerializeWrappedDekHeader(
@@ -11,6 +12,7 @@ namespace hkdfguard {
         uint8_t provider_type,
         uint32_t key_id,
         const uint8_t salt[kSaltLen],
+        uint64_t dek_created_at,
         uint8_t out[kHeaderLen]) {
         out[kVersionOffset] = version;
         out[kProviderTypeOffset] = provider_type;
@@ -27,9 +29,14 @@ namespace hkdfguard {
         out[kKeyIdOffset + 3] = static_cast<uint8_t>((key_id >> 24) & 0xFF);
 
         memcpy(out + kSaltOffset, salt, kSaltLen);
+
+        // DekCreatedAt, little-endian, as KeyId is.
+        for (size_t i = 0; i < kDekCreatedAtLen; ++i) {
+            out[kDekCreatedAtOffset + i] = static_cast<uint8_t>((dek_created_at >> (8 * i)) & 0xFF);
+        }
     }
 
-    // Builds the 132-byte wire payload: the header first, through the same
+    // Builds the 140-byte wire payload: the header first, through the same
     // function wrap used to build its AAD, so the bytes authenticated and the
     // bytes stored cannot drift apart; then the remaining fields at their
     // offsets.
@@ -38,12 +45,13 @@ namespace hkdfguard {
         uint8_t provider_type,
         uint32_t key_id,
         const uint8_t salt[kSaltLen],
+        uint64_t dek_created_at,
         const uint8_t nonce[kNonceLen],
         const uint8_t ciphertext[kCiphertextLen],
         const uint8_t tag[kTagLen],
         const uint8_t fingerprint[kFingerprintLen],
         uint8_t out[kTotalLen]) {
-        SerializeWrappedDekHeader(version, provider_type, key_id, salt, out);
+        SerializeWrappedDekHeader(version, provider_type, key_id, salt, dek_created_at, out);
         memcpy(out + kNonceOffset, nonce, kNonceLen);
         memcpy(out + kCiphertextOffset, ciphertext, kCiphertextLen);
         memcpy(out + kTagOffset, tag, kTagLen);
@@ -68,7 +76,7 @@ namespace hkdfguard {
     ParsedWrappedDek ParseWrappedDek(const uint8_t *wrapped, int32_t wrapped_len) {
         // The negative check comes first so the cast to size_t cannot wrap.
         if (wrapped == nullptr || wrapped_len < 0 ||
-            static_cast<size_t>(wrapped_len) != kTotalLen) {
+            std::cmp_not_equal(wrapped_len, kTotalLen)) {
             throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "wrapped payload has wrong length");
         }
 
@@ -108,11 +116,19 @@ namespace hkdfguard {
             throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "unrecognized key id");
         }
 
+        // DekCreatedAt carries no structure to check: any value parses, and
+        // only authentication makes it trustworthy.
+        uint64_t dek_created_at = 0;
+        for (size_t i = 0; i < kDekCreatedAtLen; ++i) {
+            dek_created_at |= static_cast<uint64_t>(wrapped[kDekCreatedAtOffset + i]) << (8 * i);
+        }
+
         // The pointer fields alias the caller's buffer; nothing is copied.
         ParsedWrappedDek parsed{};
         parsed.version = version;
         parsed.provider_type = provider_type;
         parsed.key_id = key_id;
+        parsed.dek_created_at = dek_created_at;
         parsed.header = wrapped; // the header is the payload's first kHeaderLen bytes
         parsed.salt = wrapped + kSaltOffset;
         parsed.nonce = wrapped + kNonceOffset;

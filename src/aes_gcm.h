@@ -6,6 +6,10 @@
 #include "wire_format.h" // kNonceLen, kTagLen constants used in these signatures
 
 namespace hkdfguard {
+    class Staging;
+}
+
+namespace hkdfguard {
     // AES-256 key length in bytes.
     constexpr std::size_t kAesKeyLen = 32;
 
@@ -47,4 +51,19 @@ namespace hkdfguard {
         std::span<const std::uint8_t> aad,
         std::span<const std::uint8_t, kTagLen> tag,
         std::span<std::uint8_t> plaintext_out);
+
+    // AesGcmDecrypt, with CNG's key object - the expanded key schedule, its
+    // own copy of `key` - placed in `staging` (BCryptGenerateSymmetricKey's
+    // pbKeyObject) instead of memory CNG allocates and frees itself. The
+    // reveal path (reveal_core.h) uses this, so a session's unwrap leaves no
+    // copy of the wrapping key outside its slab. The key object is destroyed
+    // and its staging bytes wiped before this returns, on every path.
+    void AesGcmDecrypt(
+        std::span<const std::uint8_t, kAesKeyLen> key,
+        std::span<const std::uint8_t, kNonceLen> nonce,
+        std::span<const std::uint8_t> ciphertext,
+        std::span<const std::uint8_t> aad,
+        std::span<const std::uint8_t, kTagLen> tag,
+        std::span<std::uint8_t> plaintext_out,
+        Staging &staging);
 } // namespace hkdfguard

@@ -13,8 +13,9 @@
     and spec version - then removes the host's ClassicalMode policy value
     (payload version 2, the default; the suites pin and restore it
     themselves) and runs, in order: v2_provider_probe, test_v2_kek,
-    test_roundtrip, test_cli.ps1, test_cli_v2.ps1, test_harden_process and
-    test_roles.ps1. Ends with a summary and every [SKIP] line.
+    test_roundtrip, test_aead, test_aead_sessions, test_cli.ps1,
+    test_cli_v2.ps1, test_harden_process and test_roles.ps1. Ends with a
+    summary and every [SKIP] line.
 
     Writes the whole run to hardware-tests-<computer name>.log next to
     itself. Exits 1 if any suite failed.
@@ -55,6 +56,8 @@ $tests = [ordered]@{
     provider_probe  = @("$here\v2_provider_probe.exe")
     v2_kek          = @("$here\test_v2_kek.exe")
     roundtrip       = @("$here\test_roundtrip.exe")
+    aead            = @("$here\test_aead.exe")
+    aead_sessions   = @("$here\test_aead_sessions.exe", "--probe", "$here\aead_unload_probe.exe")
     cli             = $ps + @("$here\test_cli.ps1", "-CliExePath", "$here\hkdfguard.exe")
     cli_v2          = $ps + @("$here\test_cli_v2.ps1", "-CliExePath", "$here\hkdfguard.exe")
     harden_process  = @("$here\test_harden_process.exe")

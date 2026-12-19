@@ -21,6 +21,7 @@
 #include <algorithm> // std::equal - section 24c
 #include <atomic>    // std::atomic - section 30's thread probe
 #include <chrono>    // steady_clock - section 0c2 times the setup floor
+#include <future>    // std::async - section 24c bounds an open that an oplock could hold up
 #include <thread>    // std::thread - section 0c2 checks setup calls are serialized
 #include <cstdio>
 #include <cstring>
@@ -309,8 +310,8 @@ void DeleteMachineKeyQuiet(LPCWSTR provider, const std::wstring& keyName) {
 // Pre-plants a machine key on the Software KSP under `keyName`, the way an
 // administrator (or an attacker with admin rights) could before the library
 // ever provisions that service. `curve` is set only for the generic "ECDH"
-// algorithm; `exportable` grants plaintext export.
-bool PlantSoftwareKey(const std::wstring& keyName, LPCWSTR algorithm, LPCWSTR curve, bool exportable) {
+// algorithm; `export_policy`, when nonzero, is set as its export policy.
+bool PlantSoftwareKey(const std::wstring& keyName, LPCWSTR algorithm, LPCWSTR curve, DWORD export_policy) {
     NCRYPT_PROV_HANDLE prov = 0;
     if (NCryptOpenStorageProvider(&prov, MS_KEY_STORAGE_PROVIDER, 0) != ERROR_SUCCESS) return false;
     NCRYPT_KEY_HANDLE key = 0;
@@ -321,8 +322,8 @@ bool PlantSoftwareKey(const std::wstring& keyName, LPCWSTR algorithm, LPCWSTR cu
                                reinterpret_cast<PBYTE>(const_cast<wchar_t*>(curve)),
                                static_cast<DWORD>((wcslen(curve) + 1) * sizeof(wchar_t)), 0) == ERROR_SUCCESS;
     }
-    if (ok && exportable) {
-        DWORD policy = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG;
+    if (ok && export_policy != 0) {
+        DWORD policy = export_policy;
         ok = NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, reinterpret_cast<PBYTE>(&policy),
                                sizeof(policy), 0) == ERROR_SUCCESS;
     }
@@ -651,8 +652,10 @@ constexpr char kGoldenSalt[] = "424242424242424242424242424242424242424242424242
 constexpr char kGoldenPointX[] = "5cf9efd2880814da095afdd42a79a9a3c91b484c8e7a1665990ba1dafdd61f21";
 constexpr char kGoldenPointY[] = "f4e49b3f6b0089f567293e36fa31274d96e18d589ed2ac5c7ff867fe6a4bee34";
 // The golden payload's wrapping key, from the same reference script.
-constexpr char kGoldenWrappingKey[] = "25f4ecee8784cca9b5f11280d4b4d62fa179381be5bef51d274c57ae7cd866f1";
+constexpr char kGoldenWrappingKey[] = "9369d958b41654132f0a0d3a7068537835b67a272cdb212b1663953b5f32ccf5";
 constexpr char kGoldenNonce[] = "977bcd31c21caffe32bc3f6a";
+// The golden payload's dek_created_at: 2026-01-01T00:00:00Z.
+constexpr uint64_t kGoldenDekCreatedAt = 1767225600;
 constexpr char kGoldenService[] = "hkdfguardwin.test.golden";
 constexpr wchar_t kGoldenServiceWide[] = L"hkdfguardwin.test.golden";
 
@@ -661,14 +664,17 @@ constexpr wchar_t kGoldenServiceWide[] = L"hkdfguardwin.test.golden";
 // key derivation (HKDF info = "hkdfguard-wrap-v1:" || u16le(len) ||
 // service || header || fingerprint; AAD = header || fingerprint). Its
 // wrapping key is kGoldenWrappingKey, and its AES-256-GCM seal was
-// recomputed separately with .NET's AesGcm. Frozen: if a code change
-// makes this stop unwrapping, that change breaks every payload already
-// deployed - fix the change, never this constant.
+// recomputed separately with Node's AES-256-GCM (the method reproduces the
+// 132-byte payload of the layout before dek_created_at exactly). Frozen: if
+// a code change makes this stop unwrapping, that change breaks every
+// payload already deployed - fix the change, never this constant. (It
+// changed once, deliberately, when dek_created_at joined the header:
+// ADR-0005; docs/specs/aead-sessions-v1.md section 17.1.)
 constexpr char kGoldenPayloadHex[] =
     "010200000100000042424242424242424242424242424242424242424242424242424242"
-    "42424242977bcd31c21caffe32bc3f6abcfaf3413a2e6addf1f0f990c2336e0e2d419b20"
-    "fd814c39601a0b457c829572e0067cd393ca56b6b43f196b1d7bad6438d1ef5a8d210826"
-    "eeabdd24b8676833717a7ecedb999ae3b9b3012a0d4353c4";
+    "4242424200b9556900000000977bcd31c21caffe32bc3f6a50d082e4d4f84bec70c8b1b1"
+    "8680f379391aa13acbdf003176c898a87db5fd54ae27e8b219cf0676a29cbdb49f6cd0ad"
+    "38d1ef5a8d210826eeabdd24b8676833717a7ecedb999ae3b9b3012a0d4353c4";
 
 // BCRYPT_ECCPRIVATE_BLOB for a P-256 ECDH key from hex X, Y, d.
 std::vector<uint8_t> EccPrivateBlob(const char* x, const char* y, const char* d) {
@@ -690,12 +696,16 @@ bool HmacSha512(const std::vector<uint8_t>& key, const std::vector<uint8_t>& dat
                                      static_cast<ULONG>(data.size()), out.data(), 64));
 }
 
-// A payload's header (bytes 0..39: version 1, provider, reserved, KeyId 1
-// little-endian, salt) and its authenticated bytes (header ||
-// SHA-256(KEK X||Y)), built independently of src/. Empty on failure.
+// A payload's header (bytes 0..47: version 1, provider, reserved, KeyId 1
+// little-endian, salt, dek_created_at little-endian - always the golden
+// time here) and its authenticated bytes (header || SHA-256(KEK X||Y)),
+// built independently of src/. Empty on failure.
 std::vector<uint8_t> IndependentHeader(uint8_t providerType, const std::vector<uint8_t>& salt) {
     std::vector<uint8_t> header = {0x01, providerType, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00};
     header.insert(header.end(), salt.begin(), salt.end());
+    for (int i = 0; i < 8; ++i) {
+        header.push_back(static_cast<uint8_t>(kGoldenDekCreatedAt >> (8 * i)));
+    }
     return header;
 }
 
@@ -786,9 +796,9 @@ bool IndependentWrappingKey(const std::vector<uint8_t>& salt, const std::vector<
 
 // Seals `dek` into a WrappedDekV1 payload with a given wrapping key, salt and
 // nonce, independently of src/: AAD = the authenticated bytes, header
-// (bytes 0..39: version, provider, reserved, KeyId, salt) || SHA-256(KEK
-// X||Y) - the service is bound through the key, not the AAD - then the
-// documented 132-byte layout. `providerType` must name the provider the KEK
+// (bytes 0..47: version, provider, reserved, KeyId, salt, dek_created_at) ||
+// SHA-256(KEK X||Y) - the service is bound through the key, not the AAD -
+// then the documented 140-byte layout. `providerType` must name the provider the KEK
 // actually lives on (1 = TPM, 2 = Software KSP): unwrap routes by it, so a
 // wrong value sends unwrap looking for the KEK on the wrong provider.
 bool SealPayloadIndependently(const std::vector<uint8_t>& aesKey, const std::vector<uint8_t>& salt,
@@ -906,6 +916,10 @@ int RunTests() {
     if (g_elevated && !classical_mode.active()) {
         std::printf("[WARN] could not pin ClassicalMode to 1 for this run\n");
     }
+    // Key files live under TestKeyRoot(): this binary's copy of the library
+    // is told so directly; HkdfGuard.dll, through KeyRootPaths (elevated).
+    hkdfguard::SetTestKeyFileRootsOverride(std::vector<std::wstring>{TestKeyRoot()});
+    const ScopedTestKeyRoots key_roots(g_elevated);
 
     // ---- -2. The AuditUnwrapSuccess switch: only an explicit REG_DWORD 0 ----
     //           turns the unwrap-success event off; absent, non-zero, wrong
@@ -1095,7 +1109,7 @@ int RunTests() {
 
     // ---- 0b2. hkdfguard_kek_fingerprint: the buffer contract every other ----
     //           function follows, and the value is the one stamped into
-    //           every payload (bytes 100..131).
+    //           every payload (bytes 108..139).
     {
         uint8_t fp[HKDFGUARD_KEK_FINGERPRINT_LEN] = {};
         int32_t fp_len = 0;
@@ -1122,14 +1136,14 @@ int RunTests() {
 
         fp_len = static_cast<int32_t>(sizeof(fp));
         rc = hkdfguard_kek_fingerprint(kServiceNoKek, fp, &fp_len);
-        Check(rc == HKDFGUARD_ERR_KEK_NOT_FOUND && fp_len == static_cast<int32_t>(sizeof(fp)),
+        Check(rc == HKDFGUARD_ERR_KEK_NOT_FOUND && std::cmp_equal(fp_len, sizeof(fp)),
               "kek_fingerprint reports KEK_NOT_FOUND for an unprovisioned service, out_len unchanged");
 
         if (lifecycle_wrap_ok) {
             fp_len = static_cast<int32_t>(sizeof(fp));
             rc = hkdfguard_kek_fingerprint(kServiceLifecycle, fp, &fp_len);
             Check(rc == HKDFGUARD_OK && fp_len == HKDFGUARD_KEK_FINGERPRINT_LEN, "kek_fingerprint succeeds for a provisioned service");
-            Check(std::memcmp(fp, lifecycle_wrapped.data() + 100, sizeof(fp)) == 0,
+            Check(std::memcmp(fp, lifecycle_wrapped.data() + hkdfguard::kFingerprintOffset, sizeof(fp)) == 0,
                   "kek_fingerprint equals the fingerprint embedded in a payload wrapped under that KEK");
 
             uint8_t upper_fp[HKDFGUARD_KEK_FINGERPRINT_LEN] = {};
@@ -1180,6 +1194,11 @@ int RunTests() {
                   "key_file_principal_trusted: Administrators is trusted under every model");
             Check(hkdfguard_key_file_principal_trusted("S-1-1-0", &trusted) == HKDFGUARD_OK && trusted == 0,
                   "key_file_principal_trusted: Everyone is not trusted");
+            trusted = -1;
+            Check(hkdfguard_key_file_principal_trusted("BA", &trusted) == HKDFGUARD_ERR_INVALID_ARGUMENT && trusted == -1,
+                  "key_file_principal_trusted: an SDDL alias (\"BA\") is refused; only the S-1-... form is a SID");
+            Check(hkdfguard_key_file_principal_trusted("s-1-5-18", &trusted) == HKDFGUARD_OK && trusted == 1,
+                  "key_file_principal_trusted: a lowercase \"s-\" SID is still a SID");
         }
     }
 
@@ -1223,17 +1242,17 @@ int RunTests() {
         int32_t timed_exists = -1;
         long long t = elapsed_ms([&] { rc = hkdfguard_kek_exists(kServiceNoKek, &timed_exists); });
         Check(rc == HKDFGUARD_OK && timed_exists == 0, "kek_exists (timed) reports no KEK for an unprovisioned service");
-        Check(t >= static_cast<long long>(floor_ms), "kek_exists takes at least the setup floor when there is no KEK");
-        if (t < static_cast<long long>(floor_ms)) std::printf("    (took %lld ms)\n", t);
+        Check(std::cmp_greater_equal(t, floor_ms), "kek_exists takes at least the setup floor when there is no KEK");
+        if (std::cmp_less(t, floor_ms)) std::printf("    (took %lld ms)\n", t);
 
         t = elapsed_ms([&] { rc = hkdfguard_kek_exists(kServiceLifecycle, &timed_exists); });
-        Check(t >= static_cast<long long>(floor_ms), "kek_exists takes at least the setup floor whatever it finds");
+        Check(std::cmp_greater_equal(t, floor_ms), "kek_exists takes at least the setup floor whatever it finds");
 
         // Not elevated, a new KEK can't be created: KEK_ACCESS_DENIED. Elevated,
         // this is the idempotent verify of an existing KEK. Either way, the
         // floor applies to the outcome.
         t = elapsed_ms([&] { rc = hkdfguard_create_kek(kServiceLifecycle); });
-        Check(t >= static_cast<long long>(floor_ms), "create_kek takes at least the setup floor, success or failure");
+        Check(std::cmp_greater_equal(t, floor_ms), "create_kek takes at least the setup floor, success or failure");
 
         if (floor_ms >= 200) {
             t = elapsed_ms([&] { rc = hkdfguard_kek_exists(nullptr, &timed_exists); });
@@ -1324,6 +1343,101 @@ int RunTests() {
         for (const BroadPrincipal &p: broad) {
             hkdfguard::SetTestKeyUseGroupsOverride(std::vector<std::wstring>{p.sid});
             Check(InternalCreateKekResult(kServiceUseGroupsWide) == HKDFGUARD_ERR_WIN_GROUP_INVALID, p.label);
+        }
+    }
+
+    // IsOverBroadSid itself, for the SIDs remediation KEK-3 added: the two
+    // asserted-identity groups (every domain-authenticated and every S4U
+    // token), This Organization Certificate, and the domain-wide group RIDs
+    // beyond 513. Checked directly, since a policy entry naming one may fail
+    // as unresolvable before the over-broad check is reached; also what
+    // VerifyExistingKeyAcl applies to an existing KEK's ACEs.
+    {
+        const auto over_broad = [](const wchar_t *text) {
+            PSID sid = nullptr;
+            if (!ConvertStringSidToSidW(text, &sid)) {
+                return false;
+            }
+            const bool result = hkdfguard::IsOverBroadSid(sid);
+            LocalFree(sid);
+            return result;
+        };
+        Check(over_broad(L"S-1-18-1"), "IsOverBroadSid: Authentication authority asserted identity (S-1-18-1)");
+        Check(over_broad(L"S-1-18-2"), "IsOverBroadSid: Service asserted identity (S-1-18-2)");
+        Check(over_broad(L"S-1-5-65-1"), "IsOverBroadSid: This Organization Certificate (S-1-5-65-1)");
+        Check(over_broad(L"S-1-5-21-1-2-3-513") && over_broad(L"S-1-5-21-1-2-3-514") &&
+                  over_broad(L"S-1-5-21-1-2-3-515"),
+              "IsOverBroadSid: any domain's Users, Guests and Computers (RIDs 513, 514, 515)");
+        Check(!over_broad(L"S-1-5-21-1-2-3-512") && !over_broad(L"S-1-5-21-1-2-3-1001") && !over_broad(L"S-1-18-3"),
+              "IsOverBroadSid: Domain Admins, an ordinary group and S-1-18-3 are not over-broad");
+    }
+
+    // A new KEK's DACL must be exactly what ApplyKeyAcl wrote, as the
+    // provider stores it (remediation KEK-7). The two stored forms are the
+    // ones test_v2_kek printed for a freshly created key: the Platform
+    // Crypto Provider's ("D:PAI", FA and FR) and the Software KSP's ("D:",
+    // the generic bits kept). Anything more is refused.
+    {
+        const hkdfguard::KekPrincipals principals = hkdfguard::ExpectedKekPrincipals({});
+        const auto sid_text = [](const std::vector<BYTE> &sid) {
+            wchar_t *text = nullptr;
+            std::wstring out;
+            if (ConvertSidToStringSidW(const_cast<BYTE *>(sid.data()), &text)) {
+                out = text;
+                LocalFree(text);
+            }
+            return out;
+        };
+        const auto dacl_text = [&](const wchar_t *prefix, const wchar_t *full_mask, const wchar_t *use_mask,
+                                   const wchar_t *full_flags = L"") {
+            std::wstring sddl = prefix;
+            for (const auto &sid : principals.fullControl) {
+                sddl += std::wstring(L"(A;") + full_flags + L";" + full_mask + L";;;" + sid_text(sid) + L")";
+            }
+            for (const auto &sid : principals.keyUse) {
+                sddl += std::wstring(L"(A;;") + use_mask + L";;;" + sid_text(sid) + L")";
+            }
+            return sddl;
+        };
+        // HKDFGUARD_OK if VerifyKekDaclGrants accepts the DACL in `sddl`,
+        // else the code it threw; 1 if the SDDL itself is bad.
+        const auto verdict = [](const std::wstring &sddl) {
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+                return 1;
+            }
+            BOOL present = FALSE;
+            BOOL defaulted = FALSE;
+            PACL dacl = nullptr;
+            GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+            int code = HKDFGUARD_OK;
+            try {
+                hkdfguard::VerifyKekDaclGrants(dacl, {});
+            } catch (const hkdfguard::HkdfGuardError &e) {
+                code = e.code();
+            }
+            LocalFree(sd);
+            return code;
+        };
+        const std::wstring pcp = dacl_text(L"D:PAI", L"FA", L"FR");
+        const std::wstring ksp = dacl_text(L"D:", L"0xd01f01ff", L"0x80120089");
+        Check(verdict(pcp) == HKDFGUARD_OK, "new KEK DACL: the Platform Crypto Provider's stored form is accepted");
+        Check(verdict(ksp) == HKDFGUARD_OK, "new KEK DACL: the Software KSP's stored form is accepted");
+        Check(verdict(ksp + L"(A;;0x80120089;;;S-1-5-21-1-2-3-1001)") == HKDFGUARD_ERR_PROVIDER_ERROR,
+              "new KEK DACL: read access for a group the policy doesn't name is refused");
+        Check(verdict(ksp + L"(D;;FA;;;S-1-5-21-1-2-3-1001)") == HKDFGUARD_ERR_PROVIDER_ERROR,
+              "new KEK DACL: a deny entry is refused (a fresh key has none)");
+        Check(verdict(dacl_text(L"D:", L"FA", L"FR", L"OICI")) == HKDFGUARD_ERR_PROVIDER_ERROR,
+              "new KEK DACL: an inheritable entry is refused");
+        Check(verdict(L"D:(A;;FA;;;SY)") == HKDFGUARD_ERR_PROVIDER_ERROR,
+              "new KEK DACL: Administrators missing is refused");
+        if (!principals.keyUse.empty()) {
+            Check(verdict(dacl_text(L"D:", L"FA", L"0xc0120089")) == HKDFGUARD_ERR_PROVIDER_ERROR,
+                  "new KEK DACL: a key-use group with write access is refused");
+            Check(verdict(dacl_text(L"D:", L"FA", L"0x120189")) == HKDFGUARD_ERR_PROVIDER_ERROR,
+                  "new KEK DACL: a key-use group with a specific write right is refused");
+        } else {
+            Skip("new KEK DACL: key-use masks (neither HkdfGuardUsers nor HkdfGuardDeployers exists here)");
         }
     }
 
@@ -2991,6 +3105,69 @@ int RunTests() {
 
             Check(PointGateResult(valid_point) == 1, "the point gate works again once the fault is cleared");
         }
+
+        // KEY-5: a key file on removable or optical media is refused. The
+        // media type is forced through the test copy's seam; the real
+        // check is asked of the walk's handle on the drive root.
+        {
+            std::vector<uint8_t> direct(HKDFGUARD_WRAPPED_MAX_LEN, 0xAA);
+            hkdfguard::SetTestRemovableMediaOverride(true);
+            const int32_t removable = CodeOf([&] { hkdfguard::ReadWrappedKeyFile(good.c_str(), direct.data()); });
+            hkdfguard::SetTestRemovableMediaOverride(false);
+            const int32_t fixed = CodeOf([&] { hkdfguard::ReadWrappedKeyFile(good.c_str(), direct.data()); });
+            hkdfguard::SetTestRemovableMediaOverride(std::nullopt);
+            Check(removable == HKDFGUARD_ERR_FILE_UNTRUSTED,
+                  "open_file (test copy): a key file on removable or optical media is refused (FILE_UNTRUSTED)");
+            Check(fixed == HKDFGUARD_OK, "open_file (test copy): ...and the same file on fixed media is read");
+            const std::wstring root = dir.substr(0, 3);
+            HANDLE root_handle = CreateFileW(root.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            bool is_removable = true;
+            const bool asked = root_handle != INVALID_HANDLE_VALUE &&
+                               hkdfguard_nofollow::IsRemovableOrOpticalVolume(root_handle, is_removable);
+            if (root_handle != INVALID_HANDLE_VALUE) CloseHandle(root_handle);
+            Check(asked && !is_removable && GetDriveTypeW(root.c_str()) == DRIVE_FIXED,
+                  "the test folder's fixed drive is not reported as removable or optical media");
+        }
+
+        // KEY-3: a reader holding a batch oplock on the key file and never
+        // acknowledging its break makes open_file fail, at once, rather
+        // than wait for as long as the holder likes.
+        {
+            const std::wstring good_path = dir + L"\\good.key";
+            HANDLE holder = CreateFileW(good_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                        FILE_FLAG_OVERLAPPED, nullptr);
+            HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            OVERLAPPED overlapped{};
+            overlapped.hEvent = event;
+            const bool oplocked = holder != INVALID_HANDLE_VALUE && event != nullptr &&
+                                  !DeviceIoControl(holder, FSCTL_REQUEST_BATCH_OPLOCK, nullptr, 0, nullptr, 0, nullptr,
+                                                   &overlapped) &&
+                                  GetLastError() == ERROR_IO_PENDING;
+            Check(oplocked, "test setup: hold a batch oplock on the key file");
+            if (oplocked) {
+                auto read = std::async(std::launch::async, [&good] {
+                    std::vector<uint8_t> direct(HKDFGUARD_WRAPPED_MAX_LEN, 0xAA);
+                    return CodeOf([&] { hkdfguard::ReadWrappedKeyFile(good.c_str(), direct.data()); });
+                });
+                const bool finished = read.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+                if (!finished) {
+                    CloseHandle(holder); // gives up the oplock, so the held-up open completes
+                    holder = INVALID_HANDLE_VALUE;
+                }
+                const int32_t code = read.get();
+                Check(finished && code == HKDFGUARD_ERR_FILE_IO,
+                      "open_file (test copy): a key file held by an unacknowledged oplock is refused (FILE_IO), not waited on");
+                if (!finished || code != HKDFGUARD_ERR_FILE_IO) {
+                    std::printf("    (finished within 5 s: %s, returned %d)\n", finished ? "yes" : "no", code);
+                }
+            }
+            if (holder != INVALID_HANDLE_VALUE) CloseHandle(holder);
+            if (event != nullptr) CloseHandle(event);
+            std::vector<uint8_t> direct(HKDFGUARD_WRAPPED_MAX_LEN, 0xAA);
+            Check(CodeOf([&] { hkdfguard::ReadWrappedKeyFile(good.c_str(), direct.data()); }) == HKDFGUARD_OK,
+                  "open_file (test copy): ...and read once the holder lets go");
+        }
         for (const std::wstring& path : created) {
             SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
             DeleteFileW(path.c_str());
@@ -3080,6 +3257,13 @@ int RunTests() {
             {L"O:SYD:P(A;;WO;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED, "Users with WRITE_OWNER on a folder is untrusted"},
             {L"O:SYD:P(A;;0x1301bf;;;AU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
              "Authenticated Users: Modify on a folder (what a new folder under C:\\ inherits) is untrusted"},
+            {L"O:SYD:P(A;;0x100;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "Users with FILE_WRITE_ATTRIBUTES on a folder is untrusted"},
+            {L"O:SYD:P(A;;0x10;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED, "Users with FILE_WRITE_EA on a folder is untrusted"},
+            {L"O:SYD:P(A;;0x100;;;BU)", kRoot, HKDFGUARD_OK,
+             "Users with FILE_WRITE_ATTRIBUTES on the drive root is fine (only the replace rights are refused there)"},
+            {L"O:SYD:(A;;FA;;;SY)", kFile, HKDFGUARD_OK,
+             "developer: a file whose DACL is not protected is trusted (only the production model requires it)"},
             {L"O:SYD:P(A;;0x40;;;BU)", kRoot, HKDFGUARD_ERR_FILE_UNTRUSTED, "Users with FILE_DELETE_CHILD on the drive root is untrusted"},
             {L"O:SYD:P(A;;SD;;;AU)", kRoot, HKDFGUARD_ERR_FILE_UNTRUSTED, "Authenticated Users with DELETE on the drive root is untrusted"},
             {L"O:SYD:P(A;;WD;;;WD)", kRoot, HKDFGUARD_ERR_FILE_UNTRUSTED, "Everyone with WRITE_DAC on the drive root is untrusted"},
@@ -3104,8 +3288,8 @@ int RunTests() {
              kFolder, HKDFGUARD_OK, "SYSTEM, Administrators, TrustedInstaller and this account may create entries in a folder"},
             {L"O:SYD:P(A;;0x1200a9;;;BU)(A;;0x1200a9;;;AU)(A;;0x1200a9;;;WD)", kFolder, HKDFGUARD_OK,
              "Users, Authenticated Users and Everyone reading and traversing a folder is fine"},
-            {L"O:SYD:P(A;;0x110;;;BU)", kFolder, HKDFGUARD_OK,
-             "write-attributes and write-EA rights on a folder are not create rights (as before)"},
+            {L"O:SYD:P(A;;0x110;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "write-attributes and write-EA rights on a folder are refused too (their holder could make it fail to open)"},
             // ...but not on the drive root: a default C:\ lets Authenticated
             // Users create folders, and no key file on it could be trusted
             // otherwise.
@@ -3141,7 +3325,7 @@ int RunTests() {
         {
             PSID me_sid = nullptr;
             if (ConvertStringSidToSidW(me.c_str(), &me_sid)) {
-                for (const auto& p : hkdfguard::ResolveDeployerPrincipals({L"S-1-5-32-559"})) {
+                for (const auto& p : hkdfguard::ResolveDeployerPrincipals({L"S-1-5-32-559"}).members) {
                     me_is_deployer = me_is_deployer || EqualSid(me_sid, const_cast<BYTE*>(p.data()));
                 }
                 LocalFree(me_sid);
@@ -3150,9 +3334,30 @@ int RunTests() {
         const Case production_cases[] = {
             {L"O:SYD:P(A;;FA;;;SY)", kFile, HKDFGUARD_OK, "production: a file owned by SYSTEM is trusted"},
             {L"O:BAD:P(A;;FA;;;BA)", kFile, HKDFGUARD_OK, "production: a file owned by Administrators is trusted"},
-            {L"O:S-1-5-32-559D:P(A;;FA;;;SY)", kFile, HKDFGUARD_OK, "production: a file owned by a deployer group is trusted"},
-            {L"O:SYD:P(A;;0x1301bf;;;S-1-5-32-559)", kFolder, HKDFGUARD_OK,
-             "production: a deployer group with Modify on the key folder is trusted"},
+            // KEY-1: a deployer group's ACE reaches the members of every
+            // group nested in it, so a group may only create entries in a
+            // key folder - never own or write anything.
+            {L"O:S-1-5-32-559D:P(A;;FA;;;SY)", kFile, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a file owned by a deployer group is untrusted"},
+            {L"O:S-1-5-32-559D:P(A;;FA;;;SY)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a folder owned by a deployer group is untrusted"},
+            {L"O:SYD:P(A;;0x1301bf;;;S-1-5-32-559)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a deployer group with Modify on the key folder is untrusted"},
+            {L"O:SYD:P(A;;0x1200af;;;S-1-5-32-559)", kFolder, HKDFGUARD_OK,
+             "production: a deployer group that may only create entries in the key folder (RX,WD,AD) is trusted"},
+            {L"O:SYD:P(A;;0x1201af;;;S-1-5-32-559)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a deployer group that may also change the key folder's attributes is untrusted"},
+            {L"O:SYD:P(A;;0x116;;;S-1-5-32-559)", kFile, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a deployer group with write access to a key file is untrusted"},
+            {L"O:SYD:P(A;;0x40;;;S-1-5-32-559)", kRoot, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a deployer group with FILE_DELETE_CHILD on the drive root is untrusted"},
+            {L"O:SYD:P(A;;FR;;;S-1-5-32-559)", kFile, HKDFGUARD_OK,
+             "production: a deployer group reading a key file is fine"},
+            // A key file inherits nothing from its folder.
+            {L"O:SYD:(A;;FA;;;SY)", kFile, HKDFGUARD_ERR_FILE_UNTRUSTED,
+             "production: a key file whose DACL is not protected (inherits from its folder) is untrusted"},
+            {L"O:SYD:(A;;FA;;;SY)", kFolder, HKDFGUARD_OK,
+             "production: a folder whose DACL is not protected is still judged by its ACEs alone"},
             {L"O:SYD:P(A;;0x1301bf;;;BU)", kFolder, HKDFGUARD_ERR_FILE_UNTRUSTED,
              "production: anyone else with Modify on the key folder is untrusted"},
         };
@@ -3264,11 +3469,22 @@ int RunTests() {
                                SetProtectedDacl(folder, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)") &&
                                SetOwner(folder, admins);
         Check(folder_ok, "test setup: an administrator-owned key folder under C:\\");
+        // A key file root too (KeyRootPaths), as a deployment's would be;
+        // the run's own pin comes back when this section ends.
+        ScopedMachinePolicyMultiSz folder_root(L"KeyRootPaths", std::vector<std::wstring>{TestKeyRoot(), folder});
+        Check(folder_root.active(), "test setup: allow key files in that folder (KeyRootPaths)");
         const std::wstring admin_file = folder + L"\\deployed.key";
         const std::wstring own_file = folder + L"\\own.key";
+        const std::wstring inherited_file = folder + L"\\inherited.key";
+        // Each with its own protected DACL, as wrap writes one - except
+        // inherited.key, which keeps what it inherited from the folder, as
+        // a file copied into it would.
         const bool files_ok = WriteTestFile(admin_file, wrapped) && SetOwner(admin_file, admins) &&
-                              WriteTestFile(own_file, wrapped) && SetOwner(own_file, me);
-        Check(files_ok, "test setup: one key file owned by Administrators, one by this account");
+                              SetProtectedDacl(admin_file, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)") &&
+                              WriteTestFile(own_file, wrapped) && SetOwner(own_file, me) &&
+                              SetProtectedDacl(own_file, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)") &&
+                              WriteTestFile(inherited_file, wrapped) && SetOwner(inherited_file, admins);
+        Check(files_ok, "test setup: one key file owned by Administrators, one by this account, one inheriting its DACL");
 
         auto open_rc = [](const std::wstring& path) {
             std::vector<uint8_t> out(HKDFGUARD_WRAPPED_MAX_LEN);
@@ -3277,11 +3493,13 @@ int RunTests() {
         };
         if (folder_ok && files_ok) {
             Check(open_rc(admin_file) == HKDFGUARD_OK, "production: a key file owned by Administrators is read");
+            Check(open_rc(inherited_file) == HKDFGUARD_ERR_FILE_UNTRUSTED,
+                  "production: a key file owned by Administrators whose DACL is inherited from its folder is refused");
 
             // Is this account already a deployer, through the machine's own
             // policy? Then "refused" can't be shown.
             bool already_deployer = false;
-            for (const auto& p : hkdfguard::ResolveDeployerPrincipals(hkdfguard::LoadDeployerGroupsPolicy())) {
+            for (const auto& p : hkdfguard::ResolveDeployerPrincipals(hkdfguard::LoadDeployerGroupsPolicy()).members) {
                 already_deployer = already_deployer || EqualSid(me, const_cast<BYTE*>(p.data()));
             }
             if (already_deployer) {
@@ -3311,8 +3529,11 @@ int RunTests() {
                     Check(open_rc(own_file) == HKDFGUARD_ERR_FILE_UNTRUSTED,
                           "production: Authenticated Users nested in HkdfGuardDeployers makes none of its members trusted");
                     bool listed = false;
-                    for (const auto& p : hkdfguard::ResolveDeployerPrincipals({})) {
-                        listed = listed || EqualSid(authenticated_users, const_cast<BYTE*>(p.data()));
+                    const hkdfguard::DeployerPrincipals resolved = hkdfguard::ResolveDeployerPrincipals({});
+                    for (const auto* list : {&resolved.members, &resolved.groups}) {
+                        for (const auto& p : *list) {
+                            listed = listed || EqualSid(authenticated_users, const_cast<BYTE*>(p.data()));
+                        }
                     }
                     Check(!listed, "production: a nested over-broad group is never a trusted deployer principal");
                     NetLocalGroupDelMembers(nullptr, L"HkdfGuardDeployers", 0, reinterpret_cast<LPBYTE>(&nested), 1);
@@ -3328,6 +3549,49 @@ int RunTests() {
                 if (added) {
                     Check(open_rc(own_file) == HKDFGUARD_OK,
                           "production: a key file owned by a direct member of HkdfGuardDeployers is read");
+
+                    // KEY-1: the folder may let HkdfGuardDeployers create
+                    // entries, as the admin guide's recipe does, but not
+                    // modify it: Modify would reach the members of any
+                    // group nested in HkdfGuardDeployers.
+                    std::wstring deployers_sid;
+                    {
+                        BYTE sid_buffer[SECURITY_MAX_SID_SIZE] = {};
+                        DWORD sid_size = sizeof(sid_buffer);
+                        wchar_t domain[256] = {};
+                        DWORD domain_size = ARRAYSIZE(domain);
+                        SID_NAME_USE use = SidTypeUnknown;
+                        wchar_t* text = nullptr;
+                        if (LookupAccountNameW(nullptr, L"HkdfGuardDeployers", sid_buffer, &sid_size, domain,
+                                               &domain_size, &use) &&
+                            ConvertSidToStringSidW(sid_buffer, &text)) {
+                            deployers_sid = text;
+                            LocalFree(text);
+                        }
+                    }
+                    int group_trust = -1;
+                    Check(!deployers_sid.empty() &&
+                              hkdfguard_key_file_principal_trusted(ToUtf8(deployers_sid).c_str(), &group_trust) ==
+                                  HKDFGUARD_OK &&
+                              group_trust == HKDFGUARD_KEY_FILE_PRINCIPAL_CREATE_ONLY,
+                          "production: key_file_principal_trusted reports HkdfGuardDeployers as trusted to create "
+                          "entries only (2)");
+                    const std::wstring folder_base = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+                    const bool modify_set = !deployers_sid.empty() &&
+                                            SetProtectedDacl(folder, folder_base + L"(A;OICI;0x1301bf;;;" + deployers_sid + L")");
+                    Check(modify_set, "test setup: grant HkdfGuardDeployers Modify on the key folder");
+                    if (modify_set) {
+                        Check(open_rc(own_file) == HKDFGUARD_ERR_FILE_UNTRUSTED,
+                              "production: a key folder granting HkdfGuardDeployers Modify is refused");
+                    }
+                    const bool create_set = !deployers_sid.empty() &&
+                                            SetProtectedDacl(folder, folder_base + L"(A;CI;0x1200af;;;" + deployers_sid + L")");
+                    Check(create_set, "test setup: grant HkdfGuardDeployers create rights only on the key folder");
+                    if (create_set) {
+                        Check(open_rc(own_file) == HKDFGUARD_OK,
+                              "production: a key folder letting HkdfGuardDeployers only create entries (RX,WD,AD) is read");
+                    }
+                    SetProtectedDacl(folder, folder_base);
                     NetLocalGroupDelMembers(nullptr, L"HkdfGuardDeployers", 0, reinterpret_cast<LPBYTE>(&member), 1);
                     Check(open_rc(own_file) == HKDFGUARD_ERR_FILE_UNTRUSTED,
                           "production: ...and refused again once the account is no longer a member");
@@ -3339,6 +3603,7 @@ int RunTests() {
         }
         DeleteFileW(admin_file.c_str());
         DeleteFileW(own_file.c_str());
+        DeleteFileW(inherited_file.c_str());
         RemoveDirectoryW(folder.c_str());
         FreeSid(admins);
     }
@@ -3651,6 +3916,35 @@ int RunTests() {
         DeleteMachineKeyQuiet(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceVerifyFault));
         DeleteMachineKeyQuiet(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceVerifyFault));
 
+        // 26d. Creating the TPM KEK fails: only a status that says the TPM
+        //      can't hold one falls back (remediation KEK-8). A busy or
+        //      not-ready TPM fails the create, leaving no KEK anywhere.
+        constexpr const wchar_t* kServiceCreateFault = L"hkdfguardwin.test.fallback.createfault";
+        if (elevated && hasTpm) {
+            DeleteMachineKeyQuiet(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceCreateFault));
+            DeleteMachineKeyQuiet(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceCreateFault));
+            hkdfguard::TestTpmFaults busy;
+            busy.finalizeStatus = NTE_DEVICE_NOT_READY;
+            hkdfguard::SetTestTpmFaults(busy);
+            Check(CodeOf([&] { hkdfguard::CreateKek(kServiceCreateFault); }) == HKDFGUARD_ERR_PROVIDER_ERROR,
+                  "PreferTpm, TPM not ready while creating: create_kek fails with PROVIDER_ERROR");
+            Check(!MachineKeyExists(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceCreateFault)) &&
+                      !MachineKeyExists(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceCreateFault)),
+                  "PreferTpm, TPM not ready while creating: no software KEK is created, and no TPM KEK is left");
+            hkdfguard::TestTpmFaults unsupported;
+            unsupported.finalizeStatus = NTE_NOT_SUPPORTED;
+            hkdfguard::SetTestTpmFaults(unsupported);
+            Check(CodeOf([&] { hkdfguard::CreateKek(kServiceCreateFault); }) == HKDFGUARD_OK &&
+                      MachineKeyExists(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceCreateFault)) &&
+                      !MachineKeyExists(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceCreateFault)),
+                  "PreferTpm, TPM can't hold the KEK (NTE_NOT_SUPPORTED): create_kek falls back to software");
+        } else {
+            Skip("PreferTpm, creating the TPM KEK fails: the allow-list (needs elevation and a TPM)");
+        }
+        hkdfguard::SetTestTpmFaults({});
+        DeleteMachineKeyQuiet(MS_PLATFORM_CRYPTO_PROVIDER, KekNameFor(kServiceCreateFault));
+        DeleteMachineKeyQuiet(MS_KEY_STORAGE_PROVIDER, KekNameFor(kServiceCreateFault));
+
         hkdfguard::SetTestPolicyOverride(std::nullopt);
     }
 
@@ -3663,15 +3957,18 @@ int RunTests() {
             const wchar_t* service;
             LPCWSTR algorithm;
             LPCWSTR curve;
-            bool exportable;
+            DWORD export_policy;
             const char* label;
         };
         const Planted planted[] = {
-            {L"hkdfguardwin.test.planted.brainpool", NCRYPT_ECDH_ALGORITHM, BCRYPT_ECC_CURVE_BRAINPOOLP256R1, false,
+            {L"hkdfguardwin.test.planted.brainpool", NCRYPT_ECDH_ALGORITHM, BCRYPT_ECC_CURVE_BRAINPOOLP256R1, 0,
              "a brainpoolP256r1 key (256-bit, wrong curve)"},
-            {L"hkdfguardwin.test.planted.p384", NCRYPT_ECDH_P384_ALGORITHM, nullptr, false, "a P-384 key"},
-            {L"hkdfguardwin.test.planted.exportable", NCRYPT_ECDH_P256_ALGORITHM, nullptr, true,
-             "an exportable P-256 key"},
+            {L"hkdfguardwin.test.planted.p384", NCRYPT_ECDH_P384_ALGORITHM, nullptr, 0, "a P-384 key"},
+            {L"hkdfguardwin.test.planted.exportable", NCRYPT_ECDH_P256_ALGORITHM, nullptr,
+             NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG, "an exportable P-256 key"},
+            // Archiving allows a one-time export (remediation KEK-4).
+            {L"hkdfguardwin.test.planted.archivable", NCRYPT_ECDH_P256_ALGORITHM, nullptr,
+             NCRYPT_ALLOW_ARCHIVING_FLAG | NCRYPT_ALLOW_PLAINTEXT_ARCHIVING_FLAG, "an archivable P-256 key"},
         };
         hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::SoftwareOnly);
         for (const Planted& p : planted) {
@@ -3682,7 +3979,7 @@ int RunTests() {
                 continue;
             }
             DeleteMachineKeyQuiet(MS_KEY_STORAGE_PROVIDER, name);
-            bool plantedOk = PlantSoftwareKey(name, p.algorithm, p.curve, p.exportable);
+            bool plantedOk = PlantSoftwareKey(name, p.algorithm, p.curve, p.export_policy);
             Check(plantedOk, ("test setup: plant " + label).c_str());
             if (plantedOk) {
                 Check(CodeOf([&] { hkdfguard::CreateKek(p.service); }) == HKDFGUARD_ERR_PROVIDER_ERROR,
@@ -3847,7 +4144,7 @@ int RunTests() {
                 HKDFGUARD_ERR_KEK_INVALID, HKDFGUARD_ERR_PROCESS_HARDENING_FAILED, HKDFGUARD_ERR_FILE_NOT_FOUND,
                 HKDFGUARD_ERR_FILE_ACCESS_DENIED, HKDFGUARD_ERR_FILE_IO, HKDFGUARD_ERR_FILE_TOO_SHORT,
                 HKDFGUARD_ERR_FILE_TOO_LONG, HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, HKDFGUARD_ERR_FILE_MALFORMED,
-                HKDFGUARD_ERR_FILE_UNTRUSTED, HKDFGUARD_ERR_WIN_GROUP_INVALID};
+                HKDFGUARD_ERR_FILE_UNTRUSTED, HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, HKDFGUARD_ERR_WIN_GROUP_INVALID};
             return std::ranges::any_of(kCodes, [code](int32_t c) { return c == code; });
         };
         static constexpr uint8_t kCanary = 0xA5;
@@ -3932,7 +4229,7 @@ int RunTests() {
                 mutated[off] ^= 0x01;
                 const int32_t expected = off == 0     ? HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED
                                          : off < 8    ? HKDFGUARD_ERR_PAYLOAD_MALFORMED
-                                         : off < 100  ? HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED
+                                         : off < 108  ? HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED
                                                       : HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH;
                 auto out = canary_buffer(HKDFGUARD_DEK_LEN);
                 int32_t len = HKDFGUARD_DEK_LEN;
@@ -3949,7 +4246,7 @@ int RunTests() {
             Skip("unwrap: the real-payload mutation sweep (needs elevation)");
         }
 
-        // 30b. A wrapped_len that lies about a real 132-byte buffer: refused
+        // 30b. A wrapped_len that lies about a real 140-byte buffer: refused
         //      as malformed from the length alone, so nothing past the buffer
         //      is read (INT32_MAX would fault if it were).
         {
@@ -3965,7 +4262,7 @@ int RunTests() {
                     std::printf("    (wrapped_len %d: returned %d)\n", lie, r);
                 }
             }
-            Check(bad == 0, "unwrap: wrapped_len of 0, 1, 131, 133 and INT32_MAX are each refused as malformed without reading past the buffer");
+            Check(bad == 0, "unwrap: wrapped_len of 0, 1, 139, 141 and INT32_MAX are each refused as malformed without reading past the buffer");
         }
 
         // 30c. out_len is untouched, nothing is written past the capacity,
@@ -3976,29 +4273,29 @@ int RunTests() {
         {
             const std::string too_long(129, 'a');
             int bad = 0;
-            for (size_t cap : {size_t{32}, size_t{132}, size_t{133}, size_t{4096}}) {
+            for (size_t cap : {size_t{32}, size_t{140}, size_t{141}, size_t{4096}}) {
                 auto out = canary_buffer(cap);
                 int32_t len = static_cast<int32_t>(cap);
                 int32_t r = hkdfguard_kek_fingerprint(too_long.c_str(), out.data(), &len);
-                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || len != static_cast<int32_t>(cap) || !canary_intact(out, cap)) ++bad;
+                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || std::cmp_not_equal(len, cap) || !canary_intact(out, cap)) ++bad;
 
                 out = canary_buffer(cap); len = static_cast<int32_t>(cap);
                 r = hkdfguard_wrap_dek(too_long.c_str(), dek.data(), HKDFGUARD_DEK_LEN, out.data(), &len);
-                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || len != static_cast<int32_t>(cap) || !canary_intact(out, cap)) ++bad;
+                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || std::cmp_not_equal(len, cap) || !canary_intact(out, cap)) ++bad;
 
                 out = canary_buffer(cap); len = static_cast<int32_t>(cap);
                 r = hkdfguard_generate_and_wrap_dek(too_long.c_str(), out.data(), &len);
-                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || len != static_cast<int32_t>(cap) || !canary_intact(out, cap)) ++bad;
+                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || std::cmp_not_equal(len, cap) || !canary_intact(out, cap)) ++bad;
 
                 out = canary_buffer(cap); len = static_cast<int32_t>(cap);
                 r = hkdfguard_unwrap_dek(too_long.c_str(), synthetic.data(), HKDFGUARD_WRAPPED_MAX_LEN, out.data(), &len);
-                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || len != static_cast<int32_t>(cap) || !canary_intact(out, cap) ||
+                if (r != HKDFGUARD_ERR_INVALID_SERVICE_NAME || std::cmp_not_equal(len, cap) || !canary_intact(out, cap) ||
                     !AllZero(out.data(), cap)) ++bad;
 
                 out = canary_buffer(cap); len = static_cast<int32_t>(cap);
                 r = hkdfguard_open_file("C:\\hkdfguard-no-such-dir\\absent.key", out.data(), &len);
                 const bool open_ok = cap >= HKDFGUARD_WRAPPED_MAX_LEN
-                                         ? (r == HKDFGUARD_ERR_FILE_NOT_FOUND && len == static_cast<int32_t>(cap) && AllZero(out.data(), cap))
+                                         ? (r == HKDFGUARD_ERR_FILE_NOT_FOUND && std::cmp_equal(len, cap) && AllZero(out.data(), cap))
                                          : (r == HKDFGUARD_ERR_BUFFER_TOO_SMALL && len == HKDFGUARD_WRAPPED_MAX_LEN);
                 if (!open_ok || !canary_intact(out, cap)) ++bad;
             }

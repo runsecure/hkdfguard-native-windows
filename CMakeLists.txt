@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 # HkdfGuard.dll's and hkdfguard.exe's version resources (src/version.rc.in),
 # Build-Msi.ps1 reads it as the MSI's default ProductVersion, and the release
 # workflow refuses a tag that doesn't match it. Bump it for every release.
-project(hkdfguard-native-windows VERSION 0.9.2 LANGUAGES CXX)
+project(hkdfguard-native-windows VERSION 0.9.4 LANGUAGES CXX)
 
 # The ProductName and CompanyName in both binaries' version resources.
 set(HKDFGUARD_PRODUCT_NAME "HkdfGuard for Windows")
@@ -87,6 +87,8 @@ endif()
 # The library: HkdfGuard.dll plus its HkdfGuard.lib import library.
 add_library(hkdfguard SHARED
     src/hkdfguard.cpp
+    # The one wrap, shared with hkdfguard.exe's envelope delivery path.
+    src/wrap_core.cpp
     src/wire_format.cpp
     src/kek_store.cpp
     src/ecdh_hkdf.cpp
@@ -102,6 +104,29 @@ add_library(hkdfguard SHARED
     # its SP 800-108 derivation.
     src/kek_v2.cpp
     src/sp800_108.cpp
+    # Encrypt and decrypt (docs/adr/0003-native-aead-sessions.md): service
+    # names, shared with every entry point; the reveal unwrap and the
+    # sessions share; and the locked, guard-paged memory sessions keep keys in.
+    src/service_name.cpp
+    src/reveal_core.cpp
+    src/secure_pages.cpp
+    # The sessions themselves: the value format and its ciphers, the strict
+    # base64 codec, the caller identity, the per-process keys and budget,
+    # the slab, the cache, the refresher, and the two functions.
+    src/base64_strict.cpp
+    src/aead_format.cpp
+    src/aead_identity.cpp
+    src/aead_keys.cpp
+    src/aead_slab.cpp
+    src/aead_cache.cpp
+    src/aead_refresh.cpp
+    src/aead.cpp
+    # DEK age and re-wrapping (ADR-0005 decisions 11-12): the wall clock
+    # dek_created_at comes from, the age limits, and the re-wrap that
+    # hkdfguard.exe rewrap shares.
+    src/wall_clock.cpp
+    src/dek_age.cpp
+    src/rewrap.cpp
 )
 
 # Event log message table: mc.exe (Windows SDK) compiles
@@ -285,6 +310,17 @@ endfunction()
 
 hkdfguard_apply_hardening(hkdfguard)
 
+# HkdfGuard.dll's own imports (ncrypt, bcrypt, wer, netapi32, ...) load from
+# System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32), never from the host
+# application's folder or PATH: several of them aren't KnownDLLs, so a
+# same-named DLL planted beside an application would otherwise be loaded
+# into it with the KEK operations. Not for an ASan build, whose DLL imports
+# the ASan runtime from its own folder. scripts/Build-Dist.ps1 checks the
+# released DLL carries it.
+if(MSVC AND NOT HKDFGUARD_ENABLE_ASAN)
+    target_link_options(hkdfguard PRIVATE /DEPENDENTLOADFLAG:0x800)
+endif()
+
 # An ASan build's binaries load the ASan runtime DLL from the toolset. It is
 # copied next to HkdfGuard.dll, whose folder every test puts on PATH, so the
 # tests and the CLI find it without the developer environment.
@@ -301,6 +337,9 @@ endif()
 
 # tools/: hkdfguard-cli (hkdfguard.exe), the command-line tool.
 add_subdirectory(tools)
+
+# examples/: example programs, built so they keep compiling; not installed.
+add_subdirectory(examples)
 
 # tests/: the test_roundtrip executable and the CTest registrations.
 enable_testing()

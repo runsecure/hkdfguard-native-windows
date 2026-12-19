@@ -39,6 +39,11 @@ namespace hkdfguard {
         // fails with HKDFGUARD_ERR_PROVIDER_ERROR, simulating an existing
         // TPM KEK that fails verification.
         bool failVerification = false;
+
+        // When set, CreateKek's NCryptFinalizeKey on the TPM provider is not
+        // called and reports this status instead, leaving nothing created:
+        // the creation-time fallback's allow-list (remediation KEK-8).
+        std::optional<SECURITY_STATUS> finalizeStatus;
     };
     void SetTestTpmFaults(const TestTpmFaults &faults);
 #endif
@@ -68,6 +73,15 @@ namespace hkdfguard {
     // key simply not existing).
     //
     bool KekExists(
+        const std::wstring& service);
+
+    //
+    // Whether the service's version 1 KEK exists in the Platform Crypto
+    // Provider, whatever the policy: false when the TPM can't be used.
+    // Throws HkdfGuardError when the answer can't be had (access denied,
+    // a provider error). For the lower-provider warning (reveal_core.cpp).
+    //
+    bool TpmKekExists(
         const std::wstring& service);
 
     //

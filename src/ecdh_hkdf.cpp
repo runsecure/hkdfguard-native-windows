@@ -1,10 +1,12 @@
 #include "ecdh_hkdf.h"
 #include "hkdf_errors.h"
 #include "hash_to_curve.h" // PayloadEcdhPoint - H(salt)
+#include "reveal_staging.h" // Staging, StackStaging, HKDFGUARD_REVEAL_PROBE
 #include <windows.h>
 #include <bcrypt.h>
 #include <ncrypt.h>
-#include <cstring> // memcpy
+#include <algorithm> // std::ranges::reverse_copy
+#include <cstring>   // memcpy
 #include <vector>
 
 #ifndef BCRYPT_KDF_RAW_SECRET
@@ -25,6 +27,12 @@
 // HKDF of its own. BCRYPT_KDF_RAW_SECRET returns the shared point's X
 // coordinate little-endian; it is reversed to the conventional big-endian
 // form before HKDF.
+//
+// Every secret along the way - Z both ways round, the HKDF PRK and T(1),
+// and the HMAC hash objects CNG keeps its keyed state in - is placed in the
+// caller's Staging (reveal_staging.h), and the wrapping key is written
+// straight into the caller's output, so a session's reveal keeps all of
+// them in its locked slab.
 
 namespace hkdfguard {
     namespace {
@@ -83,9 +91,12 @@ namespace hkdfguard {
             // Require a P-256 ECDH key (the P-256 magic, not the generic magic
             // another 256-bit curve would export with, and 32-byte
             // coordinates) and enough bytes written (`cb`) for the header plus
-            // X || Y before trusting the layout. kek_store.cpp's VerifyCurve
-            // applies the same rule when the KEK is opened.
-            if (header->dwMagic != BCRYPT_ECDH_PUBLIC_P256_MAGIC || header->cbKey != 32 ||
+            // X || Y before trusting the layout - and `cb` no larger than the
+            // buffer actually is, whatever the provider reports (remediation
+            // ABI-4). kek_store.cpp's VerifyCurve applies the same rule when
+            // the KEK is opened.
+            if (cb > blob.size() || blob.size() < sizeof(BCRYPT_ECCKEY_BLOB) + kPublicPointLen ||
+                header->dwMagic != BCRYPT_ECDH_PUBLIC_P256_MAGIC || header->cbKey != 32 ||
                 cb < sizeof(BCRYPT_ECCKEY_BLOB) + kPublicPointLen) {
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "unexpected ECC public key blob format");
             }
@@ -119,7 +130,8 @@ namespace hkdfguard {
         // dwFlags must be 0: NCryptDeriveKey accepts only
         // KDF_USE_SECRET_AS_HMAC_KEY_FLAG, and fails every KDF with
         // NTE_INVALID_PARAMETER if passed NCRYPT_SILENT_FLAG.
-        void ExtractRawSecretFromNCrypt(NCRYPT_SECRET_HANDLE secret, SecureBuffer<kSharedSecretLen> &out) {
+        void ExtractRawSecretFromNCrypt(NCRYPT_SECRET_HANDLE secret, std::span<uint8_t, kSharedSecretLen> out) {
+            HKDFGUARD_REVEAL_PROBE(out.data(), out.size(), "Z (little-endian)");
             DWORD result_len = 0;
             SECURITY_STATUS status = NCryptDeriveKey(
                 secret, BCRYPT_KDF_RAW_SECRET, nullptr,
@@ -130,8 +142,10 @@ namespace hkdfguard {
         }
 
         // Computes HMAC-SHA512(key, data) -> a 64-byte output. `key`/`key_len` may
-        // be null/0 (HMAC with an empty key).
-        void HmacSha512(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out[64]) {
+        // be null/0 (HMAC with an empty key). CNG's hash object is placed in
+        // `staging` and wiped before this returns.
+        void HmacSha512(Staging &staging, const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len,
+                        std::span<uint8_t, 64> out) {
             // BCRYPT_ALG_HANDLE_HMAC_FLAG makes the SHA-512 provider compute
             // keyed HMAC-SHA512.
             ScopedBCryptAlg alg;
@@ -153,14 +167,15 @@ namespace hkdfguard {
 
             // `key`/`key_len` (CNG's pbSecret/cbSecret) is the HMAC key; a
             // null/0 key gives HMAC with an empty key.
-            std::vector<uint8_t> hash_object(hash_object_len);
+            //
             // CNG keeps the HMAC's state - derived from `key`, which is the ECDH
-            // secret or the PRK - in this buffer. The guard wipes it on every
-            // way out of this function, a failed CNG call's exception included.
-            // Declared after the vector it wipes and before `hash`, so it runs
-            // after BCryptDestroyHash has released the object and before the
-            // vector frees the memory.
-            ScopedSecureZero wipe_hash_object(hash_object.data(), hash_object.size());
+            // secret or the PRK - in the hash object, taken from staging. The
+            // scope wipes it on every way out of this function, a failed CNG
+            // call's exception included. Declared before `hash`, so it runs
+            // after BCryptDestroyHash has released the object.
+            const Staging::Scope hash_object_scope(staging);
+            const std::span<uint8_t> hash_object = staging.Take(hash_object_len);
+            HKDFGUARD_REVEAL_PROBE(hash_object.data(), hash_object.size(), "HMAC-SHA-512 hash object");
             ScopedBCryptHash hash;
             status = BCryptCreateHash(
                 alg.get(), hash.put(), hash_object.data(), hash_object_len,
@@ -175,13 +190,13 @@ namespace hkdfguard {
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "BCryptHashData failed");
             }
 
-            status = BCryptFinishHash(hash.get(), out, 64, 0);
+            status = BCryptFinishHash(hash.get(), out.data(), static_cast<ULONG>(out.size()), 0);
             if (!BCRYPT_SUCCESS(status)) {
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "BCryptFinishHash failed");
             }
             // On return - or on any throw above - `hash` is destroyed, then
-            // `wipe_hash_object` zeroes CNG's scratch buffer, then the vector
-            // and `alg` are released, in reverse order of declaration.
+            // `hash_object_scope` wipes CNG's scratch buffer, then `alg` is
+            // released, in reverse order of declaration.
         }
 
         // HKDF-SHA512 (RFC 5869), specialized for a 32-byte output: since the
@@ -189,22 +204,25 @@ namespace hkdfguard {
         // HKDF-Expand needs exactly one round, T(1) = HMAC-SHA512(PRK, info ||
         // 0x01), truncated to its first 32 bytes. `salt` is HKDF-Extract's
         // salt - here, the payload's salt.
-        void HkdfSha512(const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t ikm_len,
-                        const std::vector<uint8_t> &info, SecureBuffer<32> &okm_out) {
+        void HkdfSha512(Staging &staging, const uint8_t *salt, size_t salt_len, const uint8_t *ikm, size_t ikm_len,
+                        const std::vector<uint8_t> &info, std::span<uint8_t, 32> okm_out) {
             std::vector<uint8_t> t1_input(info.size() + 1);
             memcpy(t1_input.data(), info.data(), info.size());
             t1_input[info.size()] = 0x01;
 
             // `prk` and `t1` (key material derived from the ECDH shared
-            // secret) are scoped to this block so their destructors wipe them
-            // as soon as the output is copied out.
+            // secret) are taken from staging inside this block, whose scope
+            // wipes them as soon as the output is copied out.
             {
+                const Staging::Scope scope(staging);
                 // HKDF-Extract: PRK = HMAC-SHA512(salt, IKM).
-                SecureBuffer<64> prk;
-                HmacSha512(salt, salt_len, ikm, ikm_len, prk.data());
+                const std::span<uint8_t, 64> prk = staging.Take<64>();
+                HKDFGUARD_REVEAL_PROBE(prk.data(), prk.size(), "HKDF PRK");
+                HmacSha512(staging, salt, salt_len, ikm, ikm_len, prk);
                 // HKDF-Expand's one round, truncated to 32 bytes.
-                SecureBuffer<64> t1;
-                HmacSha512(prk.data(), prk.size(), t1_input.data(), t1_input.size(), t1.data());
+                const std::span<uint8_t, 64> t1 = staging.Take<64>();
+                HKDFGUARD_REVEAL_PROBE(t1.data(), t1.size(), "HKDF T(1)");
+                HmacSha512(staging, prk.data(), prk.size(), t1_input.data(), t1_input.size(), t1);
                 memcpy(okm_out.data(), t1.data(), okm_out.size());
             } // prk and t1 wiped here
 
@@ -296,6 +314,18 @@ namespace hkdfguard {
         const std::string &service,
         const std::vector<uint8_t> &authenticated,
         SecureBuffer<32> &wrapping_key_out) {
+        StackStaging<kRevealStagingBytes> staging;
+        DeriveWrappingKey(provider, kek_key, service, authenticated, staging.get(), wrapping_key_out.span());
+    }
+
+    void DeriveWrappingKey(
+        NCRYPT_PROV_HANDLE provider,
+        NCRYPT_KEY_HANDLE kek_key,
+        const std::string &service,
+        const std::vector<uint8_t> &authenticated,
+        Staging &staging,
+        std::span<uint8_t, 32> wrapping_key_out) {
+        HKDFGUARD_REVEAL_PROBE(wrapping_key_out.data(), wrapping_key_out.size(), "K_wrap");
         if (authenticated.size() != kAuthenticatedLen) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "authenticated bytes have the wrong length");
         }
@@ -345,21 +375,26 @@ namespace hkdfguard {
             throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "NCryptSecretAgreement failed");
         }
 
-        // Raw Z, little-endian from CNG, reversed into big-endian X.
-        SecureBuffer<kSharedSecretLen> z_little_endian;
+        // Raw Z, little-endian from CNG, reversed into big-endian X - both
+        // in staging, wiped by `z_scope` on every way out.
+        const Staging::Scope z_scope(staging);
+        const std::span<uint8_t, kSharedSecretLen> z_little_endian = staging.Take<kSharedSecretLen>();
         ExtractRawSecretFromNCrypt(secret.get(), z_little_endian);
         secret.reset(); // release the shared secret as soon as it is extracted
-        SecureBuffer<kSharedSecretLen> z;
-        for (size_t i = 0; i < kSharedSecretLen; ++i) {
-            z.data()[i] = z_little_endian.data()[kSharedSecretLen - 1 - i];
-        }
+        const std::span<uint8_t, kSharedSecretLen> z = staging.Take<kSharedSecretLen>();
+        HKDFGUARD_REVEAL_PROBE(z.data(), z.size(), "Z");
+        std::ranges::reverse_copy(z_little_endian, z.begin());
 
         // HKDF-SHA512(salt = the payload's salt, IKM = Z, info = prefix ||
         // service || authenticated) -> the 32-byte AES-256-GCM wrapping key,
         // written straight into the caller's buffer.
         std::vector<uint8_t> info = BuildHkdfInfo(service, authenticated);
-        HkdfSha512(salt_copy, kSaltLen, z.data(), z.size(), info, wrapping_key_out);
-        // `z` and `z_little_endian` are wiped by their destructors as this
-        // function returns.
+        HkdfSha512(staging, salt_copy, kSaltLen, z.data(), z.size(), info, wrapping_key_out);
     }
 } // namespace hkdfguard
+
+// The marker tests/test_no_seams.ps1 and Build-Dist.ps1 look for.
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+#include "test_seam_marker.h"
+HKDFGUARD_TEST_SEAM_MARKER(ecdh_hkdf)
+#endif

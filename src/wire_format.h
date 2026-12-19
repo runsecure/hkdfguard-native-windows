@@ -6,7 +6,7 @@
 
 namespace hkdfguard {
     // Wrapped payload layout, shared by both versions (all integers
-    // little-endian; total 132 bytes, identical regardless of which KEK
+    // little-endian; total 140 bytes, identical regardless of which KEK
     // provider produced it):
     //
     //   offset  size  field
@@ -15,11 +15,23 @@ namespace hkdfguard {
     //   2       2     Reserved           (must be 0; rejected otherwise)
     //   4       4     KeyId              (little-endian; = 1 for this format version)
     //   8       32    Salt               (random per payload; see below)
-    //   40      12    Nonce              (AES-GCM IV)
-    //   52      32    Ciphertext         (AES-256-GCM ciphertext of the 32-byte DEK)
-    //   84      16    Tag                (AES-GCM authentication tag)
-    //   100     32    KekFingerprint     (version 1: SHA-256 of the KEK's public key, raw X || Y;
+    //   40      8     DekCreatedAt       (u64, seconds since the Unix epoch, UTC: when the
+    //                                     DEK was first wrapped - see below)
+    //   48      12    Nonce              (AES-GCM IV)
+    //   60      32    Ciphertext         (AES-256-GCM ciphertext of the 32-byte DEK)
+    //   92      16    Tag                (AES-GCM authentication tag)
+    //   108     32    KekFingerprint     (version 1: SHA-256 of the KEK's public key, raw X || Y;
     //                                     version 2: a fixed PRF output of the KEK - see kek_v2.h)
+    //
+    // DekCreatedAt (ADR-0005 decision 11; docs/specs/aead-sessions-v1.md
+    // section 17.1) records when the DEK inside was first wrapped. The
+    // library sets it from the wall clock (wall_clock.h) on a first wrap and
+    // copies it unchanged on a re-wrap; no caller ever supplies it. It is in
+    // the header, so it is bound into the wrapping key and authenticated as
+    // AAD: it can't be altered without the KEK. It is only as true as the
+    // host's clock was then - an authenticated claim from the host, not a
+    // trusted timestamp. The field was added in place, before release:
+    // payloads in the earlier 132-byte layout no longer parse.
     //
     // The two versions differ only in how the wrapping key and the
     // fingerprint are derived. Version 2 (the default; see policy.h's
@@ -43,7 +55,7 @@ namespace hkdfguard {
     // inside HKDF's info, after the normalized
     // service name (see ecdh_hkdf.h). So every field is bound into the
     // wrapping key itself, not only checked by the tag. The header is bytes
-    // 0..39 - Version, ProviderType, Reserved, KeyId and Salt - so every
+    // 0..47 - Version, ProviderType, Reserved, KeyId, Salt and DekCreatedAt - so every
     // field a parser reads or routes on is authenticated: a payload whose
     // version, provider type or KeyId was rewritten fails even when the
     // rewritten value would itself parse, so a future format version cannot
@@ -100,26 +112,29 @@ namespace hkdfguard {
     constexpr size_t kTagLen = 16;
     constexpr size_t kFingerprintLen = 32; // SHA-256 output
 
-    // Byte offsets of each field within the 132-byte payload.
+    constexpr size_t kDekCreatedAtLen = 8; // u64 seconds since the Unix epoch
+
+    // Byte offsets of each field within the 140-byte payload.
     constexpr size_t kVersionOffset = 0;
     constexpr size_t kProviderTypeOffset = 1;
     constexpr size_t kReservedOffset = 2;
     constexpr size_t kKeyIdOffset = 4;
     constexpr size_t kSaltOffset = 8;
-    constexpr size_t kNonceOffset = kSaltOffset + kSaltLen; // 40
-    constexpr size_t kCiphertextOffset = kNonceOffset + kNonceLen; // 52
-    constexpr size_t kTagOffset = kCiphertextOffset + kCiphertextLen; // 84
-    constexpr size_t kFingerprintOffset = kTagOffset + kTagLen; // 100
-    constexpr size_t kTotalLen = kFingerprintOffset + kFingerprintLen; // 132
+    constexpr size_t kDekCreatedAtOffset = kSaltOffset + kSaltLen; // 40
+    constexpr size_t kNonceOffset = kDekCreatedAtOffset + kDekCreatedAtLen; // 48
+    constexpr size_t kCiphertextOffset = kNonceOffset + kNonceLen; // 60
+    constexpr size_t kTagOffset = kCiphertextOffset + kCiphertextLen; // 92
+    constexpr size_t kFingerprintOffset = kTagOffset + kTagLen; // 108
+    constexpr size_t kTotalLen = kFingerprintOffset + kFingerprintLen; // 140
 
     // The authenticated header: every byte before the Nonce (Version through
-    // Salt). It is a prefix of the payload, so on unwrap the AAD is built
-    // from the received bytes themselves, never from a re-serialization of
-    // what was parsed out of them.
-    constexpr size_t kHeaderLen = kNonceOffset; // 40
+    // DekCreatedAt). It is a prefix of the payload, so on unwrap the AAD is
+    // built from the received bytes themselves, never from a
+    // re-serialization of what was parsed out of them.
+    constexpr size_t kHeaderLen = kNonceOffset; // 48
 
     // header || KekFingerprint: the AES-GCM AAD, and the tail of HKDF's info.
-    constexpr size_t kAuthenticatedLen = kHeaderLen + kFingerprintLen; // 72
+    constexpr size_t kAuthenticatedLen = kHeaderLen + kFingerprintLen; // 80
 
     // The parsed-out fields of a wrapped payload, returned by
     // ParseWrappedDek. Nothing here is secret (metadata, the salt, and the
@@ -131,6 +146,10 @@ namespace hkdfguard {
         uint8_t version; // kFormatVersion1 or kFormatVersion2
         uint8_t provider_type;
         uint32_t key_id;
+        // When the DEK was first wrapped. Read from the header as received:
+        // trust it only once the payload has authenticated (UnwrapCore's
+        // result), never from a parse alone.
+        uint64_t dek_created_at;
         const uint8_t *header; // kHeaderLen bytes, as received - the AAD's first part
         const uint8_t *salt; // kSaltLen bytes
         const uint8_t *nonce; // kNonceLen bytes
@@ -147,13 +166,14 @@ namespace hkdfguard {
         uint8_t provider_type,
         uint32_t key_id,
         const uint8_t salt[kSaltLen],
+        uint64_t dek_created_at,
         const uint8_t nonce[kNonceLen],
         const uint8_t ciphertext[kCiphertextLen],
         const uint8_t tag[kTagLen],
         const uint8_t fingerprint[kFingerprintLen],
         uint8_t out[kTotalLen]);
 
-    // Writes just the kHeaderLen-byte header (Version through Salt) into
+    // Writes just the kHeaderLen-byte header (Version through DekCreatedAt) into
     // out - exactly the first kHeaderLen bytes SerializeWrappedDek writes,
     // since that function writes its header through this one. Wrap needs the
     // header before the payload exists, to build the AAD it encrypts under.
@@ -162,6 +182,7 @@ namespace hkdfguard {
         uint8_t provider_type,
         uint32_t key_id,
         const uint8_t salt[kSaltLen],
+        uint64_t dek_created_at,
         uint8_t out[kHeaderLen]);
 
     // The payload's authenticated bytes: header || fingerprint

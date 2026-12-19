@@ -2,7 +2,9 @@
 
 #include <windows.h>
 
-#include <algorithm> // std::find
+#include <algorithm> // std::find, std::replace
+#include <cwctype>   // std::towupper
+#include <string_view>
 
 namespace hkdfguard {
 
@@ -538,4 +540,435 @@ namespace hkdfguard {
     }
 #endif
 
+    namespace {
+        constexpr wchar_t kSessionRefreshSecondsValue[] = L"SessionRefreshSeconds";
+        constexpr wchar_t kSessionMaxRefreshFailuresValue[] = L"SessionMaxRefreshFailures";
+        constexpr wchar_t kSessionAllowFailOpenValue[] = L"SessionAllowFailOpen";
+        constexpr wchar_t kSessionIdleSecondsValue[] = L"SessionIdleSeconds";
+        constexpr wchar_t kSessionMaxSessionsValue[] = L"SessionMaxSessions";
+        constexpr wchar_t kSessionRequireLockedMemoryValue[] = L"SessionRequireLockedMemory";
+        constexpr wchar_t kSessionUseVbsEnclaveValue[] = L"SessionUseVbsEnclave";
+        constexpr wchar_t kSessionMaxWrappedSessionsValue[] = L"SessionMaxWrappedSessions";
+        constexpr wchar_t kPayloadEncryptMaxAgeSecondsValue[] = L"PayloadEncryptMaxAgeSeconds";
+        constexpr wchar_t kPayloadMaxAgeSecondsValue[] = L"PayloadMaxAgeSeconds";
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        SRWLOCK g_testSessionPolicyLock = SRWLOCK_INIT;
+        std::optional<SessionPolicy> g_testSessionPolicyOverride;
+        SRWLOCK g_testPayloadAgeLock = SRWLOCK_INIT;
+        std::optional<PayloadAgePolicy> g_testPayloadAgeOverride;
+#endif
+
+        // A missing policy key means "never configured": every value takes
+        // its default. One that exists but can't be opened may hold
+        // anything, so it fails closed.
+        enum class PolicyKeyState { Present, Absent, Unreadable };
+
+        PolicyKeyState ProbePolicyKey() noexcept
+        {
+            HKEY probe = nullptr;
+            const LONG openStatus = OpenPolicyKey(probe);
+            if (openStatus == ERROR_SUCCESS)
+            {
+                RegCloseKey(probe);
+                return PolicyKeyState::Present;
+            }
+            if (openStatus == ERROR_FILE_NOT_FOUND || openStatus == ERROR_PATH_NOT_FOUND)
+            {
+                return PolicyKeyState::Absent;
+            }
+            return PolicyKeyState::Unreadable;
+        }
+    } // namespace
+
+    bool SessionPolicyValid(const SessionPolicy &p) noexcept
+    {
+        return p.refresh_seconds >= 1 && p.refresh_seconds <= 300 &&
+               p.max_refresh_failures <= 100 &&
+               (p.max_refresh_failures != 0 || p.allow_fail_open) &&
+               p.idle_seconds >= 1 && p.idle_seconds <= 86400 &&
+               p.max_sessions >= 1 && p.max_sessions <= kMaxSessionsCeiling &&
+               p.max_wrapped_sessions >= 1 && p.max_wrapped_sessions <= kMaxWrappedSessionsCeiling;
+    }
+
+    std::optional<uint32_t> ParseSessionDword(bool found, bool readable, unsigned long type, unsigned long value,
+                                              uint32_t lo, uint32_t hi, uint32_t default_value) noexcept
+    {
+        if (!found)
+        {
+            return default_value;
+        }
+        // Present: only a whole REG_DWORD in range. Anything else is a
+        // configuration error, never a default (spec section 9: fail closed).
+        if (!readable || type != REG_DWORD || value < lo || value > hi)
+        {
+            return std::nullopt;
+        }
+        return static_cast<uint32_t>(value);
+    }
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    void SetTestSessionPolicyOverride(std::optional<SessionPolicy> policy)
+    {
+        AcquireSRWLockExclusive(&g_testSessionPolicyLock);
+        g_testSessionPolicyOverride = policy;
+        ReleaseSRWLockExclusive(&g_testSessionPolicyLock);
+    }
+#endif
+
+    std::optional<SessionPolicy> LoadSessionPolicy() noexcept
+    {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        {
+            AcquireSRWLockShared(&g_testSessionPolicyLock);
+            const std::optional<SessionPolicy> overridden = g_testSessionPolicyOverride;
+            ReleaseSRWLockShared(&g_testSessionPolicyLock);
+            if (overridden.has_value())
+            {
+                return SessionPolicyValid(*overridden) ? overridden : std::nullopt;
+            }
+        }
+#endif
+        // As LoadEffectivePolicy: a missing policy key means "never
+        // configured", and every value takes its default; a key that exists
+        // but can't be opened may hold anything, so it fails closed.
+        switch (ProbePolicyKey())
+        {
+        case PolicyKeyState::Present:
+            break;
+        case PolicyKeyState::Absent:
+            return SessionPolicy{};
+        case PolicyKeyState::Unreadable:
+        default:
+            return std::nullopt;
+        }
+
+        bool valid = true;
+        auto read = [&valid](const wchar_t *name, uint32_t lo, uint32_t hi, uint32_t default_value) -> uint32_t {
+            const PolicyDword dword = ReadPolicyDword(name);
+            if (!dword.opened())
+            {
+                valid = false; // deleted or locked between the probe and now: unknown, so fail closed
+                return default_value;
+            }
+            const std::optional<uint32_t> parsed = ParseSessionDword(
+                dword.queryStatus != ERROR_FILE_NOT_FOUND, dword.readable(), dword.type, dword.value,
+                lo, hi, default_value);
+            if (!parsed.has_value())
+            {
+                valid = false;
+                return default_value;
+            }
+            return *parsed;
+        };
+
+        const SessionPolicy defaults;
+        SessionPolicy policy;
+        policy.refresh_seconds = read(kSessionRefreshSecondsValue, 1, 300, defaults.refresh_seconds);
+        policy.max_refresh_failures = read(kSessionMaxRefreshFailuresValue, 0, 100, defaults.max_refresh_failures);
+        policy.allow_fail_open = read(kSessionAllowFailOpenValue, 0, 1, defaults.allow_fail_open ? 1 : 0) == 1;
+        policy.idle_seconds = read(kSessionIdleSecondsValue, 1, 86400, defaults.idle_seconds);
+        policy.max_sessions = read(kSessionMaxSessionsValue, 1, kMaxSessionsCeiling, defaults.max_sessions);
+        policy.max_wrapped_sessions =
+            read(kSessionMaxWrappedSessionsValue, 1, kMaxWrappedSessionsCeiling, defaults.max_wrapped_sessions);
+        policy.require_locked_memory =
+            read(kSessionRequireLockedMemoryValue, 0, 1, defaults.require_locked_memory ? 1 : 0) == 1;
+        policy.use_vbs_enclave = read(kSessionUseVbsEnclaveValue, 0, 1, defaults.use_vbs_enclave ? 1 : 0) == 1;
+
+        if (!valid || !SessionPolicyValid(policy))
+        {
+            return std::nullopt;
+        }
+        return policy;
+    }
+
+    bool PayloadAgePolicyValid(const PayloadAgePolicy &p) noexcept
+    {
+        const auto in_range = [](const std::optional<uint32_t> &v) {
+            return !v.has_value() || (*v >= kPayloadAgeMin && *v <= kPayloadAgeMax);
+        };
+        if (!in_range(p.encrypt_max_age_seconds) || !in_range(p.max_age_seconds))
+        {
+            return false;
+        }
+        // The encrypt limit may not exceed the other.
+        return !p.encrypt_max_age_seconds.has_value() || !p.max_age_seconds.has_value() ||
+               *p.encrypt_max_age_seconds <= *p.max_age_seconds;
+    }
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    void SetTestPayloadAgePolicyOverride(std::optional<PayloadAgePolicy> policy)
+    {
+        AcquireSRWLockExclusive(&g_testPayloadAgeLock);
+        g_testPayloadAgeOverride = policy;
+        ReleaseSRWLockExclusive(&g_testPayloadAgeLock);
+    }
+#endif
+
+    std::optional<PayloadAgePolicy> LoadPayloadAgePolicy() noexcept
+    {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        {
+            AcquireSRWLockShared(&g_testPayloadAgeLock);
+            const std::optional<PayloadAgePolicy> overridden = g_testPayloadAgeOverride;
+            ReleaseSRWLockShared(&g_testPayloadAgeLock);
+            if (overridden.has_value())
+            {
+                return PayloadAgePolicyValid(*overridden) ? overridden : std::nullopt;
+            }
+        }
+#endif
+        switch (ProbePolicyKey())
+        {
+        case PolicyKeyState::Present:
+            break;
+        case PolicyKeyState::Absent:
+            return PayloadAgePolicy{};
+        case PolicyKeyState::Unreadable:
+        default:
+            return std::nullopt;
+        }
+
+        bool valid = true;
+        auto read = [&valid](const wchar_t *name) -> std::optional<uint32_t> {
+            const PolicyDword dword = ReadPolicyDword(name);
+            if (!dword.opened())
+            {
+                valid = false;
+                return std::nullopt;
+            }
+            if (dword.queryStatus == ERROR_FILE_NOT_FOUND)
+            {
+                return std::nullopt; // absent: no limit
+            }
+            const std::optional<uint32_t> parsed = ParseSessionDword(
+                true, dword.readable(), dword.type, dword.value, kPayloadAgeMin, kPayloadAgeMax, 0);
+            if (!parsed.has_value())
+            {
+                valid = false;
+            }
+            return parsed;
+        };
+
+        PayloadAgePolicy policy;
+        policy.encrypt_max_age_seconds = read(kPayloadEncryptMaxAgeSecondsValue);
+        policy.max_age_seconds = read(kPayloadMaxAgeSecondsValue);
+        if (!valid || !PayloadAgePolicyValid(policy))
+        {
+            return std::nullopt;
+        }
+        return policy;
+    }
+
+    // MARK: Key file roots
+
+    namespace {
+        constexpr wchar_t kKeyRootPathsValue[] = L"KeyRootPaths";
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        SRWLOCK g_testKeyFileRootsLock = SRWLOCK_INIT;
+        std::optional<std::vector<std::wstring>> g_testKeyFileRootsOverride;
+#endif
+
+        // One REG_MULTI_SZ value's entries, as stored (nothing trimmed or
+        // dropped): Absent if the policy key or the value doesn't exist;
+        // Invalid for a key that exists but can't be opened, a value of
+        // another type, or a read that fails.
+        enum class MultiSzState { Present, Absent, Invalid };
+
+        MultiSzState ReadPolicyMultiSz(const wchar_t *valueName, std::vector<std::wstring> &entries)
+        {
+            entries.clear();
+            HKEY key = nullptr;
+            const LONG openStatus = OpenPolicyKey(key);
+            if (openStatus == ERROR_FILE_NOT_FOUND || openStatus == ERROR_PATH_NOT_FOUND)
+            {
+                return MultiSzState::Absent;
+            }
+            if (openStatus != ERROR_SUCCESS)
+            {
+                return MultiSzState::Invalid;
+            }
+            DWORD type = 0;
+            DWORD size = 0;
+            LONG status = RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &size);
+            if (status == ERROR_FILE_NOT_FOUND)
+            {
+                RegCloseKey(key);
+                return MultiSzState::Absent;
+            }
+            if (status != ERROR_SUCCESS || type != REG_MULTI_SZ)
+            {
+                RegCloseKey(key);
+                return MultiSzState::Invalid;
+            }
+            // Padded as LoadGroupListValue pads, so the walk below always
+            // finds a terminator.
+            std::vector<wchar_t> buffer(size / sizeof(wchar_t) + 2, L'\0');
+            status = RegQueryValueExW(key, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(buffer.data()), &size);
+            RegCloseKey(key);
+            if (status != ERROR_SUCCESS || type != REG_MULTI_SZ)
+            {
+                return MultiSzState::Invalid; // changed between the two reads, or vanished: unknown, so fail closed
+            }
+            const wchar_t *const end = buffer.data() + buffer.size();
+            for (const wchar_t *p = buffer.data(); p != end && *p != L'\0';)
+            {
+                const wchar_t *const nul = std::find(p, end, L'\0');
+                entries.emplace_back(p, nul);
+                if (nul == end)
+                {
+                    break;
+                }
+                p = nul + 1;
+            }
+            return MultiSzState::Present;
+        }
+
+        // One root, normalized, or empty if it can't be one (see
+        // ParseKeyFileRoots in policy.h).
+        std::optional<std::wstring> NormalizeKeyFileRoot(const std::wstring &raw)
+        {
+            std::wstring root = TrimW(raw);
+            std::replace(root.begin(), root.end(), L'/', L'\\');
+            while (root.size() > 3 && root.back() == L'\\')
+            {
+                root.pop_back();
+            }
+            // "X:\" and at least one folder: absolute, local by form (no
+            // UNC, "\\?\" or device path), and not a whole drive.
+            const bool letter = root.size() >= 4 && ((root[0] >= L'A' && root[0] <= L'Z') || (root[0] >= L'a' && root[0] <= L'z'));
+            if (!letter || root[1] != L':' || root[2] != L'\\' || root.size() > 32767)
+            {
+                return std::nullopt;
+            }
+            size_t start = 3;
+            while (start <= root.size())
+            {
+                size_t sep = root.find(L'\\', start);
+                if (sep == std::wstring::npos)
+                {
+                    sep = root.size();
+                }
+                const std::wstring_view component(root.data() + start, sep - start);
+                if (component.empty() || component == L"." || component == L"..")
+                {
+                    return std::nullopt;
+                }
+                for (const wchar_t c : component)
+                {
+                    if (c < 0x20 || std::wstring_view(L"<>:\"|?*").find(c) != std::wstring_view::npos)
+                    {
+                        return std::nullopt;
+                    }
+                }
+                start = sep + 1;
+            }
+            root[0] = static_cast<wchar_t>(std::towupper(root[0]));
+            return root;
+        }
+    } // namespace
+
+    std::vector<std::wstring> DefaultKeyFileRoots()
+    {
+        // The system drive from the Windows folder's own path, which this
+        // process's environment can't redirect.
+        wchar_t windows[MAX_PATH] = {};
+        const UINT len = GetSystemWindowsDirectoryW(windows, MAX_PATH);
+        std::wstring drive = L"C:\\";
+        if (len >= 3 && len < MAX_PATH && windows[1] == L':' && windows[2] == L'\\')
+        {
+            drive.assign(windows, 3);
+            drive[0] = static_cast<wchar_t>(std::towupper(drive[0]));
+        }
+        return {drive + L"HkdfGuardKeys"};
+    }
+
+    std::optional<std::vector<std::wstring>> ParseKeyFileRoots(const std::vector<std::wstring> &entries)
+    {
+        std::vector<std::wstring> roots;
+        for (const std::wstring &entry : entries)
+        {
+            if (TrimW(entry).empty())
+            {
+                continue; // nothing at all, as in the group lists
+            }
+            std::optional<std::wstring> root = NormalizeKeyFileRoot(entry);
+            if (!root.has_value())
+            {
+                return std::nullopt;
+            }
+            for (const std::wstring &seen : roots)
+            {
+                if (CompareStringOrdinal(seen.c_str(), -1, root->c_str(), -1, TRUE) == CSTR_EQUAL)
+                {
+                    return std::nullopt;
+                }
+            }
+            roots.push_back(std::move(*root));
+        }
+        if (roots.empty() || roots.size() > kMaxKeyFileRoots)
+        {
+            return std::nullopt;
+        }
+        return roots;
+    }
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    void SetTestKeyFileRootsOverride(std::optional<std::vector<std::wstring>> roots)
+    {
+        AcquireSRWLockExclusive(&g_testKeyFileRootsLock);
+        g_testKeyFileRootsOverride = std::move(roots);
+        ReleaseSRWLockExclusive(&g_testKeyFileRootsLock);
+    }
+#endif
+
+    std::optional<std::vector<std::wstring>> LoadKeyFileRootsPolicy() noexcept
+    {
+        try
+        {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+            {
+                AcquireSRWLockShared(&g_testKeyFileRootsLock);
+                std::optional<std::vector<std::wstring>> overridden;
+                try
+                {
+                    overridden = g_testKeyFileRootsOverride;
+                }
+                catch (...)
+                {
+                    ReleaseSRWLockShared(&g_testKeyFileRootsLock);
+                    throw;
+                }
+                ReleaseSRWLockShared(&g_testKeyFileRootsLock);
+                if (overridden.has_value())
+                {
+                    return overridden;
+                }
+            }
+#endif
+            std::vector<std::wstring> entries;
+            switch (ReadPolicyMultiSz(kKeyRootPathsValue, entries))
+            {
+            case MultiSzState::Absent:
+                return DefaultKeyFileRoots();
+            case MultiSzState::Present:
+                return ParseKeyFileRoots(entries);
+            case MultiSzState::Invalid:
+            default:
+                return std::nullopt;
+            }
+        }
+        catch (...)
+        {
+            return std::nullopt; // out of memory: unknown, so fail closed
+        }
+    }
+
 } // namespace hkdfguard
+
+// The marker tests/test_no_seams.ps1 and Build-Dist.ps1 look for.
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+#include "test_seam_marker.h"
+HKDFGUARD_TEST_SEAM_MARKER(policy)
+#endif
