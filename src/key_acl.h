@@ -101,10 +101,37 @@ namespace hkdfguard {
     void VerifyExistingKekDacl(
         PACL acl);
 
-    // VerifyKeyAcl's checks on a DACL already in hand, fuzzed alongside
-    // VerifyExistingKekDacl. A NULL `acl` fails too. Throws
-    // HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR) when a principal is
-    // missing, as VerifyKeyAcl does.
+    // The principals ApplyKeyAcl grants, as SIDs: full control (SYSTEM,
+    // Administrators, HkdfGuardAdmins if present) and key use
+    // (HkdfGuardUsers and HkdfGuardDeployers if present, then each of
+    // `additionalGroups`, vetted as ValidateKeyUseGroups vets them). Throws
+    // as ApplyKeyAcl does for a bad entry.
+    struct KekPrincipals {
+        std::vector<std::vector<BYTE>> fullControl;
+        std::vector<std::vector<BYTE>> keyUse;
+    };
+    KekPrincipals ExpectedKekPrincipals(
+        const std::vector<std::wstring> &additionalGroups);
+
+    // What the providers store for the rights ApplyKeyAcl grants a key-use
+    // principal (GENERIC_READ): the Software KSP keeps the generic bit and
+    // adds the mapped rights (0x80120089), the Platform Crypto Provider
+    // stores the mapped rights only (0x120089, "FR"). Seen on both,
+    // remediation KEK-7. A key-use ACE may hold these bits and no others.
+    inline constexpr ACCESS_MASK kKekUseStoredAccess =
+        GENERIC_READ | READ_CONTROL | SYNCHRONIZE | 0x0001 /* read data */ | 0x0008 /* read EA */ |
+        0x0080 /* read attributes */;
+
+    // VerifyKeyAcl's checks on a freshly created key's DACL, fuzzed alongside
+    // VerifyExistingKekDacl: exactly the ACL ApplyKeyAcl wrote, as the
+    // provider stored it (remediation KEK-7). Every principal
+    // ExpectedKekPrincipals names is present, and the DACL holds nothing
+    // else: only plain allow ACEs, with no inheritance flags, each naming
+    // one of those principals, and a key-use principal's granting no more
+    // than kKekUseStoredAccess. Whether the DACL is marked protected is not
+    // checked: a key's descriptor inherits from nothing, and the Software
+    // KSP doesn't keep the bit. A NULL `acl` fails too. Throws
+    // HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR), as VerifyKeyAcl does.
     void VerifyKekDaclGrants(
         PACL acl,
         const std::vector<std::wstring> &additionalGroups);

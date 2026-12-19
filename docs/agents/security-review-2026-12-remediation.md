@@ -271,8 +271,9 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
   - Still to do: the VM repro, as SYSTEM through an MSI repair, to decide whether to
     downgrade. The durable fix stays planned either way: the `(OI)(CI)M` on the
     `state` object itself is still wrong, and so is INST-3.
-- **Status (2026-12-19):** durable fix applied; awaiting the elevated run, `Build-Msi.ps1`
-  and the VM repro.
+- **Status (2026-12-19):** durable fix applied. The owner reported the elevated
+  `delivery` and `cli_delivery` runs and `Build-Msi.ps1` (which pins the new command)
+  as completed.
   - The custom action now runs `"[#HkdfGuardCliFile]" setup-delivery-dirs`, a new
     subcommand of the installed `hkdfguard.exe` (`src/delivery_setup.h/.cpp`).
     - It takes no arguments. The directory comes from `DeliveryKeyDir`, else the Program
@@ -931,6 +932,14 @@ change how the session cache key is built, so do them together.
     application account. `test_roles.ps1` prints the statuses and checks that the read
     succeeds or is refused as access-denied (`NTE_PERM` or `ERROR_ACCESS_DENIED`). The
     existing checks that the application still unwraps cover the regression.
+- **Status (2026-12-19):** done, confirmed. In an elevated `roles` run under the
+  production model, the application account read the KEK's DACL with
+  `tpm=0x00000000/0x00000000`: the key opened, and the DACL read succeeded.
+  - So the every-use ACL check runs for an application account, and the
+    `KEK_ACCESS_DENIED` skip is not reached in practice.
+  - The software provider showed `0x80090016` (no such key) only because that
+    service's KEK was on the TPM.
+  - `roles` and `v2_kek` passed.
 
 ### KEK info items (reported)
 
@@ -947,6 +956,35 @@ change how the session cache key is built, so do them together.
     `VerifyExistingKekDacl`, reported as `PROVIDER_ERROR` so it never falls back.
     Exact masks and `SE_DACL_PROTECTED` wait for the dump: `test_v2_kek` now prints each
     provider's DACL as created.
+  - **KEK-7, 2026-12-19:** done.
+    - The dump, from an elevated `v2_kek` run, with groups `-1003` and `-1004` being
+      HkdfGuardUsers and HkdfGuardDeployers:
+      - PCP: `D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;...-1003)(A;;FR;;;...-1004)`.
+      - Software KSP: `D:(A;;0xd01f01ff;;;SY)(A;;0xd01f01ff;;;BA)(A;;0x80120089;;;...-1003)(A;;0x80120089;;;...-1004)`.
+      - Neither provider adds an entry. The PCP maps `GENERIC_ALL`/`GENERIC_READ` to
+        `FA`/`FR` and marks the DACL protected; the KSP keeps the generic bits and does
+        not mark it.
+    - `VerifyKekDaclGrants`, which only checks a fresh key, now requires exactly that
+      shape:
+      - every expected principal is present;
+      - only `ACCESS_ALLOWED_ACE` entries, with no flags;
+      - every SID is a full-control or key-use principal;
+      - a key-use entry holds no bit outside `kKekUseStoredAccess` (`0x80120089`).
+      - The principals come from the new `ExpectedKekPrincipals`, which
+        `BuildSecurityDescriptor` now uses too, so the two can't drift.
+    - `SE_DACL_PROTECTED` is not required and not set. A key's descriptor inherits from
+      nothing, and the KSP drops the bit. Setting it would need another elevated run to
+      see what the KSP does with it, for no gain.
+    - Test: `test_roundtrip` section 0d builds both stored forms from
+      `ExpectedKekPrincipals` and checks they are accepted. It also checks these are
+      refused:
+      - an extra principal (fails before the fix);
+      - a deny entry;
+      - an inheritable entry;
+      - a missing Administrators entry;
+      - a key-use entry with `GENERIC_WRITE` or a specific write right (fails before
+        the fix).
+      It runs unelevated. `fuzz_kek_dacl` builds.
   - **KEK-8:** done (owner decision); the elevated `roundtrip` and `v2_kek` runs pass.
     - `src/tpm_status.h` holds the allow-list: `NTE_NOT_SUPPORTED`, `NTE_BAD_ALGID`,
       `NTE_DEVICE_NOT_FOUND`, `TBS_E_TPM_NOT_FOUND`, `TBS_E_SERVICE_DISABLED`,

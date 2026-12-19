@@ -480,56 +480,14 @@ namespace hkdfguard {
         std::vector<BYTE> BuildSecurityDescriptor(
             const std::vector<std::wstring> &additionalGroups) {
             std::vector<EXPLICIT_ACCESSW> entries;
-
-            auto systemSid =
-                    CreateWellKnownSidBuffer(
-                        WinLocalSystemSid);
-
-            AddFullControlAce(
-                entries,
-                systemSid);
-
-            auto adminSid =
-                    CreateWellKnownSidBuffer(
-                        WinBuiltinAdministratorsSid);
-
-            AddFullControlAce(
-                entries,
-                adminSid);
-
-            std::vector<SidBuffer> optionalSids;
-
-            if (auto group =
-                    TryResolveAccountSid(
-                        kHkdfGuardAdminsGroup)) {
-                optionalSids.push_back(
-                    std::move(*group));
-
-                AddFullControlAce(
-                    entries,
-                    optionalSids.back());
+            // The same principals VerifyKekDaclGrants requires, so the two
+            // can't drift apart.
+            KekPrincipals principals = ExpectedKekPrincipals(additionalGroups);
+            for (SidBuffer &sid: principals.fullControl) {
+                AddFullControlAce(entries, sid);
             }
-
-            for (const wchar_t *keyUseGroup: {kHkdfGuardUsersGroup, kHkdfGuardDeployersGroup}) {
-                if (auto group =
-                        TryResolveAccountSid(
-                            keyUseGroup)) {
-                    optionalSids.push_back(
-                        std::move(*group));
-
-                    AddKeyUseAce(
-                        entries,
-                        optionalSids.back());
-                }
-            }
-
-            for (const auto &name: additionalGroups) {
-                optionalSids.push_back(
-                    ResolveKeyUseGroupSid(name));
-
-                AddKeyUseAce(
-                    entries,
-                    optionalSids.back());
+            for (SidBuffer &sid: principals.keyUse) {
+                AddKeyUseAce(entries, sid);
             }
 
             PACL acl = nullptr;
@@ -820,6 +778,26 @@ namespace hkdfguard {
         }
     }
 
+    KekPrincipals ExpectedKekPrincipals(
+        const std::vector<std::wstring> &additionalGroups) {
+        KekPrincipals principals;
+        principals.fullControl.push_back(CreateWellKnownSidBuffer(WinLocalSystemSid));
+        principals.fullControl.push_back(CreateWellKnownSidBuffer(WinBuiltinAdministratorsSid));
+        // Optional groups: only if they resolve.
+        if (auto sid = TryResolveAccountSid(kHkdfGuardAdminsGroup)) {
+            principals.fullControl.push_back(std::move(*sid));
+        }
+        for (const wchar_t *keyUseGroup: {kHkdfGuardUsersGroup, kHkdfGuardDeployersGroup}) {
+            if (auto sid = TryResolveAccountSid(keyUseGroup)) {
+                principals.keyUse.push_back(std::move(*sid));
+            }
+        }
+        for (const auto &group: additionalGroups) {
+            principals.keyUse.push_back(ResolveKeyUseGroupSid(group));
+        }
+        return principals;
+    }
+
     void VerifyKekDaclGrants(
         PACL acl,
         const std::vector<std::wstring> &additionalGroups) {
@@ -829,39 +807,63 @@ namespace hkdfguard {
                 "key ACL missing or NULL");
         }
 
-        VerifyPrincipalPresent(
-            acl,
-            CreateWellKnownSidBuffer(
-                WinLocalSystemSid));
-
-        VerifyPrincipalPresent(
-            acl,
-            CreateWellKnownSidBuffer(
-                WinBuiltinAdministratorsSid));
-
-        // Optional groups: checked only if they resolve.
-        if (auto sid =
-                TryResolveAccountSid(
-                    kHkdfGuardAdminsGroup)) {
-            VerifyPrincipalPresent(
-                acl,
-                *sid);
-        }
-
-        for (const wchar_t *keyUseGroup: {kHkdfGuardUsersGroup, kHkdfGuardDeployersGroup}) {
-            if (auto sid =
-                    TryResolveAccountSid(
-                        keyUseGroup)) {
-                VerifyPrincipalPresent(
-                    acl,
-                    *sid);
+        const KekPrincipals expected = ExpectedKekPrincipals(additionalGroups);
+        for (const auto *list: {&expected.fullControl, &expected.keyUse}) {
+            for (const SidBuffer &sid: *list) {
+                VerifyPrincipalPresent(acl, sid);
             }
         }
 
-        for (const auto &group: additionalGroups) {
-            VerifyPrincipalPresent(
-                acl,
-                ResolveKeyUseGroupSid(group));
+        const auto contains = [](const std::vector<SidBuffer> &list, PSID sid) {
+            for (const SidBuffer &entry: list) {
+                if (EqualSid(const_cast<BYTE *>(entry.data()), sid)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // Nothing else: the DACL a fresh key carries is exactly the one
+        // ApplyKeyAcl wrote (remediation KEK-7). Neither provider adds an
+        // entry of its own.
+        for (DWORD i = 0; i < acl->AceCount; ++i) {
+            void *ace = nullptr;
+            if (!GetAce(acl, i, &ace)) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL contains an unreadable entry");
+            }
+            const auto *header = static_cast<const ACE_HEADER *>(ace);
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL contains an entry other than a plain allow entry");
+            }
+            if (header->AceFlags != 0) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL contains an inherited or inheritable entry");
+            }
+            auto *allowed = static_cast<ACCESS_ALLOWED_ACE *>(ace);
+            const PSID sid = &allowed->SidStart;
+            if (!IsValidSid(sid)) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL contains an entry with an invalid SID");
+            }
+            if (contains(expected.fullControl, sid)) {
+                continue;
+            }
+            if (!contains(expected.keyUse, sid)) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL grants access to a principal the policy doesn't name");
+            }
+            if ((allowed->Mask & ~kKekUseStoredAccess) != 0) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL grants a key-use group more than read access");
+            }
         }
     }
 

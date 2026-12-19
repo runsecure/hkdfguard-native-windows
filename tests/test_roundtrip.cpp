@@ -1372,6 +1372,75 @@ int RunTests() {
               "IsOverBroadSid: Domain Admins, an ordinary group and S-1-18-3 are not over-broad");
     }
 
+    // A new KEK's DACL must be exactly what ApplyKeyAcl wrote, as the
+    // provider stores it (remediation KEK-7). The two stored forms are the
+    // ones test_v2_kek printed for a freshly created key: the Platform
+    // Crypto Provider's ("D:PAI", FA and FR) and the Software KSP's ("D:",
+    // the generic bits kept). Anything more is refused.
+    {
+        const hkdfguard::KekPrincipals principals = hkdfguard::ExpectedKekPrincipals({});
+        const auto sid_text = [](const std::vector<BYTE> &sid) {
+            wchar_t *text = nullptr;
+            std::wstring out;
+            if (ConvertSidToStringSidW(const_cast<BYTE *>(sid.data()), &text)) {
+                out = text;
+                LocalFree(text);
+            }
+            return out;
+        };
+        const auto dacl_text = [&](const wchar_t *prefix, const wchar_t *full_mask, const wchar_t *use_mask,
+                                   const wchar_t *full_flags = L"") {
+            std::wstring sddl = prefix;
+            for (const auto &sid : principals.fullControl) {
+                sddl += std::wstring(L"(A;") + full_flags + L";" + full_mask + L";;;" + sid_text(sid) + L")";
+            }
+            for (const auto &sid : principals.keyUse) {
+                sddl += std::wstring(L"(A;;") + use_mask + L";;;" + sid_text(sid) + L")";
+            }
+            return sddl;
+        };
+        // HKDFGUARD_OK if VerifyKekDaclGrants accepts the DACL in `sddl`,
+        // else the code it threw; 1 if the SDDL itself is bad.
+        const auto verdict = [](const std::wstring &sddl) {
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+                return 1;
+            }
+            BOOL present = FALSE;
+            BOOL defaulted = FALSE;
+            PACL dacl = nullptr;
+            GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+            int code = HKDFGUARD_OK;
+            try {
+                hkdfguard::VerifyKekDaclGrants(dacl, {});
+            } catch (const hkdfguard::HkdfGuardError &e) {
+                code = e.code();
+            }
+            LocalFree(sd);
+            return code;
+        };
+        const std::wstring pcp = dacl_text(L"D:PAI", L"FA", L"FR");
+        const std::wstring ksp = dacl_text(L"D:", L"0xd01f01ff", L"0x80120089");
+        Check(verdict(pcp) == HKDFGUARD_OK, "new KEK DACL: the Platform Crypto Provider's stored form is accepted");
+        Check(verdict(ksp) == HKDFGUARD_OK, "new KEK DACL: the Software KSP's stored form is accepted");
+        Check(verdict(ksp + L"(A;;0x80120089;;;S-1-5-21-1-2-3-1001)") == HKDFGUARD_ERR_PROVIDER_ERROR,
+              "new KEK DACL: read access for a group the policy doesn't name is refused");
+        Check(verdict(ksp + L"(D;;FA;;;S-1-5-21-1-2-3-1001)") == HKDFGUARD_ERR_PROVIDER_ERROR,
+              "new KEK DACL: a deny entry is refused (a fresh key has none)");
+        Check(verdict(dacl_text(L"D:", L"FA", L"FR", L"OICI")) == HKDFGUARD_ERR_PROVIDER_ERROR,
+              "new KEK DACL: an inheritable entry is refused");
+        Check(verdict(L"D:(A;;FA;;;SY)") == HKDFGUARD_ERR_PROVIDER_ERROR,
+              "new KEK DACL: Administrators missing is refused");
+        if (!principals.keyUse.empty()) {
+            Check(verdict(dacl_text(L"D:", L"FA", L"0xc0120089")) == HKDFGUARD_ERR_PROVIDER_ERROR,
+                  "new KEK DACL: a key-use group with write access is refused");
+            Check(verdict(dacl_text(L"D:", L"FA", L"0x120189")) == HKDFGUARD_ERR_PROVIDER_ERROR,
+                  "new KEK DACL: a key-use group with a specific write right is refused");
+        } else {
+            Skip("new KEK DACL: key-use masks (neither HkdfGuardUsers nor HkdfGuardDeployers exists here)");
+        }
+    }
+
     // The local SAM's "None" group (S-1-5-21-<machine>-513, "Domain Users"
     // on a domain): the primary group of every local account, so every local
     // user. It has no fixed SID and resolves as a real SidTypeGroup in this
