@@ -476,12 +476,11 @@ Expect $cabOk "installs exactly the staged binaries, byte for byte"
 
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer) | Out-Null
-$db = $null
-$installer = $null
-# The views and records Get-Rows made each hold the database open until their
-# own COM wrappers are finalized, and while they do, signtool can't write the
-# MSI ("The file is being used by another process"). Collect them now, so the
-# MSI is closed before step 5 signs it in this same process.
+# Every View and Record that Get-Rows made is a COM object of its own, and
+# each one keeps the database - and the MSI file - open until .NET collects
+# it. Collect them now: otherwise signtool, run next, can find the MSI still
+# open ("The file is being used by another process").
+$db = $null; $installer = $null
 [GC]::Collect()
 [GC]::WaitForPendingFinalizers()
 [GC]::Collect()
