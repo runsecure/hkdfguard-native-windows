@@ -476,6 +476,15 @@ Expect $cabOk "installs exactly the staged binaries, byte for byte"
 
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer) | Out-Null
+$db = $null
+$installer = $null
+# The views and records Get-Rows made each hold the database open until their
+# own COM wrappers are finalized, and while they do, signtool can't write the
+# MSI ("The file is being used by another process"). Collect them now, so the
+# MSI is closed before step 5 signs it in this same process.
+[GC]::Collect()
+[GC]::WaitForPendingFinalizers()
+[GC]::Collect()
 
 if ($failures -gt 0) {
     Write-Host "$failures MSI content check(s) failed$(if ($Sign) { '; the MSI was not signed' })." -ForegroundColor Red
