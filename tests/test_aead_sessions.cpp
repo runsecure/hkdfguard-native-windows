@@ -1351,6 +1351,71 @@ void IdentityChecks(const Fixture& f) {
         RunAs(restricted, [&] { restricted_rc = EncryptVia(false, kService, path, 1, {}, pt).rc; });
         Check(restricted_rc == HKDFGUARD_OK, "identity: with access back, its next refresh resumes it");
 
+        // Warm cache, another restricting list: a token restricted by a
+        // different SID - one the key file denies - has the same user,
+        // logon session, integrity level and restricted flag as the first,
+        // but must not use its session. It opens its own, which fails, and
+        // the first token's session carries on.
+        PSID marker_other = nullptr;
+        ConvertStringSidToSidW(L"S-1-5-21-1-2-3-4243", &marker_other);
+        HANDLE restricted_other = marker_other != nullptr ? MakeRestrictedToken(marker_other) : nullptr;
+        Check(restricted_other != nullptr, "identity: test setup: a token restricted by another SID");
+        if (restricted_other != nullptr) {
+            Check(SetProtectedDacl(file, L"D:(D;;FA;;;S-1-5-21-1-2-3-4243)" + allow),
+                  "identity: test setup: deny the other restricted identity the key file");
+            const size_t sessions = OpenSessions();
+            const uint64_t reads_before = aead::TestKeyFileReads();
+            int other_rc = 0;
+            const bool ran_other =
+                RunAs(restricted_other, [&] { other_rc = EncryptVia(false, kService, path, 1, {}, pt).rc; });
+            RunAs(restricted, [&] { restricted_rc = EncryptVia(false, kService, path, 1, {}, pt).rc; });
+            Check(ran_other && other_rc != HKDFGUARD_OK && aead::TestKeyFileReads() == reads_before + 1 &&
+                      OpenSessions() == sessions && restricted_rc == HKDFGUARD_OK,
+                  "identity: warm cache - a token restricted by other SIDs never uses another restricted token's "
+                  "session; its own open is refused" + Code(other_rc) + Code(restricted_rc));
+            Check(SetProtectedDacl(file, L"D:" + allow), "identity: test setup: restore the key file's access");
+            CloseHandle(restricted_other);
+        }
+        if (marker_other != nullptr) {
+            LocalFree(marker_other);
+        }
+
+        // Warm cache, identification level: the process token's session is
+        // open for `path`; an identification-level copy of that token must
+        // not use it, but fail its own open (spec 5.2 step 3.8).
+        {
+            HANDLE process = nullptr;
+            HANDLE identification = nullptr;
+            const bool made =
+                OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &process) &&
+                DuplicateTokenEx(process, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityIdentification,
+                                 TokenImpersonation, &identification) != FALSE;
+            if (process != nullptr) {
+                CloseHandle(process);
+            }
+            Check(made, "identity: test setup: an identification-level copy of the process token");
+            if (made) {
+                const int warm_rc = EncryptVia(false, kService, path, 1, {}, pt).rc;
+                const size_t sessions = OpenSessions();
+                int ident_rc = 0;
+                bool set = false;
+                std::thread worker([&] {
+                    set = SetThreadToken(nullptr, identification) != FALSE;
+                    if (set) {
+                        ident_rc = EncryptVia(false, kService, path, 1, {}, pt).rc;
+                        RevertToSelf();
+                    }
+                });
+                worker.join();
+                CloseHandle(identification);
+                Check(warm_rc == HKDFGUARD_OK && set && ident_rc == HKDFGUARD_ERR_KEK_ACCESS_DENIED &&
+                          OpenSessions() == sessions,
+                      "identity: warm cache - an identification-level copy of the process token never uses its "
+                      "session: KEK_ACCESS_DENIED, nothing cached" + Code(warm_rc) + Code(ident_rc));
+            }
+        }
+        TakeEvents(); // the two refused opens' 2000s: not this section's subject
+
         // Every refresh worker reverted before going back to the pool.
         PoolProbe probe;
         constexpr int kItems = 64;

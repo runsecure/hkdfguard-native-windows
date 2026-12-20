@@ -338,10 +338,17 @@ In order:
    1. A temporary file is created with `FILE_CREATE` beside the original.
    2. It is given the new file's security descriptor, then the payload is written and
       flushed.
-   3. The original is opened again and refused if its bytes changed since they were read.
-   4. The temporary file is renamed over the original through the folder's handle
+   3. The key folder's writer lock is taken: an exclusive `LockFileEx` on `.hkdfguard.lock`
+      in the folder, opened through the folder's handle and created on first use with a
+      protected DACL (SYSTEM, Administrators, the account, and read for each deployer group
+      under the production model). `wrap --force` holds the same lock from before it opens
+      the file it replaces until its rename, so no writer can install a file between the
+      comparison of 4 and the rename of 5, only for this rename to overwrite it. Waited for up to 30 seconds; a timeout
+      is exit 1, file untouched. The lock file stays in the folder.
+   4. The original is opened again and refused if its bytes changed since they were read.
+   5. The temporary file is renamed over the original through the folder's handle
       (`NtSetInformationFile`, `FileRenameInformation` with `RootDirectory`).
-   5. Any failure deletes the temporary file and leaves the original unchanged.
+   6. Any failure deletes the temporary file and leaves the original unchanged.
 7. **Events** (spec §17.6 step 7): 1016, naming the key file, only once the rename has
    succeeded. Any failure after step 5 writes 2005 (`HKDFGUARD_ERR_FILE_IO`) naming the
    key file instead, so no 1016 names a payload that exists nowhere.

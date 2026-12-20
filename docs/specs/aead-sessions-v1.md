@@ -402,7 +402,7 @@ and is not stored in protected memory.
 |---|---|---|
 | Linux | `(euid, egid, supplementary groups)`, the groups sorted, from `geteuid`, `getegid`, `getgroups` | Per-thread credential changes made with raw system calls (`setfsuid`, a per-thread `setresuid`) are not supported with encrypt and decrypt; the README says so. |
 | macOS | `(euid, egid)` | The keychain's access control follows the process's code identity, not the uid; the agent confirms that nothing else applies. |
-| Windows | The thread's effective token (the impersonation token if there is one, else the process token): its logon session (`TOKEN_STATISTICS.AuthenticationId`), user SID, integrity level, and whether it is restricted (`IsTokenRestricted`) or an AppContainer token (`TokenIsAppContainer`) | So a service impersonating its clients holds one session per client. Two tokens that differ only in ways this tuple can't see share a session; the agent confirms that each element above changes for the token variants the README names (elevated and filtered admin tokens, restricted tokens, AppContainers, other users). |
+| Windows | The thread's effective token (the impersonation token if there is one, else the process token): its logon session (`TOKEN_STATISTICS.AuthenticationId`), user SID, integrity level, whether it is restricted (`IsTokenRestricted`) or an AppContainer token (`TokenIsAppContainer`), whether it can act as its user (a primary token, or an impersonation token at `SecurityImpersonation` or above), and a SHA-256 digest of its access-relevant state: its groups with their attributes (enabled, deny-only), its restricting SIDs, its enabled privileges, and its AppContainer SID and capabilities | So a service impersonating its clients holds one session per client, not one per token object: two tokens of one client with the same groups, restrictions and privileges share it. Two restricted tokens with different restricting SIDs, a token with a group disabled, and an identification-level token are each their own identity, so none can reach a session another opened, and each runs every check itself. The agent confirms that each element above changes for the token variants the README names (elevated and filtered admin tokens, restricted tokens, AppContainers, identification-level tokens, other users). |
 
 A call whose identity can't be read (Windows: `OpenThreadToken` fails with anything but
 `ERROR_NO_TOKEN`) returns `INTERNAL_ERROR` and opens nothing.
@@ -983,7 +983,11 @@ Load `docs/specs/aead-sessions-v1-vectors.json`. Its DEK is `00 01 … 1f`.
     refresh for the impersonated session runs as it: removing that account's KEK access
     (test policy override) suspends its session but not the process token's.
   - Windows: an identification-level impersonation token makes the open fail with
-    `KEK_ACCESS_DENIED` and caches nothing.
+    `KEK_ACCESS_DENIED` and caches nothing - also when an impersonation-level token of the
+    same user and logon session already has a session for the triple (warm cache).
+  - Windows: with a session open for a token restricted by one list of SIDs, a token
+    restricted by another list (one the key file denies) opens its own session, which is
+    refused, and never uses the first.
   - Windows: every refresh worker has reverted to the process token when it returns to
     the pool (check the thread token in a pool callback queued afterwards).
 - **Unloading (§5.10).**

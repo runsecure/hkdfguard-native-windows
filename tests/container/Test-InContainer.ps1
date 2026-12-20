@@ -25,7 +25,8 @@
 
 .PARAMETER Payload
     Read-only folder holding the MSI, test_roundtrip.exe, test_aead.exe,
-    test_aead_sessions.exe, aead_unload_probe.exe and test_cli.ps1.
+    test_aead_sessions.exe, aead_unload_probe.exe, test_cli.ps1 and the
+    KeyRootPaths.ps1 it dot-sources.
 
 .PARAMETER Out
     Writable folder for logs (install/uninstall logs, test output).

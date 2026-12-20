@@ -1071,6 +1071,48 @@ try {
                    [Convert]::ToBase64String($after) -eq [Convert]::ToBase64String($before)) "wrap --force that can't replace the key file leaves the old one whole and says so"
             Check ((& $stagedLeft).Count -eq 0) "wrap --force leaves no staged file behind, whether it replaced the key file or not"
 
+            # ---- 13a'. --force and rewrap take the key folder's writer ----
+            #            lock, so neither replaces a file the other installed
+            #            after it looked (rewrap's compare-then-rename).
+            $lockPath = Join-Path $happyDir ".hkdfguard.lock"
+            $lockItem = Get-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+            Check ($lockItem -and -not $lockItem.PSIsContainer -and $lockItem.Length -eq 0) "wrap --force keeps the key folder's writer lock, .hkdfguard.lock, an empty regular file"
+            if ($lockItem) {
+                $lockSddl = (Get-Acl -LiteralPath $lockPath).Sddl
+                Check (($lockSddl -match "D:P") -and ($lockSddl -notmatch ";;;(WD|AU|BU|IU)\)")) "the writer lock's DACL is protected and grants no broad group (got $lockSddl)"
+                $held = [IO.File]::Open($lockPath, 'Open', 'Read', 'ReadWrite, Delete')
+                $proc = $null
+                try {
+                    $held.Lock(0, 1)
+                    $before = [IO.File]::ReadAllBytes($happyKeyFile)
+                    $b = New-Object byte[] 32
+                    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+                    $psi = New-Object System.Diagnostics.ProcessStartInfo
+                    $psi.FileName = $CliExePath
+                    $psi.Arguments = (@("wrap", "--key-file-path", $happyKeyFile, "--service-name", $serviceName,
+                        "--dek-stdin", "--group", $narrowGroup, "--force") | ForEach-Object { Format-CliArg $_ }) -join " "
+                    $psi.RedirectStandardInput = $true
+                    $psi.RedirectStandardOutput = $true
+                    $psi.RedirectStandardError = $true
+                    $psi.UseShellExecute = $false
+                    $proc = [System.Diagnostics.Process]::Start($psi)
+                    $proc.StandardInput.Write([Convert]::ToBase64String($b))
+                    $proc.StandardInput.Close()
+                    $stillWaiting = -not $proc.WaitForExit(2000)
+                    $during = [IO.File]::ReadAllBytes($happyKeyFile)
+                    Check ($stillWaiting -and ([Convert]::ToBase64String($during) -eq [Convert]::ToBase64String($before))) "wrap --force waits while another writer holds the key folder's lock, and changes nothing meanwhile"
+                } finally {
+                    $held.Dispose() # closing the handle releases the lock
+                }
+                if ($proc) {
+                    $finished = $proc.WaitForExit(30000)
+                    $err = $proc.StandardError.ReadToEnd()
+                    $after = [IO.File]::ReadAllBytes($happyKeyFile)
+                    Check ($finished -and ($proc.ExitCode -eq 0) -and ([Convert]::ToBase64String($after) -ne [Convert]::ToBase64String($before))) "... and replaces the key file once the lock is released"
+                    if (-not $finished) { $proc.Kill() } elseif ($proc.ExitCode -ne 0) { Write-Host "    stderr: $err" }
+                }
+            }
+
             # ---- 13b. --force refuses to replace anything far larger than a ----
             #           key file (CLI-3), leaving it untouched.
             $bigFile = Join-Path $happyDir "not-a-key.bin"

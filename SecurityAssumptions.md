@@ -1283,8 +1283,9 @@ named).
 library, in locked, dump-excluded, guard-paged memory, and never hand it to the caller.
 Every copy of the DEK or of the wrapping key that this library makes while revealing it
 lies in that memory. A session is used only by callers with the identity that opened it
-(18.4: logon session, user, integrity level, and whether the token is restricted or an
-AppContainer's - not every property of the token), is re-checked against the KEK, the key file and the policy every `SessionRefreshSeconds`,
+(18.4: logon session, user, integrity level, whether the token is restricted or an
+AppContainer's, whether it can act as its user, and a digest of its groups, restricting
+SIDs, enabled privileges and AppContainer capabilities), is re-checked against the KEK, the key file and the policy every `SessionRefreshSeconds`,
 and stops being usable within `SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)`
 of its last successful check. The design is in
 `docs/adr/0003-native-aead-sessions.md`, and the normative rules in
@@ -1366,8 +1367,9 @@ reopens, with no failure and no ASan report.
 
 **18.4 Caller identity across token variants (spec §5.1) - verified, except another
 user.** The identity is the thread's effective token, reduced to (logon session
-`AuthenticationId`, user SID, integrity level RID, restricted, AppContainer)
-(`src/aead_identity.cpp`). A standalone probe read it through the library's own
+`AuthenticationId`, user SID, integrity level RID, restricted, AppContainer, can act,
+token-state digest) (`src/aead_identity.cpp`). The last two were added after review
+(December 2026); the table below is the probe of the first five. A standalone probe read it through the library's own
 `ReadCallerIdentity` while impersonating each variant, unelevated, as a member of
 Administrators under UAC:
 
@@ -1388,33 +1390,36 @@ threads revert to the process token after every attempt, and that an
 identification-level token fails the open with `HKDFGUARD_ERR_KEK_ACCESS_DENIED` before
 reading anything.
 
-**What the identity leaves out (design decision; remediation DOC-3).** Two tokens that
-agree on those five elements are one identity, and share a session, even where Windows
-would grant them different access:
+**What the identity covers beyond the five elements (remediation DOC-3, revised December
+2026).** An earlier version recorded only the five elements above, so tokens that
+differed in groups, restricting SIDs, AppContainer package or capabilities, privileges
+or impersonation level shared a session: a narrower token, or an identification-level
+one, could use a session a broader token of the same user and logon session had opened,
+without the checks being run for it. The identity now also holds:
 
-- **Groups**, including deny-only and disabled ones: a token with a group set to
-  deny-only (or a filtered token's) matches the full token of the same user, logon
-  session and integrity level, if neither is restricted.
-- **Restricting SIDs**: only *whether* a token is restricted is recorded, not which
-  SIDs restrict it, so two restricted tokens of the same user and logon session with
-  different restricting SIDs share a session.
-- **AppContainer package and capabilities**: only *whether* the token is an
-  AppContainer's, so two AppContainers in the same logon session, at the same integrity
-  level, share a session.
-- **Impersonation level**: an identification-level token is refused at open (it can't be
-  duplicated for the refresher), but any other level matches.
-- Privileges.
+- **Can act**: whether the token is a primary token or an impersonation token at
+  `SecurityImpersonation` or above. An identification-level (or anonymous) token is
+  never the identity of one that can act, so it can't reach a warm session, and its own
+  open fails with `HKDFGUARD_ERR_KEK_ACCESS_DENIED` (spec §5.2 step 3.8).
+- **A SHA-256 digest of the token's access-relevant state**, over a tagged, counted
+  encoding of: its groups with their attributes (enabled, deny-only, integrity), in the
+  token's order; its restricting SIDs with their attributes; its enabled privileges, by
+  LUID (not their `SE_PRIVILEGE_USED_FOR_ACCESS` bit, which records use, not access);
+  and its AppContainer SID and capabilities. Two restricted tokens with different
+  restricting SIDs, a token with a group disabled or set to deny-only, two AppContainers,
+  and a token with a privilege enabled are each their own identity.
 
-What sharing grants: the session was opened, and is refreshed, with the token of the
-caller that opened it, so a narrower token of the same identity can encrypt and decrypt
-with a key file it might not have been allowed to read itself, until the next refresh
-fails *for the opening token*. Narrowing a token is therefore not a boundary between
-callers of these two functions within one logon session. Code that runs work under
-deny-only groups, restricting SIDs or a separate AppContainer in a shared logon session
-and must keep that work from a key file should use a different account (a different
-logon session), or keep the key file out of reach of the process. Recording every token
-property would make every group change a new session, at a reveal each; the spec's
-identity (spec §5.1) is the same five elements.
+`TokenId` and `ModifiedId` stay out of the identity: a service impersonating its clients
+gets a new token object per call or connection, and keying sessions by it would make
+every call a new session, at a reveal each. Two token objects with the same digest and
+fixed elements are, for every check a reveal makes, the same caller. Tokens listing the
+same groups in another order would be two identities - more sessions, never a shared
+one. `test_aead`'s identity checks (unelevated) confirm that two tokens restricted by
+different SIDs, and an identification-level copy of the process token, read as distinct
+identities; `test_aead_sessions` (elevated) confirms both end to end with a warm cache:
+the second restricted token, denied the key file, is refused while the first token's
+session carries on, and the identification-level copy gets
+`HKDFGUARD_ERR_KEK_ACCESS_DENIED` with the process token's session open.
 
 **How the identity is read (design decision).** The brief asked for `OpenThreadToken` on
 every call. Instead, every call queries the calling thread's effective token through the
@@ -1426,13 +1431,15 @@ opened (`TOKEN_QUERY | TOKEN_DUPLICATE`) only when a call has to open a session,
 duplicate it for the refresher. One consequence: a thread whose effective token can't be
 opened for `TOKEN_DUPLICATE` used to fail every call with `HKDFGUARD_ERR_INTERNAL_ERROR`;
 now it fails only when it would open a session. It can use only a session opened earlier
-by an identical identity (same logon session, user, integrity level and flags), which
+by an identical identity (same logon session, user, integrity level, flags and token
+state), which
 already passed every check, so it gains no access it lacked.
 
 **The identity is cached per thread, keyed by the token (design decision, approved
 2026-12-16).** Every call queries `TokenStatistics`, which carries the token's
-`AuthenticationId`, `TokenId` and `ModifiedId`. The other four queries (user, integrity
-level, AppContainer, restricting SIDs) are made only when the thread's
+`AuthenticationId`, `TokenId` and `ModifiedId`. The other queries (user, integrity
+level, AppContainer, groups, restricting SIDs, privileges, AppContainer SID and
+capabilities, token type and impersonation level) are made only when the thread's
 (`TokenId`, `ModifiedId`) differs from the one its last call saw
 (`src/aead_identity.cpp`, `ReadCallerIdentity`). This is sound because:
 
@@ -1445,8 +1452,10 @@ level, AppContainer, restricting SIDs) are made only when the thread's
   `SetTokenInformation(TokenIntegrityLevel)` changed its `ModifiedId` and left its
   `TokenId` alone.
 - **The rest can't change without one of the two changing.** The user SID, the
-  restricting SIDs and the AppContainer flag are fixed when a token is created, and
-  the integrity level changes only through `SetTokenInformation`, which updates
+  restricting SIDs, the AppContainer SID and capabilities, the token type and the
+  impersonation level are fixed when a token is created; the integrity level, the
+  groups' attributes and the enabled privileges change only through
+  `SetTokenInformation`, `AdjustTokenGroups` and `AdjustTokenPrivileges`, which update
   `ModifiedId`.
 
 The cache is `thread_local` (no lock) and holds nothing secret. `test_aead`'s "identity
@@ -1455,7 +1464,8 @@ cache" checks run unelevated. On one thread they:
 - impersonate a copy of the process token;
 - lower that token's integrity in place;
 - revert to the process token;
-- impersonate a restricted token;
+- impersonate a restricted token, and a token restricted by other SIDs;
+- impersonate an identification-level copy of the process token;
 - check that the identity changes, or doesn't, after each step.
 
 A mutant that ignores `ModifiedId` fails the in-place check.
