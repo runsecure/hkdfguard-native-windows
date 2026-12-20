@@ -57,6 +57,10 @@
 #                                                 (implicit-bool-conversion also fights Win32's BOOL.)
 #   readability-function-cognitive-complexity,
 #   readability-function-size                     The test drivers are long sequential scripts by design.
+#   readability-redundant-casting                 The clang-tidy of Visual Studio 2022 (the CI runner's)
+#                                                 reports the STL's own static_cast<bool> in <xmemory>
+#                                                 against any transparent comparator returning bool
+#                                                 (aead_cache.cpp's KeyEq), where no NOLINT can reach it.
 ---
 Checks: >
   -*,
@@ -105,6 +109,7 @@ Checks: >
   -readability-implicit-bool-conversion,
   -readability-isolate-declaration,
   -readability-magic-numbers,
+  -readability-redundant-casting,
   -readability-math-missing-parentheses,
   -readability-uppercase-literal-suffix
 WarningsAsErrors: '*'

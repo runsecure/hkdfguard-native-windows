@@ -334,8 +334,15 @@ try {
         $setupDir = Join-Path $testRoot "SetupDelivery"
         $setupState = Join-Path $setupDir "state"
         Set-ItemProperty -Path $policyKey -Name DeliveryKeyDir -Type String -Value $setupDir
-        & net.exe localgroup HkdfGuardDeployers *> $null
-        $hasDeployers = $LASTEXITCODE -eq 0
+        # By name lookup, not net.exe: under ErrorActionPreference Stop,
+        # Windows PowerShell turns net.exe's "group not found" on stderr
+        # into a terminating error.
+        $hasDeployers = $true
+        try {
+            [void](New-Object System.Security.Principal.NTAccount("HkdfGuardDeployers")).Translate([System.Security.Principal.SecurityIdentifier])
+        } catch {
+            $hasDeployers = $false
+        }
         $r = Run-Cli @("setup-delivery-dirs")
         if (-not $hasDeployers) {
             HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "HkdfGuardDeployers does not exist")) "host: setup-delivery-dirs needs the HkdfGuardDeployers group"

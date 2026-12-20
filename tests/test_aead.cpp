@@ -73,12 +73,16 @@ size_t Base64Len(size_t n) {
 }
 
 // The fixed values of spec sections 4.1 and 4.2, checked at compile time:
-// a wrong one fails the build, not just the test.
+// a wrong one fails the build, not just the test. Each side is the same
+// literal once the macro expands, which is the point, so clang-tidy's
+// redundant-expression check is off here.
+// NOLINTBEGIN(misc-redundant-expression)
 static_assert(HKDFGUARD_ERR_SESSION_SUSPENDED == -112 && HKDFGUARD_ERR_SESSION_LIMIT_REACHED == -113 &&
               HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED == -114 && HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED == -115 &&
               HKDFGUARD_ERR_CIPHERTEXT_MALFORMED == -116 && HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED == -117 &&
               HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED == -118,
               "the seven encrypt/decrypt codes are -112..-118 (spec 4.2)");
+// NOLINTEND(misc-redundant-expression)
 static_assert(HKDFGUARD_AEAD_AES_256_GCM == 1 && HKDFGUARD_AEAD_CHACHA20_POLY1305 == 2,
               "algorithm 1 is AES-256-GCM, 2 is ChaCha20-Poly1305 (spec 4.1)");
 static_assert(HKDFGUARD_AEAD_OVERHEAD == 28, "the overhead is nonce(12) + tag(16)");
