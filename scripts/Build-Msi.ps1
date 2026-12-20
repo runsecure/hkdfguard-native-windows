@@ -476,6 +476,14 @@ Expect $cabOk "installs exactly the staged binaries, byte for byte"
 
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer) | Out-Null
+# Every View and Record that Get-Rows made is a COM object of its own, and
+# each one keeps the database - and the MSI file - open until .NET collects
+# it. Collect them now: otherwise signtool, run next, can find the MSI still
+# open ("The file is being used by another process").
+$db = $null; $installer = $null
+[GC]::Collect()
+[GC]::WaitForPendingFinalizers()
+[GC]::Collect()
 
 if ($failures -gt 0) {
     Write-Host "$failures MSI content check(s) failed$(if ($Sign) { '; the MSI was not signed' })." -ForegroundColor Red
