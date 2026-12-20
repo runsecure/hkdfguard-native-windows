@@ -159,9 +159,45 @@
         Impersonate="no"
         Return="check" />
 
+    <!--
+      ADR-0004 signed DEK delivery: create the delivery directory
+      (DeliveryKeyDir, by default [HkdfGuardRootDir]Delivery) and its state
+      folder (the replay state), and reset the owner and permissions of
+      both, by running the installed `hkdfguard.exe setup-delivery-dirs`
+      (src/delivery_setup.h). Runs after the files are in place and the
+      groups exist. Re-run on every upgrade and repair, which is how an
+      administrator resets the two folders; never removed on uninstall: the
+      sealed delivery keys and replay state stay, like the KEKs themselves.
+
+      This runs as LocalSystem on folders deployers write into, so it works
+      by handle, never by path: it takes no arguments, walks to the
+      delivery directory without following a link, refuses (and fails the
+      install) if either folder is a junction or other reparse point, and
+      sets each folder's whole descriptor on its handle. Deployers may only
+      add files to state, which always holds a sentinel only SYSTEM and
+      Administrators can remove, so they can't make it a junction.
+      scripts/Build-Msi.ps1 pins this command: review any change against
+      INST-1 in docs/agents/security-review-2026-12-remediation.md.
+    -->
+    <SetProperty
+        Id="CreateHkdfGuardDeliveryDirs"
+        Value="&quot;[#HkdfGuardCliFile]&quot; setup-delivery-dirs"
+        Before="CreateHkdfGuardDeliveryDirs"
+        Sequence="execute"
+        Condition="NOT REMOVE" />
+
+    <CustomAction
+        Id="CreateHkdfGuardDeliveryDirs"
+        BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+        DllEntry="WixQuietExec"
+        Execute="deferred"
+        Impersonate="no"
+        Return="check" />
+
     <InstallExecuteSequence>
       <Custom Action="CreateHkdfGuardUsersGroup" After="InstallFiles" Condition="NOT REMOVE" />
       <Custom Action="CreateHkdfGuardDeployersGroup" After="CreateHkdfGuardUsersGroup" Condition="NOT REMOVE" />
+      <Custom Action="CreateHkdfGuardDeliveryDirs" After="CreateHkdfGuardDeployersGroup" Condition="NOT REMOVE" />
     </InstallExecuteSequence>
 
   </Package>

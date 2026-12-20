@@ -10,8 +10,11 @@
 # access; signing happens only in release.yml's sign job.
 #
 # The ARM64 leg uses the "windows-11-arm" hosted runner label, whose
-# availability depends on the plan and repository visibility; substitute a
-# self-hosted ARM64 runner's label if it isn't available.
+# availability depends on the plan and repository visibility. Never
+# substitute a self-hosted runner: ci.yml calls this workflow for pull
+# requests, so a self-hosted runner would run a fork's code on a machine
+# that outlives the job. If the hosted label is unavailable, drop the ARM64
+# leg from CI rather than self-host it.
 name: Build
 
 on:
@@ -156,11 +159,15 @@ jobs:
       # clean windows-2022 / windows-2025 runners. It comes from the same
       # Release build as the binaries above, so it tests exactly what ships.
       # x64 only: the hosted Windows Server runners are x64.
-      - name: Upload the roundtrip test executable (x64)
+      - name: Upload the test executables (x64)
         if: matrix.arch == 'x64'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tests-win-x64
-          path: build-release-x64/tests/test_roundtrip.exe
+          path: |
+            build-release-x64/tests/test_roundtrip.exe
+            build-release-x64/tests/test_aead.exe
+            build-release-x64/tests/test_aead_sessions.exe
+            build-release-x64/tests/aead_unload_probe.exe
           if-no-files-found: error
           retention-days: 3

@@ -29,6 +29,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "KeyRootPaths.ps1") # Set-TestKeyRootPaths, Restore-TestKeyRootPaths
 $failures = 0
 function Check($condition, $what) {
     if ($condition) {
@@ -104,6 +105,10 @@ function Invoke-Cli {
             try { [Console]::InputEncoding = $savedInputEncoding } catch { }
         }
     }
+    # stderr is drained in the background from the start: read after stdout,
+    # anything over the pipe's buffer (the usage text is) would block the
+    # child writing it while this waits on stdout - a deadlock.
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
     # The child may legitimately exit before consuming all of stdin (e.g.
     # the oversized-input scenario), which can surface here as a broken
     # pipe; that's the child's behavior under test, not a harness error.
@@ -116,7 +121,7 @@ function Invoke-Cli {
         try { $stdinStream.Close() } catch [System.IO.IOException] { }
     }
     $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
+    $stderr = $stderrTask.Result
     $proc.WaitForExit()
     return [PSCustomObject]@{ ExitCode = $proc.ExitCode; StdOut = $stdout; StdErr = $stderr }
 }
@@ -150,6 +155,8 @@ $isAdminRun = (New-Object System.Security.Principal.WindowsPrincipal(
 $pinnedModel = $false
 $pinnedClassical = $false
 $priorClassical = $null
+$pinnedStorage = $false # set by 13d while it changes KeyStoragePolicy
+$priorStorage = $null
 if ($priorModel -eq 1) {
     Write-Host "[WARN] SecurityModel is already 1 (developer) on this machine. If that isn't deliberate, an interrupted test run may have left it: remove HKLM\Software\Policies\HkdfGuard\SecurityModel." -ForegroundColor Yellow
 }
@@ -166,6 +173,11 @@ try {
         try { $priorClassical = (Get-ItemProperty -Path $policyKey -Name ClassicalMode -ErrorAction Stop).ClassicalMode } catch { $priorClassical = $null }
         $pinnedClassical = $true
         Set-ItemProperty -Path $policyKey -Name ClassicalMode -Type DWord -Value 1
+        # Key files are read, and written, only under KeyRootPaths: this
+        # run's own folder, put back in the finally block.
+        Set-TestKeyRootPaths -Roots @($workDir)
+    } else {
+        Write-KeyRootPathsNote -Folder $workDir
     }
     $developerModel = $pinnedModel -or ($priorModel -eq 1)
 
@@ -190,9 +202,9 @@ try {
     # ---- 3. An unrecognized top-level command. ----
     $r = Invoke-Cli @("frobnicate")
     Check ($r.ExitCode -eq 2) "unrecognized command exits 2"
-    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `retire` or `status`') "an unknown subcommand gets the macOS tool's message"
+    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `rewrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "an unknown subcommand gets the other platforms' wording, naming every subcommand"
     $r = Invoke-Cli @()
-    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `retire` or `status`') "a missing subcommand gets the macOS tool's message"
+    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `rewrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "a missing subcommand gets the other platforms' wording, naming every subcommand"
     Check ($r.StdErr -match "--dek-stdin \| --dek-file <path>") "the usage text shows both DEK sources"
     $r = Invoke-Cli @("provision", "--service-name", "svc", "--force")
     Check (($r.ExitCode -eq 2) -and ($r.StdErr -match 'is not valid for `provision`; it belongs to `wrap`')) "provision refuses wrap-only flags, as on Linux"
@@ -207,6 +219,31 @@ try {
         $r = Invoke-Cli $case[0]
         Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "give $($case[1]) at most once")) "a repeated $($case[1]) is a usage error ($($case[0] -join ' '))"
     }
+
+    # rewrap (docs/specs/aead-sessions-v1.md section 17.6): usage errors exit 2,
+    # before any file or key is touched.
+    foreach ($case in @(
+            @(@("rewrap", "-sn", "svc"), "rewrap: missing required --key-file-path"),
+            @(@("rewrap", "-kf", "a.key"), "rewrap: missing required --service-name"),
+            @(@("rewrap", "-kf", "a.key", "-kf", "b.key", "-sn", "svc"), "give --key-file-path at most once"),
+            @(@("rewrap", "-kf", "a.key", "-sn", "a", "-sn", "b"), "give --service-name at most once"),
+            @(@("rewrap", "-kf", "-sn", "svc"), "requires a value, but the next argument starts with '-'"),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--force"), 'is not valid for `rewrap`'),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--dek-stdin"), 'is not valid for `rewrap`'),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--group", "x"), 'is not valid for `rewrap`'),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "--bogus"), 'unrecognized argument for `rewrap`'),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "-fp", "abc"), "--fingerprint must be exactly 64 hex characters"),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "-fp", ("g" * 64)), "--fingerprint must contain only hex characters"),
+            @(@("rewrap", "-kf", "a.key", "-sn", "svc", "-fp", ("a" * 64), "--fingerprint", ("a" * 64)), "give --fingerprint at most once"))) {
+        $r = Invoke-Cli $case[0]
+        Check (($r.ExitCode -eq 2) -and ($r.StdErr.Contains($case[1]))) "rewrap usage error: $($case[0] -join ' ')"
+    }
+    $r = Invoke-Cli @("rewrap", "--help")
+    Check (($r.ExitCode -eq 0) -and ($r.StdErr -match "rewrap --key-file-path\|-kf <path> --service-name\|-sn <name>")) "rewrap --help prints the usage, naming rewrap"
+    # The usage text names no flag that takes a time: dek_created_at is
+    # only ever the library's (spec 17.8).
+    $r = Invoke-Cli @("--help")
+    Check (-not ($r.StdErr -match "--created|--dek-created|--time|--date")) "no command takes a DEK creation time"
 
     # An over-long service name is refused by the CLI, before the library sees it.
     $r = Invoke-Cli @("provision", "-sn", ("a" * 129))
@@ -325,6 +362,20 @@ try {
     # ---- 5. wrap: an unrecognized argument. ----
     $r = Invoke-Cli @("wrap", "--key-file-path", $keyFile, "--bogus-flag", "x")
     Check ($r.ExitCode -eq 2) "wrap unrecognized argument exits 2"
+    Check ($r.StdErr -match 'unrecognized argument for `wrap`: "--bogus-flag"') "an unrecognized flag is named in the error"
+
+    # ---- 5a. A DEK passed positionally is never echoed (CLI-4). ----
+    $strayBytes = New-Object byte[] 32
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($strayBytes)
+    $strayDek = [Convert]::ToBase64String($strayBytes)
+    $strayHex = -join ($strayBytes | ForEach-Object { $_.ToString("x2") })
+    foreach ($stray in @($strayDek, $strayHex)) {
+        $r = Invoke-Cli @("wrap", "--key-file-path", $keyFile, "--service-name", "svc", $stray)
+        Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "not shown in case it is a secret") -and
+               -not $r.StdErr.Contains($stray) -and -not $r.StdOut.Contains($stray)) "wrap: a stray positional value ($($stray.Length) characters) is not echoed"
+        $r = Invoke-Cli @($stray)
+        Check (($r.ExitCode -eq 2) -and -not $r.StdErr.Contains($stray)) "an unknown subcommand that looks like a DEK ($($stray.Length) characters) is not echoed"
+    }
 
     # ---- 6. provision: missing the required --service-name. ----
     $r = Invoke-Cli @("provision")
@@ -359,6 +410,33 @@ try {
             "--group", $broad) -StdIn $validB64
         Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "over-broad")) "wrap refuses the over-broad --group `"$broad`""
         Check (-not (Test-Path $broadKeyFile)) "wrap with over-broad --group `"$broad`" does not create the key file"
+    }
+
+    # ---- 7b2. wrap: a key file outside every KeyRootPaths folder is ----
+    #           refused after the folder checks and before any DEK is read
+    #           or provider reached (FILE_OUTSIDE_ROOTS, as Linux's
+    #           key_files.roots). A sibling sharing the run folder's name as
+    #           a prefix is outside: roots are compared folder by folder.
+    if ($isAdminRun) {
+        $outsideDir = $workDir + "-outside"
+        New-Item -ItemType Directory -Force -Path $outsideDir | Out-Null
+        try {
+            $outsideKey = Join-Path $outsideDir "k.key"
+            $r = Invoke-Cli @("wrap", "--key-file-path", $outsideKey, "--service-name", "svc", "--dek-stdin") -StdIn $validB64
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, -40") -and
+                   ($r.StdErr -match "KeyRootPaths") -and ($r.StdErr -match [regex]::Escape($workDir)) -and
+                   ($r.StdErr -match "Nothing was written")) "wrap refuses a key file outside every KeyRootPaths folder, naming the roots"
+            Check (-not (Test-Path $outsideKey)) "wrap outside every KeyRootPaths folder writes nothing"
+            # A file there (a payload's length, contents never looked at):
+            # the library won't open it, so rewrap stops at the read.
+            [System.IO.File]::WriteAllBytes($outsideKey, (New-Object byte[] 140))
+            $r = Invoke-Cli @("rewrap", "--key-file-path", $outsideKey, "--service-name", "svc")
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS")) "rewrap refuses a key file outside every KeyRootPaths folder (FILE_OUTSIDE_ROOTS)"
+        } finally {
+            Remove-Item -LiteralPath $outsideDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Write-Host "[SKIP] wrap outside KeyRootPaths: not elevated, so the run can't pin KeyRootPaths"
     }
 
     # ---- 7c. wrap: a --group outside this host is refused, as for the ----
@@ -531,7 +609,7 @@ try {
         "wrap", "--key-file-path", $unicodeKeyFile, "--service-name", $neverProvisionedService, "--dek-stdin") -StdIn $validB64
     Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "no KEK is provisioned for service")) "wrap: a non-ASCII key-file path passes the path checks and reaches the KEK lookup"
     Check (-not (Test-Path -LiteralPath $unicodeKeyFile)) "wrap: a non-ASCII key-file path against a never-provisioned service creates no file"
-    [System.IO.File]::WriteAllBytes($unicodeKeyFile, (New-Object byte[] 132))
+    [System.IO.File]::WriteAllBytes($unicodeKeyFile, (New-Object byte[] 140))
     $r = Invoke-Cli @(
         "wrap", "--key-file-path", $unicodeKeyFile, "--service-name", $neverProvisionedService, "--dek-stdin") -StdIn $validB64
     Check (($r.ExitCode -eq 1) -and ($r.StdErr -match [regex]::Escape($unicodeKeyFile)) -and ($r.StdErr -match "already exists")) "wrap: an existing file at a non-ASCII path is refused under exactly the path typed"
@@ -639,7 +717,7 @@ try {
     Check (-not (Test-Path $dekFileKey)) "--dek-file: nothing written for a never-provisioned service"
 
     $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", "svc", "--dek-stdin", "--dek-file", $dekFile) -StdIn $validB64
-    Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "give exactly one of --dek-stdin or --dek-file")) "--dek-file and --dek-stdin together is a usage error"
+    Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "give exactly one of --dek-stdin, --dek-file, --dek-envelope-stdin or --dek-envelope-file")) "--dek-file and --dek-stdin together is a usage error"
     $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", "svc")
     Check (($r.ExitCode -eq 2) -and ($r.StdErr -match "missing required --dek-stdin or --dek-file")) "no DEK source is a usage error"
 
@@ -914,7 +992,7 @@ try {
         $ru = Invoke-Cli @("wrap", "--key-file-path", $unicodeWrapFile, "--service-name", $serviceName, "--dek-stdin") -StdIn $dekB64
         Check ($ru.ExitCode -eq 0) "full wrap to a non-ASCII key-file path succeeds (elevated)"
         if ($ru.ExitCode -ne 0) { Write-Host "    stderr: $($ru.StdErr)" }
-        Check ((Test-Path -LiteralPath $unicodeWrapFile) -and ((Get-Item -LiteralPath $unicodeWrapFile).Length -eq 132)) "the key file exists under exactly the non-ASCII name given, holding a 132-byte payload"
+        Check ((Test-Path -LiteralPath $unicodeWrapFile) -and ((Get-Item -LiteralPath $unicodeWrapFile).Length -eq 140)) "the key file exists under exactly the non-ASCII name given, holding a 140-byte payload"
 
         $ownerOnlyFile = Join-Path $workDir "owner-only.key"
         $ro = Invoke-Cli @(
@@ -927,15 +1005,15 @@ try {
             Check ($ro.StdOut -match "owner read/write, service") "without --group, the success line says owner read/write only"
             # The library's own key-file trust rule accepts it.
             $roBytes = [System.IO.File]::ReadAllBytes($ownerOnlyFile)
-            Check ($roBytes.Length -eq 132) "the owner-only key file holds a 132-byte payload"
+            Check ($roBytes.Length -eq 140) "the owner-only key file holds a 140-byte payload"
         }
 
         $providerName = $null
         if ($r.ExitCode -eq 0) {
             $bytes = [System.IO.File]::ReadAllBytes($happyKeyFile)
-            Check ($bytes.Length -eq 132) "CLI-produced wrapped file is 132 bytes"
-            $embedded = -join ($bytes[100..131] | ForEach-Object { $_.ToString("x2") })
-            Check ($embedded -eq $kekFingerprint) "the fingerprint provision printed is the one embedded in the payload (bytes 100..131)"
+            Check ($bytes.Length -eq 140) "CLI-produced wrapped file is 140 bytes"
+            $embedded = -join ($bytes[108..139] | ForEach-Object { $_.ToString("x2") })
+            Check ($embedded -eq $kekFingerprint) "the fingerprint provision printed is the one embedded in the payload (bytes 108..139)"
 
             # The wrap is audited (event 1002) with a SHA-256 of the exact
             # payload written - the value an unwrap event will later repeat.
@@ -955,6 +1033,98 @@ try {
                 "--group", $narrowGroup, "--force") -StdIn $dekB64_2
             Check ($r2.ExitCode -eq 0) "--force overwrites an existing wrapped-key file"
 
+            # ---- 13a. --force replaces the key file in one step (CLI-1): ----
+            #           the path always holds a whole key file, old or new.
+            $happyDir = Split-Path -Parent $happyKeyFile
+            $happyLeaf = Split-Path -Leaf $happyKeyFile
+            $stagedLeft = { @(Get-ChildItem -LiteralPath $happyDir -Force -Filter ".$happyLeaf.wrap.*") }
+            $wrapForce = {
+                $b = New-Object byte[] 32
+                [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+                Invoke-Cli @("wrap", "--key-file-path", $happyKeyFile, "--service-name", $serviceName, "--dek-stdin",
+                    "--group", $narrowGroup, "--force") -StdIn ([Convert]::ToBase64String($b))
+            }
+            # A reader holding the old file open, sharing delete: the new file
+            # still replaces it, and the path is never left empty.
+            $before = [IO.File]::ReadAllBytes($happyKeyFile)
+            $holder = [IO.File]::Open($happyKeyFile, 'Open', 'Read', 'ReadWrite, Delete')
+            try {
+                $r = & $wrapForce
+            } finally {
+                $holder.Dispose()
+            }
+            $after = if (Test-Path -LiteralPath $happyKeyFile) { [IO.File]::ReadAllBytes($happyKeyFile) } else { $null }
+            Check (($r.ExitCode -eq 0) -and $after -and $after.Length -eq 140 -and
+                   [Convert]::ToBase64String($after) -ne [Convert]::ToBase64String($before)) "wrap --force replaces a key file another process holds open (sharing delete), and the new one stays once it lets go"
+            if ($r.ExitCode -ne 0) { Write-Host "    stderr: $($r.StdErr)" }
+            # A reader holding it without sharing delete: the replacement fails,
+            # and the old file is left exactly as it was.
+            $before = [IO.File]::ReadAllBytes($happyKeyFile)
+            $holder = [IO.File]::Open($happyKeyFile, 'Open', 'Read', 'Read')
+            try {
+                $r = & $wrapForce
+            } finally {
+                $holder.Dispose()
+            }
+            $after = [IO.File]::ReadAllBytes($happyKeyFile)
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "the existing key file was left unchanged") -and
+                   [Convert]::ToBase64String($after) -eq [Convert]::ToBase64String($before)) "wrap --force that can't replace the key file leaves the old one whole and says so"
+            Check ((& $stagedLeft).Count -eq 0) "wrap --force leaves no staged file behind, whether it replaced the key file or not"
+
+            # ---- 13a'. --force and rewrap take the key folder's writer ----
+            #            lock, so neither replaces a file the other installed
+            #            after it looked (rewrap's compare-then-rename).
+            $lockPath = Join-Path $happyDir ".hkdfguard.lock"
+            $lockItem = Get-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+            Check ($lockItem -and -not $lockItem.PSIsContainer -and $lockItem.Length -eq 0) "wrap --force keeps the key folder's writer lock, .hkdfguard.lock, an empty regular file"
+            if ($lockItem) {
+                $lockSddl = (Get-Acl -LiteralPath $lockPath).Sddl
+                Check (($lockSddl -match "D:P") -and ($lockSddl -notmatch ";;;(WD|AU|BU|IU)\)")) "the writer lock's DACL is protected and grants no broad group (got $lockSddl)"
+                $held = [IO.File]::Open($lockPath, 'Open', 'Read', 'ReadWrite, Delete')
+                $proc = $null
+                try {
+                    $held.Lock(0, 1)
+                    $before = [IO.File]::ReadAllBytes($happyKeyFile)
+                    $b = New-Object byte[] 32
+                    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+                    $psi = New-Object System.Diagnostics.ProcessStartInfo
+                    $psi.FileName = $CliExePath
+                    $psi.Arguments = (@("wrap", "--key-file-path", $happyKeyFile, "--service-name", $serviceName,
+                        "--dek-stdin", "--group", $narrowGroup, "--force") | ForEach-Object { Format-CliArg $_ }) -join " "
+                    $psi.RedirectStandardInput = $true
+                    $psi.RedirectStandardOutput = $true
+                    $psi.RedirectStandardError = $true
+                    $psi.UseShellExecute = $false
+                    $proc = [System.Diagnostics.Process]::Start($psi)
+                    $proc.StandardInput.Write([Convert]::ToBase64String($b))
+                    $proc.StandardInput.Close()
+                    $stillWaiting = -not $proc.WaitForExit(2000)
+                    $during = [IO.File]::ReadAllBytes($happyKeyFile)
+                    Check ($stillWaiting -and ([Convert]::ToBase64String($during) -eq [Convert]::ToBase64String($before))) "wrap --force waits while another writer holds the key folder's lock, and changes nothing meanwhile"
+                } finally {
+                    $held.Dispose() # closing the handle releases the lock
+                }
+                if ($proc) {
+                    $finished = $proc.WaitForExit(30000)
+                    $err = $proc.StandardError.ReadToEnd()
+                    $after = [IO.File]::ReadAllBytes($happyKeyFile)
+                    Check ($finished -and ($proc.ExitCode -eq 0) -and ([Convert]::ToBase64String($after) -ne [Convert]::ToBase64String($before))) "... and replaces the key file once the lock is released"
+                    if (-not $finished) { $proc.Kill() } elseif ($proc.ExitCode -ne 0) { Write-Host "    stderr: $err" }
+                }
+            }
+
+            # ---- 13b. --force refuses to replace anything far larger than a ----
+            #           key file (CLI-3), leaving it untouched.
+            $bigFile = Join-Path $happyDir "not-a-key.bin"
+            [IO.File]::WriteAllBytes($bigFile, (New-Object byte[] 5000))
+            $b = New-Object byte[] 32
+            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b)
+            $r = Invoke-Cli @("wrap", "--key-file-path", $bigFile, "--service-name", $serviceName, "--dek-stdin",
+                "--group", $narrowGroup, "--force") -StdIn ([Convert]::ToBase64String($b))
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "far larger than a key file") -and
+                   ((Get-Item -LiteralPath $bigFile).Length -eq 5000)) "wrap --force refuses to replace a 5000-byte file, leaving it untouched"
+            Remove-Item -LiteralPath $bigFile -Force -ErrorAction SilentlyContinue
+
             $providerType = $bytes[1]
             $providerName = switch ($providerType) {
                 1 { "Microsoft Platform Crypto Provider" }
@@ -962,6 +1132,117 @@ try {
                 default { $null }
             }
         }
+
+        # ---- 13c. rewrap (spec 17.6): a file already under the current ----
+        #           KEK is left alone (exit 1, or 0 with --fingerprint naming
+        #           it); a wrong --fingerprint changes nothing; and an access
+        #           list that isn't wrap's shape is refused (CLI-5).
+        if ($kekFingerprint -and (Test-Path -LiteralPath $ownerOnlyFile) -and (Test-Path -LiteralPath $groupedFile)) {
+            function Get-FileHashHex([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLower() }
+            $rewrapStart = (Get-Date).AddSeconds(-2)
+            $before = Get-FileHashHex $ownerOnlyFile
+            $r = Invoke-Cli @("rewrap", "-kf", $ownerOnlyFile, "-sn", $serviceName)
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "is unchanged: it is already under service") -and
+                   ($r.StdErr.Contains("pass --fingerprint $kekFingerprint"))) "rewrap of a file already under the current KEK exits 1, naming --fingerprint"
+            if ($r.ExitCode -ne 1) { Write-Host "    stdout: $($r.StdOut)"; Write-Host "    stderr: $($r.StdErr)" }
+            $r = Invoke-Cli @("rewrap", "-kf", $groupedFile, "-sn", $serviceName, "-fp", $kekFingerprint)
+            Check (($r.ExitCode -eq 0) -and ($r.StdOut -match "is unchanged: .*; nothing was re-wrapped")) "rewrap --fingerprint naming the current KEK exits 0 and changes nothing (a file wrap --group wrote passes the shape check)"
+            if ($r.ExitCode -ne 0) { Write-Host "    stderr: $($r.StdErr)" }
+            $wrongFp = if ($kekFingerprint.StartsWith("0")) { "1" + $kekFingerprint.Substring(1) } else { "0" + $kekFingerprint.Substring(1) }
+            $r = Invoke-Cli @("rewrap", "-kf", $ownerOnlyFile, "-sn", $serviceName, "-fp", $wrongFp)
+            Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "fingerprint mismatch for service") -and ($r.StdErr -match "was not touched")) "rewrap with a wrong --fingerprint exits 1"
+            Check ((Get-FileHashHex $ownerOnlyFile) -eq $before) "the refused and no-op rewraps leave the key file's bytes as they were"
+            Check ((Find-HkdfEvent -Since $rewrapStart -Id 1016 -Needle "'$serviceName'").Count -eq 0) "a rewrap that changes nothing writes no event 1016"
+
+            # CLI-5: each original below has one change to wrap's access list.
+            function Edit-KeyFileAcl([string]$path, [string]$sid, [System.Security.AccessControl.FileSystemRights]$rights,
+                                     [System.Security.AccessControl.AccessControlType]$type) {
+                $item = Get-Item -LiteralPath $path
+                $acl = $item.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    (New-Object System.Security.Principal.SecurityIdentifier($sid)), $rights, $type)))
+                $item.SetAccessControl($acl)
+            }
+            $shapeCases = @(
+                @("deny", $ownerOnlyFile, "S-1-5-32-559", "Read", "Deny", "has a Deny entry in its access list"),
+                @("extra", $groupedFile, "S-1-5-32-558", "Read", "Allow", "access beyond its owner's rights and one read-only principal"),
+                @("wider", $ownerOnlyFile, "S-1-5-32-559", "ReadAndExecute", "Allow", "access beyond its owner's rights and one read-only principal"),
+                @("everyone", $ownerOnlyFile, "S-1-1-0", "Read", "Allow", "grants read to an over-broad principal"))
+            foreach ($case in $shapeCases) {
+                $copy = Join-Path $workDir "shape-$($case[0]).key"
+                Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue
+                $group = if ($case[1] -eq $groupedFile) { @("--group", $aclGroup) } else { @() }
+                $w = Invoke-Cli (@("wrap", "--key-file-path", $copy, "--service-name", $serviceName, "--dek-stdin") + $group) -StdIn $dekB64
+                if ($w.ExitCode -ne 0) { Check $false "rewrap shape case $($case[0]): test setup: wrap ($($w.StdErr))"; continue }
+                Edit-KeyFileAcl $copy $case[2] $case[3] $case[4]
+                $hash = Get-FileHashHex $copy
+                $r = Invoke-Cli @("rewrap", "-kf", $copy, "-sn", $serviceName, "-fp", $kekFingerprint)
+                Check (($r.ExitCode -eq 1) -and $r.StdErr.Contains($case[5]) -and $r.StdErr.Contains("not a key file as wrap writes it; nothing was changed") -and
+                       ((Get-FileHashHex $copy) -eq $hash)) "rewrap refuses an original whose access list $($case[5]) ($($case[0])), unchanged"
+                if ($r.ExitCode -ne 1 -or -not $r.StdErr.Contains($case[5])) { Write-Host "    stdout: $($r.StdOut)"; Write-Host "    stderr: $($r.StdErr)" }
+                Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        # ---- 13d. rewrap across providers (F7, F9): a key file under a ----
+        #           Software KSP KEK moves to a TPM KEK made beside it under
+        #           PreferTpm. Event 1016 is written after the file is
+        #           replaced, as a warning naming both providers, and the
+        #           CLI's unwrap of the software payload writes 1017. Needs a
+        #           TPM; skipped otherwise. Its own service, retired at the end.
+        $migService = "hkdfguardclirewrap"
+        $pinnedStorage = $true
+        try { $priorStorage = (Get-ItemProperty -Path $policyKey -Name KeyStoragePolicy -ErrorAction Stop).KeyStoragePolicy } catch { $priorStorage = $null }
+        Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value 2
+        $pSw = Invoke-Cli @("provision", "--service-name", $migService)
+        $swFp = $null
+        if ($pSw.StdOut -match "fingerprint: ([0-9a-f]{64}) -- ") { $swFp = $Matches[1] }
+        Check (($pSw.ExitCode -eq 0) -and $swFp) "rewrap across providers: test setup: a Software KSP KEK"
+        $migFile = Join-Path $workDir "migrate.key"
+        Remove-Item -LiteralPath $migFile -Force -ErrorAction SilentlyContinue
+        $w = Invoke-Cli @("wrap", "--key-file-path", $migFile, "--service-name", $migService, "--dek-stdin", "--group", $aclGroup) -StdIn $dekB64
+        Check (($w.ExitCode -eq 0) -and ([System.IO.File]::ReadAllBytes($migFile)[1] -eq 2)) "rewrap across providers: test setup: a key file under the software KEK"
+        Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value 0
+        $pTpm = Invoke-Cli @("provision", "--service-name", $migService)
+        $tpmFp = $null
+        if ($pTpm.StdOut -match "fingerprint: ([0-9a-f]{64}) -- ") { $tpmFp = $Matches[1] }
+        $st = Invoke-Cli @("status", "-sn", $migService)
+        if (($pTpm.ExitCode -eq 0) -and $tpmFp -and ($tpmFp -ne $swFp) -and ($st.StdOut -match "provider: Microsoft Platform Crypto Provider")) {
+            $migStart = (Get-Date).AddSeconds(-2)
+            $oldHash = Get-FileHashHex $migFile
+            $r = Invoke-Cli @("rewrap", "-kf", $migFile, "-sn", $migService)
+            Check (($r.ExitCode -eq 0) -and ($r.StdOut -match "re-wrapped .*old KEK $swFp, new KEK $tpmFp, dek_created_at \d{4}-")) "rewrap moves a software key file to the TPM KEK, printing both fingerprints"
+            if ($r.ExitCode -ne 0) { Write-Host "    stdout: $($r.StdOut)"; Write-Host "    stderr: $($r.StdErr)" }
+            $newBytes = [System.IO.File]::ReadAllBytes($migFile)
+            Check ($newBytes[1] -eq 1) "the re-wrapped key file is a Platform Crypto Provider payload"
+            $acl = Get-KeyFileAces $migFile
+            Check ($acl.Protected -and $acl.Aces.Count -eq 2 -and ($acl.Aces -contains $groupSid)) "the re-wrapped key file keeps wrap's access list: the caller and the same reader"
+            $newHash = Get-FileHashHex $migFile
+            $evt = @(Find-HkdfEvent -Since $migStart -Id 1016 -Needle "payload_sha256=$newHash")
+            Check (($evt.Count -eq 1) -and ($evt[0].Level -eq 3) -and
+                   ([string]$evt[0].Properties[0].Value).Contains("old_payload_sha256=$oldHash") -and
+                   ([string]$evt[0].Properties[0].Value).Contains("old_provider='Microsoft Software Key Storage Provider") -and
+                   ([string]$evt[0].Properties[0].Value).Contains("key_file=")) "the re-wrap's 1016 is a warning naming the old provider, the key file and the payload written to it"
+            $lower = @(Find-HkdfEvent -Since $migStart -Id 1017 -Needle "'$migService'")
+            Check (($lower.Count -ge 1) -and ($lower[0].Level -eq 3)) "unwrapping a software payload beside a TPM KEK writes the lower-provider warning (1017)"
+            $r = Invoke-Cli @("rewrap", "-kf", $migFile, "-sn", $migService, "-fp", $tpmFp)
+            Check (($r.ExitCode -eq 0) -and ($r.StdOut -match "nothing was re-wrapped") -and ((Get-FileHashHex $migFile) -eq $newHash)) "a second rewrap with --fingerprint is a no-op that exits 0"
+            $rt = Invoke-Cli @("retire", "-sn", $migService, "-fp", $tpmFp, "--provider", "tpm")
+            Check ($rt.ExitCode -eq 0) "rewrap across providers: cleanup: retire the TPM KEK"
+        } else {
+            Write-Host "[SKIP] rewrap across providers: no TPM KEK could be made beside the software one" -ForegroundColor Yellow
+        }
+        if ($swFp) {
+            $rt = Invoke-Cli @("retire", "-sn", $migService, "-fp", $swFp, "--provider", "software")
+            Check ($rt.ExitCode -eq 0) "rewrap across providers: cleanup: retire the software KEK"
+            if ($rt.ExitCode -ne 0) { Write-Host "    stderr: $($rt.StdErr)" }
+        }
+        if ($null -eq $priorStorage) {
+            Remove-ItemProperty -Path $policyKey -Name KeyStoragePolicy -ErrorAction SilentlyContinue
+        } else {
+            Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value $priorStorage
+        }
+        $pinnedStorage = $false
 
         # ---- 14. retire: refuses anything but the exact KEK, then deletes it. ----
         #          Doubles as this test's cleanup, so repeated runs don't
@@ -1216,11 +1497,19 @@ try {
     }
 }
 finally {
+    Restore-TestKeyRootPaths
     if ($pinnedModel) {
         if ($null -eq $priorModel) {
             Remove-ItemProperty -Path $policyKey -Name SecurityModel -ErrorAction SilentlyContinue
         } else {
             Set-ItemProperty -Path $policyKey -Name SecurityModel -Type DWord -Value $priorModel
+        }
+    }
+    if ($pinnedStorage) {
+        if ($null -eq $priorStorage) {
+            Remove-ItemProperty -Path $policyKey -Name KeyStoragePolicy -ErrorAction SilentlyContinue
+        } else {
+            Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value $priorStorage
         }
     }
     if ($pinnedClassical) {

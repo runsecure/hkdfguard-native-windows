@@ -8,7 +8,8 @@
        (Build-Msi.ps1 -SkipBuild) on this host, unless -SkipBuild is given.
        The binaries link the C/C++ runtime statically, so nothing else has to
        be installed in the container.
-    2. Stages the MSI, test_roundtrip.exe, tests\test_cli.ps1 and
+    2. Stages the MSI, test_roundtrip.exe, test_aead.exe,
+       test_aead_sessions.exe, aead_unload_probe.exe, tests\test_cli.ps1 and
        tests\container\Test-InContainer.ps1 into build-containers\payload.
     3. For each -Image, starts a fresh mcr.microsoft.com/windows/servercore
        container with Hyper-V isolation and runs Test-InContainer.ps1 in it:
@@ -79,7 +80,8 @@ Write-Ok "Docker engine is running Windows containers"
 
 # ---- 1. Build ------------------------------------------------------------------
 $msiPath = Join-Path $RepoRoot "dist\hkdfguard-native-windows-$Version-win-x64.msi"
-$testExe = Join-Path $RepoRoot "build-release-x64\tests\test_roundtrip.exe"
+$testExes = @("test_roundtrip", "test_aead", "test_aead_sessions", "aead_unload_probe") |
+    ForEach-Object { Join-Path $RepoRoot "build-release-x64\tests\$_.exe" }
 if (-not $SkipBuild) {
     Write-Section "Building x64 Release and the MSI (unsigned)"
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "Build-Dist.ps1") -Arch x64
@@ -87,7 +89,7 @@ if (-not $SkipBuild) {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "Build-Msi.ps1") -Arch x64 -Version $Version -SkipBuild
     if ($LASTEXITCODE -ne 0) { throw "Build-Msi.ps1 failed (exit $LASTEXITCODE)" }
 }
-foreach ($p in $msiPath, $testExe) {
+foreach ($p in @($msiPath) + $testExes) {
     if (-not (Test-Path $p)) { throw "missing $p (run without -SkipBuild)" }
 }
 
@@ -97,7 +99,7 @@ $workRoot = Join-Path $RepoRoot "build-containers"
 $payload = Join-Path $workRoot "payload"
 if (Test-Path $payload) { Remove-Item -Recurse -Force $payload }
 New-Item -ItemType Directory -Force -Path $payload | Out-Null
-Copy-Item $msiPath, $testExe, (Join-Path $RepoRoot "tests\test_cli.ps1"), (Join-Path $RepoRoot "tests\container\Test-InContainer.ps1") $payload
+Copy-Item (@($msiPath) + $testExes + @((Join-Path $RepoRoot "tests\test_cli.ps1"), (Join-Path $RepoRoot "tests\KeyRootPaths.ps1"), (Join-Path $RepoRoot "tests\container\Test-InContainer.ps1"))) $payload
 Get-ChildItem $payload | ForEach-Object { Write-Host "  $($_.Name)" }
 
 # ---- 3. Run each server version ----------------------------------------------------

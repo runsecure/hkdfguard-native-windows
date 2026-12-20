@@ -1,7 +1,8 @@
 # Fuzzing the C ABI
 
 Coverage-guided fuzzing (libFuzzer, MSVC, with AddressSanitizer) of the
-library's C ABI and two of its internal parsers. Nothing here is part of the
+library's C ABI, two of its internal parsers, and the CLI's `decrypt`
+argument parser. Nothing here is part of the
 build that ships: the harnesses are built only with
 `-DHKDFGUARD_BUILD_FUZZERS=ON`, and the C ABI targets link the library's own
 sources - not `HkdfGuard.dll` - compiled with policy.h's test seams
@@ -21,8 +22,14 @@ two libraries have the same surface.
 | `fuzz_open_file` | `hkdfguard_open_file` on arbitrary file contents under eight file ACLs, and on arbitrary paths | the plaintext-key detector, an independent restatement of the payload's shape and `open_file` agree on what a key file is; a file another account may change is refused whatever it holds; every failure zeroes the buffer; a refused file's length never comes back through `BUFFER_TOO_SMALL`; no arbitrary path opens as a key file |
 | `fuzz_string_bounds` | every C string the ABI takes - the service (through each of the six functions that take one), a key file path, a principal - with no terminator, at the longest length allowed, one byte over, and with a NUL before more bytes | an unterminated or over-long string gets its documented refusal; the longest valid service name is not refused for its length; bytes after the first NUL change neither the status nor the output; the genuine string still works |
 | `fuzz_api_threads` | up to four threads at once, each a sequence of create_kek, kek_exists, kek_fingerprint, wrap, unwrap (genuine and corrupted payloads, short buffers), generate, open_file | every thread gets the answer the call gets alone: its own DEK back and never another thread's, a fingerprint that doesn't change, no KEK appearing for a service without one |
+| `fuzz_decrypt` | `hkdfguard_decrypt` under one fixed key file: the algorithm (any 16-bit number), AAD and value text from the input - arbitrary text, the spec's vectors, or a value the harness has just sealed, edited as text or as its decoded bytes - with every shape of service string and output buffer, NULL pointers and declared lengths shorter than the bytes | the checks before the key file answer in the documented order, the value's by an independent strict base64 decoder; past them, with a session, only `OK` or `CIPHERTEXT_AUTH_FAILED`, and `OK` only for exactly the value, algorithm and AAD the harness sealed, with its plaintext and nothing past it; every failure but `BUFFER_TOO_SMALL` zeroes the buffer; never `INTERNAL_ERROR` |
+| `fuzz_encrypt_round_trip` | `hkdfguard_encrypt` on arbitrary plaintext, AAD and algorithm, into every capacity, then `hkdfguard_decrypt` of what it wrote | the value is `HKDFGUARD_AEAD_VALUE_LEN(n)` characters of strict base64 of n + 28 bytes and a NUL, nothing past it written; it decrypts to the plaintext; one bit flipped, other AAD or the other algorithm fails the tag with the buffer zeroed; a capacity one short is `BUFFER_TOO_SMALL`; two encryptions use two nonces |
+| `fuzz_aead_threads` | up to four threads at once over three key files (two holding one DEK): round trips, decryptions of stored, tampered and other files' values, with refresh ticks, idle evictions, failing refreshes, a refresh revealing another DEK and key file replacements, driven by the harness on the test clock | a decryption that succeeds returns exactly what was sealed; with a session and nothing moving the clock, failing a refresh or replacing a key file, every call succeeds; with those, a call may also find its session suspended, or (opening a session during a replacement) the key file in use (`FILE_IO`), nothing else |
+| `fuzz_wrapped` | `hkdfguard_encrypt_wrapped`, `hkdfguard_decrypt_wrapped`, `hkdfguard_wrapped_key_release` and `hkdfguard_rewrap_dek` on the genuine payload, arbitrary bytes, and edited, cut and extended copies of it, declared at any length, with every shape of service string and output buffer; values sealed through the key file holding the same DEK | the checks before any session answer in the documented order (a payload over `HKDFGUARD_WRAPPED_MAX_LEN` is `PAYLOAD_MALFORMED` before it is parsed); only the genuine payload under its own service succeeds, and then always; a misshapen payload never reaches a provider; values cross between the payload and the key file; a re-wrap is 140 bytes that parse, keep `dek_created_at` and unwrap to the DEK; the payload is never modified; every failure but `BUFFER_TOO_SMALL` zeroes the buffer; release is OK for every well-formed call; never `INTERNAL_ERROR` |
+| `fuzz_cli_decrypt` | `hkdfguard decrypt`'s argument parser (`tools/hkdfguard_cli.cpp`, compiled in without its `wmain`): any arguments, as NUL-separated bytes, seeded from the vectors' CLI cases | it runs, asks for help or refuses exactly as an independent restatement of spec section 15.1's rules says, and on a run fills every field - the AAD included - as they say; it throws nothing but its own error type; a refusal never echoes the `--value` |
 | `fuzz_kek_dacl` | the two DACL walks that decide whether a KEK's access control is acceptable | no ACL Windows accepts crashes them or makes them read past an ACE; they refuse only with their documented codes |
 | `fuzz_v2_kdf` | payload version 2's SP 800-108 framing | two different (service, header) pairs never give the same block |
+| `fuzz_delivery_formats` | envelope delivery's parsers: envelope, unsigned envelope, `.dk` key file, replay state, signer public key | no parser reads past its input; an accepted `.dk` or state file re-serializes to itself |
 
 ## How a memory error is caught
 
@@ -84,7 +91,7 @@ the only argument to replay it.
 
 ## Seeds: the memory attacks, written down
 
-`Make-AbiSeeds.ps1` writes about 2,500 inputs for the C ABI targets, each
+`Make-AbiSeeds.ps1` writes about 2,900 inputs for the C ABI targets, each
 named for what it tries. The build runs it (into `tests\fuzz-seeds` in the
 build tree); the script is their source, so they are not checked in. It
 needs only the Windows PowerShell every Windows machine has.
@@ -113,6 +120,16 @@ needs only the Windows PowerShell every Windows machine has.
   sub-authorities, 15 and 16 sub-authorities, 255 and 256 bytes;
 - **threads**: every call on four threads at once, `create_kek` racing wrap,
   distinct DEKs per thread.
+- **encrypt and decrypt**: every valid, invalid and CLI case of the spec's
+  vectors (`docs/specs/aead-sessions-v1-vectors.json`, read by the script),
+  as text and with their plaintexts sealed by the harness; a sealed value
+  with its nonce, ciphertext or tag flipped, under the other algorithm or
+  AAD, cut, extended, with a line ending; text that isn't a value (empty,
+  under 28 bytes, unpadded, extra or misplaced padding, the `enc::v1::`
+  prefix, URL-safe, whitespace, a NUL, non-zero padding bits); every
+  algorithm number round the two; plaintext lengths round base64's groups
+  and the ciphers' blocks; threads racing round trips against idle
+  evictions, refresh ticks, failing refreshes and key file replacements.
 
 A seed is the encoding of its target's input (`fuzz_abi.h`'s `In`): when an
 input changes shape, its builder in `Make-AbiSeeds.ps1` changes with it. Add
@@ -120,6 +137,8 @@ a seed for every finding, named for it.
 
 `Make-Seeds.ps1` writes the few checked-in seeds of `fuzz_kek_dacl` and
 `fuzz_v2_kdf` (`corpus\`).
+`tests\gen_delivery_vectors.py` writes `fuzz_delivery_formats`'s seeds from the
+delivery vectors.
 
 ## Nightly campaigns
 

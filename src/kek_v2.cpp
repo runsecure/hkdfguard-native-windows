@@ -4,7 +4,9 @@
 #include "handle_traits.h" // ScopedNCryptProv, ScopedNCryptKey
 #include "key_acl.h"       // ApplyKeyAcl, ValidateKeyUseGroups, VerifyExistingKeyAcl, VerifyKeyAcl
 #include "policy.h"        // LoadEffectivePolicy, LoadKeyUseGroupsPolicy, LoadDeployerGroupsPolicy
+#include "reveal_staging.h" // HKDFGUARD_REVEAL_PROBE
 #include "sp800_108.h"
+#include "tpm_status.h"    // IsNoUsableTpmStatus
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -27,13 +29,19 @@ namespace hkdfguard {
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
         std::optional<std::string> g_test_tpm_unusable;
+        std::optional<int> g_test_tpm_fail_open_at;
+        int g_test_tpm_opens = 0;
+        std::optional<SECURITY_STATUS> g_test_tpm_finalize_status;
+        TestV2KekOpener g_test_kek_opener;
 #endif
 
         constexpr size_t kPrfLen = 32; // one HMAC-SHA-256 output
 
         // The TPM can't be used for version 2 at all, for `reason`: the
         // Platform Crypto Provider can't be opened, reports no TPM device, or
-        // can't create the KEK (with nothing left behind). The one failure
+        // can't create the KEK (with nothing left behind) for a status on
+        // tpm_status.h's allow-list or a key that came out other than asked
+        // for (remediation KEK-8). The one failure
         // PreferTpm answers by falling back to the software KSP, as version
         // 1's TpmUnusableError is. Its code is
         // HKDFGUARD_ERR_PROVIDER_UNAVAILABLE.
@@ -109,6 +117,13 @@ namespace hkdfguard {
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
                 if (g_test_tpm_unusable) {
                     throw V2TpmUnusable(*g_test_tpm_unusable);
+                }
+                if (g_test_tpm_fail_open_at) {
+                    ++g_test_tpm_opens;
+                    if (g_test_tpm_opens == *g_test_tpm_fail_open_at) {
+                        throw V2TpmUnusable("the Platform Crypto Provider can't be opened (simulated, open " +
+                                            std::to_string(g_test_tpm_opens) + ")");
+                    }
                 }
 #endif
                 const SECURITY_STATUS status = NCryptOpenStorageProvider(provider.put(), MS_PLATFORM_CRYPTO_PROVIDER, 0);
@@ -204,11 +219,17 @@ namespace hkdfguard {
                 throw HkdfGuardError(HKDFGUARD_ERR_KEK_INVALID, (what + " is exportable").c_str());
             }
 
+            // Skipped only when this caller may not read the ACL
+            // (KEK_ACCESS_DENIED); any other failure to check it fails the
+            // use (remediation KEK-5, as version 1's VerifyAclIfReadable).
             try {
                 VerifyExistingKeyAcl(key);
             } catch (const HkdfGuardError &e) {
                 if (e.code() == HKDFGUARD_ERR_KEK_INVALID) {
                     throw KekAccessControlError((what + "'s ACL: " + e.what()).c_str());
+                }
+                if (e.code() != HKDFGUARD_ERR_KEK_ACCESS_DENIED) {
+                    throw;
                 }
             }
         }
@@ -239,6 +260,46 @@ namespace hkdfguard {
             }
         }
 
+        // The TPM KEK's PRF: NCryptSignHash with the PCP's HMAC key is
+        // HMAC-SHA-256 of `block`, computed in the TPM. Exactly 32 bytes of
+        // output, always: given a shorter buffer the PCP reports success and
+        // 32 bytes without writing the result (observed on an AMD firmware
+        // TPM), so the size is never left to it.
+        void TpmPrf(NCRYPT_KEY_HANDLE key, const std::vector<uint8_t> &block, uint8_t out[kPrfLen]) {
+            DWORD got = 0;
+            const SECURITY_STATUS status =
+                NCryptSignHash(key, nullptr, const_cast<PBYTE>(block.data()), static_cast<DWORD>(block.size()), out,
+                               static_cast<DWORD>(kPrfLen), &got, NCRYPT_SILENT_FLAG);
+            if (status == NTE_PERM || status == static_cast<SECURITY_STATUS>(ERROR_ACCESS_DENIED)) {
+                ThrowForNCryptFailure(status, kProviderTypeTpm, "NCryptSignHash failed");
+            }
+            if (status != ERROR_SUCCESS || got != kPrfLen) {
+                SecureZeroMemory(out, kPrfLen);
+                throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, ("the TPM's HMAC failed (" + Hex32(status) + ")").c_str());
+            }
+        }
+
+        // The software KSP's derivation is checked against a known answer
+        // once per process, before the first software KEK is used.
+        void EnsureSoftwareKdfChecked() {
+            if (!g_kdf_known_answer_passed.load()) {
+                CheckSoftwareKdfImplementation();
+                g_kdf_known_answer_passed.store(true);
+            }
+        }
+
+        // A KEK's fingerprint, computed on the key handle already open.
+        void FingerprintOn(NCRYPT_KEY_HANDLE key, uint8_t provider_type, uint8_t out[kFingerprintLen]) {
+            SecureBuffer<32> value;
+            if (IsTpm(provider_type)) {
+                TpmPrf(key, FingerprintBlock(1), value.data());
+            } else {
+                EnsureSoftwareKdfChecked();
+                KspDerive(key, kFingerprintLabel, {}, value.data());
+            }
+            std::memcpy(out, value.data(), kFingerprintLen);
+        }
+
         // A version 2 TPM KEK: NCryptSignHash with the PCP's HMAC key is
         // HMAC-SHA-256 of its input, computed in the TPM. The input is at
         // most 196 bytes (a 128-byte service name), well under the 1,024 the
@@ -254,35 +315,16 @@ namespace hkdfguard {
                 VerifyKey(key_.get(), provider_.get(), kProviderTypeTpm);
             }
 
-            void Fingerprint(uint8_t out[kFingerprintLen]) override {
-                SecureBuffer<32> value;
-                Prf(FingerprintBlock(1), value.data());
-                std::memcpy(out, value.data(), kFingerprintLen);
-            }
+            void Fingerprint(uint8_t out[kFingerprintLen]) override { FingerprintOn(key_.get(), kProviderTypeTpm, out); }
 
-            void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen], SecureBuffer<32> &out) override {
-                Prf(WrapBlock(1, service, header, kHeaderLen), out.data());
+            void LabeledKey(std::string_view label, const std::string &service, const uint8_t header[kHeaderLen],
+                            std::span<uint8_t, 32> out) override {
+                HKDFGUARD_REVEAL_PROBE(out.data(), out.size(), "K_wrap");
+                const std::vector<uint8_t> context = WrapContext(service, header, kHeaderLen);
+                TpmPrf(key_.get(), Sp800108Block(1, label, context.data(), context.size()), out.data());
             }
 
         private:
-            // Exactly 32 bytes of output, always: given a shorter buffer the
-            // PCP reports success and 32 bytes without writing the result
-            // (observed on an AMD firmware TPM), so the size is never left
-            // to it.
-            void Prf(const std::vector<uint8_t> &block, uint8_t out[kPrfLen]) {
-                DWORD got = 0;
-                const SECURITY_STATUS status =
-                    NCryptSignHash(key_.get(), nullptr, const_cast<PBYTE>(block.data()), static_cast<DWORD>(block.size()),
-                                   out, static_cast<DWORD>(kPrfLen), &got, NCRYPT_SILENT_FLAG);
-                if (status == NTE_PERM || status == static_cast<SECURITY_STATUS>(ERROR_ACCESS_DENIED)) {
-                    ThrowForNCryptFailure(status, kProviderTypeTpm, "NCryptSignHash failed");
-                }
-                if (status != ERROR_SUCCESS || got != kPrfLen) {
-                    SecureZeroMemory(out, kPrfLen);
-                    throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, ("the TPM's HMAC failed (" + Hex32(status) + ")").c_str());
-                }
-            }
-
             ScopedNCryptProv provider_;
             ScopedNCryptKey key_;
         };
@@ -292,10 +334,7 @@ namespace hkdfguard {
         class SoftwareV2Kek : public V2Kek {
         public:
             explicit SoftwareV2Kek(const std::wstring &service) : V2Kek(kProviderTypeSoftware, kCurrentKeyId) {
-                if (!g_kdf_known_answer_passed.load()) {
-                    CheckSoftwareKdfImplementation();
-                    g_kdf_known_answer_passed.store(true);
-                }
+                EnsureSoftwareKdfChecked();
                 OpenProvider(kProviderTypeSoftware, provider_);
                 const SECURITY_STATUS status = OpenKey(provider_.get(), KeyName(service, kProviderTypeSoftware), key_);
                 if (status != ERROR_SUCCESS) {
@@ -304,14 +343,12 @@ namespace hkdfguard {
                 VerifyKey(key_.get(), provider_.get(), kProviderTypeSoftware);
             }
 
-            void Fingerprint(uint8_t out[kFingerprintLen]) override {
-                SecureBuffer<32> value;
-                KspDerive(key_.get(), kFingerprintLabel, {}, value.data());
-                std::memcpy(out, value.data(), kFingerprintLen);
-            }
+            void Fingerprint(uint8_t out[kFingerprintLen]) override { FingerprintOn(key_.get(), kProviderTypeSoftware, out); }
 
-            void WrappingKey(const std::string &service, const uint8_t header[kHeaderLen], SecureBuffer<32> &out) override {
-                KspDerive(key_.get(), kWrapLabel, WrapContext(service, header, kHeaderLen), out.data());
+            void LabeledKey(std::string_view label, const std::string &service, const uint8_t header[kHeaderLen],
+                            std::span<uint8_t, 32> out) override {
+                HKDFGUARD_REVEAL_PROBE(out.data(), out.size(), "K_wrap");
+                KspDerive(key_.get(), label, WrapContext(service, header, kHeaderLen), out.data());
             }
 
         private:
@@ -343,49 +380,90 @@ namespace hkdfguard {
             ThrowForNCryptFailure(status, provider_type, "NCryptOpenKey failed");
         }
 
-        // The provider couldn't create the KEK: on the TPM, the fallback-
-        // eligible V2TpmUnusable (nothing was left behind); on the software
-        // KSP, a provider error.
+        // The provider couldn't create the KEK (nothing was left behind): on
+        // the TPM, with a status that says it can't hold one at all
+        // (tpm_status.h), the fallback-eligible V2TpmUnusable; anything else
+        // - a busy or locked-out TPM - and on the software KSP, a provider
+        // error (remediation KEK-8).
         [[noreturn]] void CannotCreate(uint8_t provider_type, const std::string &step, SECURITY_STATUS status) {
             const std::string reason = step + " failed (" + Hex32(status) + ")";
-            if (IsTpm(provider_type)) {
+            if (IsTpm(provider_type) && IsNoUsableTpmStatus(status)) {
                 throw V2TpmUnusable("the TPM can't create the KEK: " + reason);
             }
-            throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR, ("creating the version 2 software KEK: " + reason).c_str());
+            throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR,
+                                 (std::string("creating the version 2 ") + Label(provider_type) + " KEK: " + reason).c_str());
+        }
+
+        // NCryptFinalizeKey, or on the TPM the status a test injects in its
+        // place (SetTestV2TpmFinalizeStatus), with the key left unfinalized.
+        SECURITY_STATUS FinalizeKey(NCRYPT_KEY_HANDLE key, uint8_t provider_type) {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+            if (IsTpm(provider_type) && g_test_tpm_finalize_status) {
+                return *g_test_tpm_finalize_status;
+            }
+#endif
+            (void)provider_type;
+            return NCryptFinalizeKey(key, NCRYPT_SILENT_FLAG);
         }
 
         // Creates the KEK on the provider if missing; verifies it if present.
         // Returns whether it created one, as version 1's CreateKekOnProvider,
         // whose rules it follows: an existing key is verified - its
-        // properties, every group the current policy names, and one PRF
+        // properties, the policy-independent ACL invariants, and one PRF
         // call - and never touched; a key this call creates is reopened and
-        // verified the same way, and deleted if it fails.
+        // verified the same way, its ACL against every group the current
+        // policy names, and deleted if it fails.
+        //
+        // Everything is checked on this one provider handle (remediation
+        // KEK-1): re-opening the provider could fail transiently, and that
+        // failure, for a key known to exist, must never look like "the TPM
+        // is unusable" - PreferTpm would then create a software KEK beside
+        // it. For the same reason, once a key is known to exist, a
+        // V2TpmUnusable from the checks becomes a plain PROVIDER_ERROR.
         bool CreateKekOn(const std::wstring &service, uint8_t provider_type, const std::vector<std::wstring> &groups) {
             ScopedNCryptProv provider;
             OpenProvider(provider_type, provider);
             const std::wstring name = KeyName(service, provider_type);
 
-            const auto verify = [&](NCRYPT_KEY_HANDLE key) {
-                VerifyKey(key, provider.get(), provider_type);
-                VerifyKeyAcl(key, groups);
-                uint8_t fingerprint[kFingerprintLen];
-                OpenKek(service, provider_type)->Fingerprint(fingerprint);
+            // `fresh`: a key this call created, whose ACL must hold every
+            // group the policy names. An existing key gets the
+            // policy-independent ACL invariants only, as version 1's
+            // (remediation KEK-2): a KeyUseGroups entry added since it was
+            // made leaves its ACL alone, by design.
+            const auto verify = [&](NCRYPT_KEY_HANDLE key, bool fresh) {
+                try {
+                    VerifyKey(key, provider.get(), provider_type);
+                    if (fresh) {
+                        VerifyKeyAcl(key, groups);
+                    } else {
+                        VerifyExistingKeyAcl(key);
+                    }
+                    uint8_t fingerprint[kFingerprintLen];
+                    FingerprintOn(key, provider_type, fingerprint);
+                } catch (const V2TpmUnusable &e) {
+                    throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR, e.what());
+                }
             };
-            // An existing KEK - found now, or created concurrently below.
-            const auto verify_existing = [&] {
+            // A KEK known to exist - created concurrently below, or by this
+            // call - on a fresh key handle.
+            const auto verify_existing = [&](bool fresh) {
                 ScopedNCryptKey existing;
                 const SECURITY_STATUS status = OpenKey(provider.get(), name, existing);
                 if (status != ERROR_SUCCESS) {
-                    ThrowForNCryptFailure(status, provider_type, "NCryptOpenKey failed");
+                    try {
+                        ThrowForNCryptFailure(status, provider_type, "NCryptOpenKey failed");
+                    } catch (const V2TpmUnusable &e) {
+                        throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR, e.what());
+                    }
                 }
-                verify(existing.get());
+                verify(existing.get(), fresh);
             };
 
             {
                 ScopedNCryptKey existing;
                 const SECURITY_STATUS status = OpenKey(provider.get(), name, existing);
                 if (status == ERROR_SUCCESS) {
-                    verify(existing.get());
+                    verify(existing.get(), false);
                     return false;
                 }
                 // Only "absent" proceeds to creation; NTE_PERM (a key this
@@ -401,7 +479,7 @@ namespace hkdfguard {
                 IsTpm(provider_type) ? NCRYPT_HMAC_SHA256_ALGORITHM : NCRYPT_SP800108_CTR_HMAC_ALGORITHM, name.c_str(), 0,
                 NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
             if (status == NTE_EXISTS) {
-                verify_existing();
+                verify_existing(false);
                 return false;
             }
             if (status != ERROR_SUCCESS) {
@@ -433,23 +511,21 @@ namespace hkdfguard {
             }
             try {
                 ApplyKeyAcl(key.get(), groups);
-            } catch (const HkdfGuardError &e) {
-                // Only the provider refusing the security descriptor is a
-                // provider capability; a key-use group that stopped resolving
-                // would fail on the software KSP just the same.
-                if (IsTpm(provider_type) && e.code() == HKDFGUARD_ERR_PROVIDER_ERROR) {
-                    throw V2TpmUnusable(std::string("the TPM can't create the KEK: ") + e.what());
-                }
-                throw;
+            } catch (const ProviderStatusError &e) {
+                // Only the provider refusing the security descriptor, with a
+                // status that says it can't, is a provider capability; a
+                // key-use group that stopped resolving would fail on the
+                // software KSP just the same.
+                CannotCreate(provider_type, "applying the key ACL", e.status());
             }
 
             // Finalizing a machine key is what needs elevation.
-            status = NCryptFinalizeKey(key.get(), NCRYPT_SILENT_FLAG);
+            status = FinalizeKey(key.get(), provider_type);
             if (status == NTE_PERM || status == static_cast<SECURITY_STATUS>(ERROR_ACCESS_DENIED)) {
                 ThrowForNCryptFailure(status, provider_type, "NCryptFinalizeKey failed");
             }
             if (status == NTE_EXISTS) {
-                verify_existing();
+                verify_existing(false);
                 return false;
             }
             if (status != ERROR_SUCCESS) {
@@ -460,7 +536,7 @@ namespace hkdfguard {
             // values on the creation handle (kek_store.cpp) - and deleted, on
             // its creation handle, if it fails.
             try {
-                verify_existing();
+                verify_existing(true);
             } catch (const HkdfGuardError &e) {
                 const SECURITY_STATUS deleted = NCryptDeleteKey(key.get(), 0);
                 key.release(); // NCryptDeleteKey invalidates the handle even on failure
@@ -469,15 +545,24 @@ namespace hkdfguard {
                 if (deleted != ERROR_SUCCESS) {
                     throw HkdfGuardError(e.code(), e.what());
                 }
-                // A key the TPM made but that isn't what was asked for, or
-                // won't compute, is the TPM's failure. One that fails only on
-                // its ACL isn't: the software KSP would fail the same way.
+                // A key the TPM made that isn't what was asked for
+                // (KEK_INVALID: its algorithm, usage, hardware backing or
+                // export policy) is the TPM's lasting failure. A property
+                // the TPM couldn't report, or an HMAC it couldn't compute,
+                // may be a busy TPM, and one that fails only on its ACL
+                // would fail on the software KSP the same way: neither
+                // falls back (remediation KEK-8).
                 const bool acl_only = dynamic_cast<const KekAccessControlError *>(&e) != nullptr;
-                if (IsTpm(provider_type) && !acl_only &&
-                    (e.code() == HKDFGUARD_ERR_PROVIDER_ERROR || e.code() == HKDFGUARD_ERR_CRYPTO_ERROR ||
-                     e.code() == HKDFGUARD_ERR_KEK_INVALID)) {
+                if (IsTpm(provider_type) && !acl_only && e.code() == HKDFGUARD_ERR_KEK_INVALID) {
                     throw V2TpmUnusable(std::string("the TPM's new KEK failed its checks: ") + e.what());
                 }
+                throw;
+            } catch (...) {
+                // Anything else (std::bad_alloc) leaves the key just as
+                // unverified: deleted the same way, never fallback-eligible
+                // (remediation KEK-6).
+                (void)NCryptDeleteKey(key.get(), 0);
+                key.release();
                 throw;
             }
             return true;
@@ -552,7 +637,7 @@ namespace hkdfguard {
             }
         };
         // The fingerprint, and a wrap context with a header of every byte
-        // value 0..39.
+        // value 0..47.
         const std::string service = "hkdfguard.kat";
         uint8_t kat_header[kHeaderLen];
         for (size_t i = 0; i < kHeaderLen; ++i) {
@@ -600,6 +685,14 @@ namespace hkdfguard {
         throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "invalid key storage policy");
     }
 
+    bool V2TpmKekExists(const std::wstring &service) {
+        try {
+            return KekExistsOn(service, kProviderTypeTpm);
+        } catch (const V2TpmUnusable &) {
+            return false; // no usable TPM: it holds no KEK this host can be using
+        }
+    }
+
     void CreateV2Kek(const std::wstring &service) {
         const std::vector<std::wstring> groups = AclGroups();
         switch (RequirePolicy()) {
@@ -626,10 +719,13 @@ namespace hkdfguard {
                     // The fallback (event 1001 if it creates the software
                     // KEK): the TPM is unusable and holds no KEK of this
                     // service - CreateKekOn throws V2TpmUnusable only before
-                    // a key is found, or after deleting one it just made. An
-                    // existing TPM KEK that fails its checks, or a TPM KEK
-                    // this caller may not open, propagates instead: a
-                    // software KEK beside it would split the service.
+                    // a key is found, or after deleting one it just made.
+                    // Once a TPM KEK is known to exist, every check runs on
+                    // the provider handle that found it, and any failure is
+                    // a plain error (remediation KEK-1). An existing TPM KEK
+                    // that fails its checks, or a TPM KEK this caller may
+                    // not open, propagates: a software KEK beside it would
+                    // split the service.
                     if (CreateKekOn(service, kProviderTypeSoftware, groups)) {
                         LogKekCreated(service, kProviderTypeSoftware, e.code());
                     }
@@ -642,6 +738,11 @@ namespace hkdfguard {
     }
 
     std::unique_ptr<V2Kek> OpenV2KekForWrap(const std::wstring &service) {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        if (g_test_kek_opener) {
+            return g_test_kek_opener(service);
+        }
+#endif
         switch (RequirePolicy()) {
             case KeyStoragePolicy::RequireTpm:
                 return OpenTpmKekOrReport(service);
@@ -669,6 +770,15 @@ namespace hkdfguard {
     }
 
     std::unique_ptr<V2Kek> OpenV2KekForUnwrap(const std::wstring &service, uint8_t provider_type, uint32_t key_id) {
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        if (g_test_kek_opener) {
+            if (key_id != kCurrentKeyId) {
+                throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "unrecognized key id");
+            }
+            (void)provider_type;
+            return g_test_kek_opener(service);
+        }
+#endif
         const KeyStoragePolicy policy = RequirePolicy();
         if (key_id != kCurrentKeyId) {
             throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "unrecognized key id");
@@ -762,5 +872,24 @@ namespace hkdfguard {
     void SetTestV2TpmUnusable(std::optional<std::string> reason) {
         g_test_tpm_unusable = std::move(reason);
     }
+
+    void SetTestV2TpmFailOpenAt(std::optional<int> nth) {
+        g_test_tpm_fail_open_at = nth;
+        g_test_tpm_opens = 0;
+    }
+
+    void SetTestV2TpmFinalizeStatus(std::optional<long> status) {
+        g_test_tpm_finalize_status = status;
+    }
+
+    void SetTestV2KekOpener(TestV2KekOpener opener) {
+        g_test_kek_opener = std::move(opener);
+    }
 #endif
 } // namespace hkdfguard
+
+// The marker tests/test_no_seams.ps1 and Build-Dist.ps1 look for.
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+#include "test_seam_marker.h"
+HKDFGUARD_TEST_SEAM_MARKER(kek_v2)
+#endif

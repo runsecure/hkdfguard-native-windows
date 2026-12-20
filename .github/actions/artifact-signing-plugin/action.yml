@@ -1,0 +1,44 @@
+# The signtool plugin for Artifact Signing (Azure.CodeSigning.Dlib.dll),
+# taken from Microsoft's NuGet package rather than the client tools MSI,
+# which installs the same files but can hang in InstallFinalize on hosted
+# runners. signtool itself comes from the runner's Windows SDK. Sets
+# HKDFGUARD_SIGNING_DLIB for the job's later steps.
+#
+# Shared by release.yml's two signing jobs. Pinned by version and by the
+# package's SHA-256, and the plugin must carry a valid Microsoft Authenticode
+# signature. To move to a newer version, update both, check the new
+# package's plugin the same way, and update the same pins (plus the plugin's
+# own SHA-256) in scripts/ArtifactSigning.ps1, which local signing uses.
+name: Get the Artifact Signing plugin
+description: Downloads the hash-pinned Artifact Signing signtool plugin and sets HKDFGUARD_SIGNING_DLIB.
+runs:
+  using: composite
+  steps:
+    - name: Get the Artifact Signing plugin
+      shell: powershell
+      run: |
+        $ErrorActionPreference = "Stop"
+        # Windows PowerShell's progress display makes Invoke-WebRequest
+        # many times slower on larger downloads.
+        $ProgressPreference = "SilentlyContinue"
+        $version = "1.0.146"
+        $sha256 = "7761E5D8F31E54B764DA21D33CD8B0A2940E1B05526C7DFCB5E94B0431426F70"
+        $pkg = Join-Path $env:RUNNER_TEMP "microsoft.artifactsigning.client.$version.zip"
+        $dir = Join-Path $env:RUNNER_TEMP "ArtifactSigningClient"
+        function Step([string]$what) { Write-Host ("[{0:HH:mm:ss}] {1}" -f (Get-Date), $what) }
+        Step "Downloading Microsoft.ArtifactSigning.Client $version"
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/$version/microsoft.artifactsigning.client.$version.nupkg" -OutFile $pkg
+        $actual = (Get-FileHash -Path $pkg -Algorithm SHA256).Hash
+        if ($actual -ne $sha256) {
+          throw "Microsoft.ArtifactSigning.Client $version has SHA-256 $actual, not the pinned $sha256."
+        }
+        Step "Package matches the pinned SHA-256; extracting"
+        Expand-Archive -Path $pkg -DestinationPath $dir -Force
+        $dlib = Join-Path $dir "bin\x64\Azure.CodeSigning.Dlib.dll"
+        if (-not (Test-Path $dlib)) { throw "bin\x64\Azure.CodeSigning.Dlib.dll is missing from the package" }
+        $sig = Get-AuthenticodeSignature -FilePath $dlib
+        if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "O=Microsoft Corporation") {
+          throw "The Artifact Signing plugin is not validly signed by Microsoft ($($sig.Status): $($sig.SignerCertificate.Subject))."
+        }
+        Step "Artifact Signing plugin: $dlib"
+        "HKDFGUARD_SIGNING_DLIB=$dlib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

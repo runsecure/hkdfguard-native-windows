@@ -18,11 +18,19 @@
 //   inspect <path>           inspect=<win32> owner=<sid> sha256=<hex> - the
 //                            file's owner and content hash, as this account
 //                            (a key file's DACL may not admit the test's admin)
+//   kekacl <service>         tpm=<open>/<read> software=<open>/<read> - the
+//                            NCrypt statuses (hex) of opening the service's
+//                            version 2 KEK on each provider and reading its
+//                            DACL, as this account; <read> is "-" when the
+//                            open failed. Plain NCrypt, not the library: what
+//                            the KEK ACL check swallows depends on it
+//                            (remediation KEK-5).
 #include "hkdfguard.h"
 
 #include <windows.h>
 #include <aclapi.h>
 #include <bcrypt.h>
+#include <ncrypt.h>
 #include <sddl.h>
 
 #include <cstdio>
@@ -32,6 +40,7 @@
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "ncrypt.lib")
 
 namespace {
     int OpenFile(const char *path, std::vector<uint8_t> &payload) {
@@ -109,13 +118,41 @@ namespace {
         }
         return ERROR_SUCCESS;
     }
+    // "<open>/<read>": opening `key_name` on `provider_name` as a machine
+    // key, and reading its DACL.
+    std::string KekAclStatus(LPCWSTR provider_name, const std::wstring &key_name) {
+        char text[32];
+        NCRYPT_PROV_HANDLE provider = 0;
+        SECURITY_STATUS open = NCryptOpenStorageProvider(&provider, provider_name, 0);
+        NCRYPT_KEY_HANDLE key = 0;
+        if (open == ERROR_SUCCESS) {
+            open = NCryptOpenKey(provider, &key, key_name.c_str(), 0, NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG);
+        }
+        if (open != ERROR_SUCCESS) {
+            if (provider) NCryptFreeObject(provider);
+            std::snprintf(text, sizeof text, "0x%08X/-", static_cast<unsigned>(open));
+            return text;
+        }
+        DWORD size = 0;
+        SECURITY_STATUS read =
+            NCryptGetProperty(key, NCRYPT_SECURITY_DESCR_PROPERTY, nullptr, 0, &size, DACL_SECURITY_INFORMATION);
+        if (read == ERROR_SUCCESS) {
+            std::vector<BYTE> sd(size);
+            read = NCryptGetProperty(key, NCRYPT_SECURITY_DESCR_PROPERTY, sd.data(), size, &size,
+                                     DACL_SECURITY_INFORMATION);
+        }
+        NCryptFreeObject(key);
+        NCryptFreeObject(provider);
+        std::snprintf(text, sizeof text, "0x%08X/0x%08X", static_cast<unsigned>(open), static_cast<unsigned>(read));
+        return text;
+    }
 } // namespace
 
 namespace {
 int RunProbe(int argc, char *argv[]) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: role_probe model | open <path> | unwrap <service> <path> | ephemeral <service> | "
-                             "plant <src> <dir> <name> | overwrite <path> | inspect <path>\n");
+                             "plant <src> <dir> <name> | overwrite <path> | inspect <path> | kekacl <service>\n");
         return 2;
     }
     const std::string command = argv[1];
@@ -178,6 +215,14 @@ int RunProbe(int argc, char *argv[]) {
         std::string owner, sha256;
         DWORD err = Inspect(argv[2], owner, sha256);
         std::printf("inspect=%lu owner=%s sha256=%s\n", err, owner.c_str(), sha256.c_str());
+        return 0;
+    }
+    if (command == "kekacl" && argc == 3) {
+        std::wstring service;
+        for (const char *c = argv[2]; *c; ++c) service += static_cast<wchar_t>(*c);
+        const std::wstring prefix = L"hkdfguardwin_" + service + L"_v1_";
+        std::printf("tpm=%s software=%s\n", KekAclStatus(MS_PLATFORM_CRYPTO_PROVIDER, prefix + L"hmac").c_str(),
+                    KekAclStatus(MS_KEY_STORAGE_PROVIDER, prefix + L"kdf").c_str());
         return 0;
     }
     std::fprintf(stderr, "role_probe: unknown command or wrong argument count\n");

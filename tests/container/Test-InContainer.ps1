@@ -11,8 +11,10 @@
     What a fresh server deployment would actually go through:
       1. msiexec /i the MSI; check the files, the InstallPath value, the event
          log source registration and the HkdfGuardUsers group it creates.
-      2. Run test_roundtrip.exe with only the installed folder on the DLL
-         search path, so it exercises the installed HkdfGuard.dll.
+      2. Run test_roundtrip.exe, test_aead.exe and test_aead_sessions.exe
+         (encrypt/decrypt and their sessions, with aead_unload_probe.exe)
+         with only the installed folder on the DLL search path, so they
+         exercise the installed HkdfGuard.dll.
       3. Run tests\test_cli.ps1 against the installed CLI.
       4. Check the audit events render through the registered event source.
       5. msiexec /x; check the files and InstallPath are gone and the
@@ -22,7 +24,9 @@
     Provider - the same as a VM or server without a vTPM.
 
 .PARAMETER Payload
-    Read-only folder holding the MSI, test_roundtrip.exe and test_cli.ps1.
+    Read-only folder holding the MSI, test_roundtrip.exe, test_aead.exe,
+    test_aead_sessions.exe, aead_unload_probe.exe, test_cli.ps1 and the
+    KeyRootPaths.ps1 it dot-sources.
 
 .PARAMETER Out
     Writable folder for logs (install/uninstall logs, test output).
@@ -110,24 +114,33 @@ Check ($LASTEXITCODE -eq 0) "local group HkdfGuardUsers exists"
 
 $testStart = Get-Date
 
-# ---- 2. test_roundtrip against the installed DLL -------------------------------
-# Copied to its own folder with no DLL beside it, and only the install folder
-# added to PATH, so the loader can only find the installed HkdfGuard.dll.
-Write-Section "test_roundtrip.exe (installed DLL)"
+# ---- 2. The test executables against the installed DLL --------------------------
+# Copied to their own folder with no DLL beside them, and only the install
+# folder added to PATH, so the loader can only find the installed
+# HkdfGuard.dll. test_aead and test_aead_sessions compile their own copy of
+# the library with its test seams, and call the installed DLL too;
+# aead_unload_probe loads the installed DLL by its full path.
 $work = $Work
 New-Item -ItemType Directory -Force -Path $work | Out-Null
-Copy-Item (Join-Path $Payload "test_roundtrip.exe") $work -Force
-$savedPath = $env:PATH
-$env:PATH = "$InstallDir;$env:PATH"
-try {
-    & (Join-Path $work "test_roundtrip.exe") 2>&1 | Tee-Object -FilePath "$Out\test_roundtrip.log" | Out-Host
-    $roundtripExit = $LASTEXITCODE
-} finally {
-    $env:PATH = $savedPath
+function Invoke-TestExe([string]$Name, [string[]]$Arguments = @()) {
+    Write-Section "$Name.exe (installed DLL)"
+    Copy-Item (Join-Path $Payload "$Name.exe") $work -Force
+    $savedPath = $env:PATH
+    $env:PATH = "$InstallDir;$env:PATH"
+    try {
+        & (Join-Path $work "$Name.exe") @Arguments 2>&1 | Tee-Object -FilePath "$Out\$Name.log" | Out-Host
+        $exit = $LASTEXITCODE
+    } finally {
+        $env:PATH = $savedPath
+    }
+    $fails = @(Select-String -Path "$Out\$Name.log" -Pattern '^\[FAIL\] (.*)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
+    foreach ($f in $fails) { Write-Host "  failed check: $f" -ForegroundColor Red }
+    Check ($exit -eq 0) "$Name.exe exits 0 (got $exit, $($fails.Count) failed check(s))"
 }
-$roundtripFails = @(Select-String -Path "$Out\test_roundtrip.log" -Pattern '^\[FAIL\] (.*)$' | ForEach-Object { $_.Matches[0].Groups[1].Value })
-foreach ($f in $roundtripFails) { Write-Host "  failed check: $f" -ForegroundColor Red }
-Check ($roundtripExit -eq 0) "test_roundtrip.exe exits 0 (got $roundtripExit, $($roundtripFails.Count) failed check(s))"
+Invoke-TestExe "test_roundtrip"
+Invoke-TestExe "test_aead"
+Copy-Item (Join-Path $Payload "aead_unload_probe.exe") $work -Force
+Invoke-TestExe "test_aead_sessions" @("--probe", (Join-Path $work "aead_unload_probe.exe"))
 
 # ---- 3. test_cli.ps1 against the installed CLI ----------------------------------
 Write-Section "test_cli.ps1 (installed CLI)"
@@ -164,6 +177,13 @@ Check ($LASTEXITCODE -eq 0) "icacls /inheritance:r /grant:r prepares the key fol
 & icacls.exe $keyDir /setowner "*S-1-5-32-544" /T *>> "$Out\chain-icacls.log"
 Check ($LASTEXITCODE -eq 0) "icacls /setowner Administrators on $keyDir"
 $keyFile = Join-Path $keyDir "chain.key"
+# Key files are read and written only under KeyRootPaths (default
+# %SystemDrive%\HkdfGuardKeys): this folder. The container is thrown away
+# afterwards, so it is not put back. The ProgramData copy below is outside
+# it, and still FILE_UNTRUSTED (-39): trust is judged first.
+$rootsKey = "HKLM:\Software\Policies\HkdfGuard"
+if (-not (Test-Path $rootsKey)) { New-Item -Path $rootsKey | Out-Null }
+New-ItemProperty -Path $rootsKey -Name KeyRootPaths -PropertyType MultiString -Value @($keyDir) -Force | Out-Null
 
 # The same wrap into a folder made under C:\ProgramData with its default,
 # inherited permissions is refused up front - before the DEK is read - with
@@ -201,6 +221,17 @@ Copy-Item -LiteralPath $keyFile -Destination $defaultKey
 $plainFile = Join-Path $keyDir "plain.key"
 [IO.File]::WriteAllBytes($plainFile, (New-Object byte[] 32))
 
+# Under the production security model (the CI runners' model) a key file must
+# carry its own protected ACL, as wrap writes it; one that inherits from its
+# folder is refused as untrusted (-39) before its size is looked at. A file
+# copied or written here inherits, so give both test files the protected
+# SYSTEM/Administrators ACL: the plaintext check must see plain.key, and the
+# ProgramData copy must be refused for its folders, not for its own ACL.
+foreach ($protectedFile in @($plainFile, $defaultKey)) {
+    & icacls.exe $protectedFile /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" *> $null
+    Check ($LASTEXITCODE -eq 0) "test setup: icacls /inheritance:r gives $protectedFile its own protected ACL"
+}
+
 # The P/Invoke calls run in a CHILD PowerShell process: a loaded DLL stays
 # loaded until its process exits, so loading HkdfGuard.dll here would hold it
 # in use through the uninstall below, and on a machine with an interactive
@@ -227,15 +258,15 @@ public static class InstalledHkdfGuard {
 "@
 function Result([bool]$ok, [string]$what) { Write-Output ("RESULT|{0}|{1}" -f [int]$ok, $what) }
 function Open-WrappedFile([string]$path) {
-    $buf = New-Object byte[] 132
-    $len = 132
+    $buf = New-Object byte[] 140
+    $len = 140
     $rc = [InstalledHkdfGuard]::hkdfguard_open_file([Text.Encoding]::UTF8.GetBytes($path + [char]0), $buf, [ref]$len)
     return [PSCustomObject]@{ Rc = $rc; Len = $len; Bytes = $buf }
 }
 
 $opened = Open-WrappedFile $KeyFile
 $onDisk = [IO.File]::ReadAllBytes($KeyFile)
-Result ($opened.Rc -eq 0 -and $opened.Len -eq 132) "hkdfguard_open_file reads the CLI's file (rc $($opened.Rc), $($opened.Len) bytes)"
+Result ($opened.Rc -eq 0 -and $opened.Len -eq 140) "hkdfguard_open_file reads the CLI's file (rc $($opened.Rc), $($opened.Len) bytes)"
 Result ([Convert]::ToBase64String($opened.Bytes) -eq [Convert]::ToBase64String($onDisk)) "hkdfguard_open_file returns the file's wrapped bytes unchanged"
 $plain = New-Object byte[] 32
 $plainLen = 32
@@ -244,7 +275,7 @@ Result ($rc -eq 0 -and [Convert]::ToBase64String($plain) -eq $dekBase64) "a sepa
 [Array]::Clear($plain, 0, $plain.Length)
 
 $opened = Open-WrappedFile $PlainFile
-Result ($opened.Rc -eq -37 -and $opened.Len -eq 132) "hkdfguard_open_file reports a 32-byte file as HKDFGUARD_ERR_FILE_PLAINTEXT_KEY (rc $($opened.Rc)), out_len unchanged"
+Result ($opened.Rc -eq -37 -and $opened.Len -eq 140) "hkdfguard_open_file reports a 32-byte file as HKDFGUARD_ERR_FILE_PLAINTEXT_KEY (rc $($opened.Rc)), out_len unchanged"
 
 $opened = Open-WrappedFile $DefaultKeyFile
 Result ($opened.Rc -eq -39) "hkdfguard_open_file refuses the same key file under C:\ProgramData as HKDFGUARD_ERR_FILE_UNTRUSTED (rc $($opened.Rc)): Users may create entries there"

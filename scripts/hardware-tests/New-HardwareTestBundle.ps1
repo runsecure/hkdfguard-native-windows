@@ -44,11 +44,15 @@ $files = @(
     "$build\tests\v2_provider_probe.exe",
     "$build\tests\test_v2_kek.exe",
     "$build\tests\test_roundtrip.exe",
+    "$build\tests\test_aead.exe",
+    "$build\tests\test_aead_sessions.exe",
+    "$build\tests\aead_unload_probe.exe",
     "$build\tests\test_harden_process.exe",
     "$build\tests\role_probe.exe",
     "$repo\tests\test_cli.ps1",
     "$repo\tests\test_cli_v2.ps1",
     "$repo\tests\test_roles.ps1",
+    "$repo\tests\KeyRootPaths.ps1", # dot-sourced by test_cli.ps1 and test_roles.ps1 from their own folder
     "$PSScriptRoot\Run-HardwareTests.ps1",
     "$PSScriptRoot\README.md"
 )

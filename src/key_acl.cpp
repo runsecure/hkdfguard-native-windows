@@ -6,6 +6,7 @@
 #include <lm.h>   // NetLocalGroupGetMembers - ResolveDeployerPrincipals
 #include <sddl.h> // ConvertStringSidToSidW
 
+#include <algorithm> // std::ranges::any_of
 #include <cstring> // memcmp - IsDomainUsersRid compares SID identifier authorities
 #include <cwchar> // _wcsicmp
 #include <optional>
@@ -89,6 +90,11 @@ namespace hkdfguard {
             WinNTLMAuthenticationSid,     // S-1-5-64-10 "NTLM Authentication"
             WinSChannelAuthenticationSid, // S-1-5-64-14 "SChannel Authentication"
             WinDigestAuthenticationSid,   // S-1-5-64-21 "Digest Authentication"
+            WinThisOrganizationCertificateSid, // S-1-5-65-1 "This Organization Certificate": every certificate logon in the forest
+            // The asserted-identity groups (remediation KEK-3): every token
+            // has exactly one, by how its identity was established.
+            WinAuthenticationAuthorityAssertedSid, // S-1-18-1: every domain-authenticated token
+            WinAuthenticationServiceAssertedSid,   // S-1-18-2: every S4U token
         };
 
         // Over-broad principals with no WELL_KNOWN_SID_TYPE constant of their
@@ -110,8 +116,10 @@ namespace hkdfguard {
         // so it is recognized by shape: an NT-authority SID of five
         // sub-authorities starting with 21 and ending in RID 513. Domain
         // groups are refused anyway by IsHostLocalAccountDomain; this check
-        // closes the local one, which that test accepts.
-        bool IsDomainUsersRid(PSID sid) {
+        // closes the local one, which that test accepts. RIDs 514 ("Domain
+        // Guests", every guest) and 515 ("Domain Computers", every machine
+        // account) are the same shape and as broad (remediation KEK-3).
+        bool IsDomainWideGroupRid(PSID sid) {
             static const SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
             if (!IsValidSid(sid)) {
                 return false;
@@ -124,8 +132,10 @@ namespace hkdfguard {
             if (*count != 5) {
                 return false;
             }
+            const DWORD rid = *GetSidSubAuthority(sid, 4);
             return *GetSidSubAuthority(sid, 0) == SECURITY_NT_NON_UNIQUE &&
-                   *GetSidSubAuthority(sid, 4) == DOMAIN_GROUP_RID_USERS;
+                   (rid == DOMAIN_GROUP_RID_USERS || rid == DOMAIN_GROUP_RID_GUESTS ||
+                    rid == DOMAIN_GROUP_RID_COMPUTERS);
         }
     } // namespace
 
@@ -134,7 +144,7 @@ namespace hkdfguard {
     // (VerifyExistingKeyAcl) and hkdfguard.exe's --group check, so none of
     // them can disagree about what counts as over-broad.
     bool IsOverBroadSid(PSID sid) {
-        if (IsDomainUsersRid(sid)) {
+        if (IsDomainWideGroupRid(sid)) {
             return true;
         }
 
@@ -354,7 +364,16 @@ namespace hkdfguard {
             SID_NAME_USE sidType = SidTypeUnknown;
             std::wstring domain;
 
-            if (!TryLookupAccountName(accountName, sid, sidType, domain) ||
+            // Qualified with this machine's name, so the lookup reads only
+            // the local account database: an unqualified name that isn't
+            // found locally is next looked for in the domain, which asks a
+            // domain controller - and waits on it when it's unreachable.
+            const std::wstring computer = LocalComputerName();
+            const std::wstring qualified =
+                computer.empty() || accountName.find(L'\\') != std::wstring::npos
+                    ? accountName
+                    : computer + L"\\" + accountName;
+            if (!TryLookupAccountName(qualified, sid, sidType, domain) ||
                 !IsGroupSidType(sidType) ||
                 !IsHostLocalAccountDomain(domain)) {
                 return std::nullopt;
@@ -462,56 +481,14 @@ namespace hkdfguard {
         std::vector<BYTE> BuildSecurityDescriptor(
             const std::vector<std::wstring> &additionalGroups) {
             std::vector<EXPLICIT_ACCESSW> entries;
-
-            auto systemSid =
-                    CreateWellKnownSidBuffer(
-                        WinLocalSystemSid);
-
-            AddFullControlAce(
-                entries,
-                systemSid);
-
-            auto adminSid =
-                    CreateWellKnownSidBuffer(
-                        WinBuiltinAdministratorsSid);
-
-            AddFullControlAce(
-                entries,
-                adminSid);
-
-            std::vector<SidBuffer> optionalSids;
-
-            if (auto group =
-                    TryResolveAccountSid(
-                        kHkdfGuardAdminsGroup)) {
-                optionalSids.push_back(
-                    std::move(*group));
-
-                AddFullControlAce(
-                    entries,
-                    optionalSids.back());
+            // The same principals VerifyKekDaclGrants requires, so the two
+            // can't drift apart.
+            KekPrincipals principals = ExpectedKekPrincipals(additionalGroups);
+            for (SidBuffer &sid: principals.fullControl) {
+                AddFullControlAce(entries, sid);
             }
-
-            for (const wchar_t *keyUseGroup: {kHkdfGuardUsersGroup, kHkdfGuardDeployersGroup}) {
-                if (auto group =
-                        TryResolveAccountSid(
-                            keyUseGroup)) {
-                    optionalSids.push_back(
-                        std::move(*group));
-
-                    AddKeyUseAce(
-                        entries,
-                        optionalSids.back());
-                }
-            }
-
-            for (const auto &name: additionalGroups) {
-                optionalSids.push_back(
-                    ResolveKeyUseGroupSid(name));
-
-                AddKeyUseAce(
-                    entries,
-                    optionalSids.back());
+            for (SidBuffer &sid: principals.keyUse) {
+                AddKeyUseAce(entries, sid);
             }
 
             PACL acl = nullptr;
@@ -628,9 +605,10 @@ namespace hkdfguard {
                     DACL_SECURITY_INFORMATION);
 
         if (status != ERROR_SUCCESS) {
-            throw HkdfGuardError(
+            throw ProviderStatusError(
                 HKDFGUARD_ERR_PROVIDER_ERROR,
-                "failed to apply key ACL");
+                "failed to apply key ACL",
+                status);
         }
     }
 
@@ -789,6 +767,36 @@ namespace hkdfguard {
         std::vector<BYTE> descriptor;
         PACL acl = ReadKeyDacl(key, descriptor, HKDFGUARD_ERR_PROVIDER_ERROR);
         VerifyKekDaclGrants(acl, additionalGroups);
+        // And the invariants an existing KEK is held to, so a provider that
+        // added an over-broad or unexaminable entry to the ACL it was given
+        // can't produce a KEK every later use refuses (remediation KEK-7).
+        // Reported as a provider failure, as a missing grant is: the key is
+        // this call's own, and is deleted.
+        try {
+            VerifyExistingKekDacl(acl);
+        } catch (const HkdfGuardError &e) {
+            throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR, e.what());
+        }
+    }
+
+    KekPrincipals ExpectedKekPrincipals(
+        const std::vector<std::wstring> &additionalGroups) {
+        KekPrincipals principals;
+        principals.fullControl.push_back(CreateWellKnownSidBuffer(WinLocalSystemSid));
+        principals.fullControl.push_back(CreateWellKnownSidBuffer(WinBuiltinAdministratorsSid));
+        // Optional groups: only if they resolve.
+        if (auto sid = TryResolveAccountSid(kHkdfGuardAdminsGroup)) {
+            principals.fullControl.push_back(std::move(*sid));
+        }
+        for (const wchar_t *keyUseGroup: {kHkdfGuardUsersGroup, kHkdfGuardDeployersGroup}) {
+            if (auto sid = TryResolveAccountSid(keyUseGroup)) {
+                principals.keyUse.push_back(std::move(*sid));
+            }
+        }
+        for (const auto &group: additionalGroups) {
+            principals.keyUse.push_back(ResolveKeyUseGroupSid(group));
+        }
+        return principals;
     }
 
     void VerifyKekDaclGrants(
@@ -800,39 +808,60 @@ namespace hkdfguard {
                 "key ACL missing or NULL");
         }
 
-        VerifyPrincipalPresent(
-            acl,
-            CreateWellKnownSidBuffer(
-                WinLocalSystemSid));
-
-        VerifyPrincipalPresent(
-            acl,
-            CreateWellKnownSidBuffer(
-                WinBuiltinAdministratorsSid));
-
-        // Optional groups: checked only if they resolve.
-        if (auto sid =
-                TryResolveAccountSid(
-                    kHkdfGuardAdminsGroup)) {
-            VerifyPrincipalPresent(
-                acl,
-                *sid);
-        }
-
-        for (const wchar_t *keyUseGroup: {kHkdfGuardUsersGroup, kHkdfGuardDeployersGroup}) {
-            if (auto sid =
-                    TryResolveAccountSid(
-                        keyUseGroup)) {
-                VerifyPrincipalPresent(
-                    acl,
-                    *sid);
+        const KekPrincipals expected = ExpectedKekPrincipals(additionalGroups);
+        for (const auto *list: {&expected.fullControl, &expected.keyUse}) {
+            for (const SidBuffer &sid: *list) {
+                VerifyPrincipalPresent(acl, sid);
             }
         }
 
-        for (const auto &group: additionalGroups) {
-            VerifyPrincipalPresent(
-                acl,
-                ResolveKeyUseGroupSid(group));
+        const auto contains = [](const std::vector<SidBuffer> &list, PSID sid) {
+            return std::ranges::any_of(list, [sid](const SidBuffer &entry) {
+                return EqualSid(const_cast<BYTE *>(entry.data()), sid) != FALSE;
+            });
+        };
+
+        // Nothing else: the DACL a fresh key carries is exactly the one
+        // ApplyKeyAcl wrote (remediation KEK-7). Neither provider adds an
+        // entry of its own.
+        for (DWORD i = 0; i < acl->AceCount; ++i) {
+            void *ace = nullptr;
+            if (!GetAce(acl, i, &ace)) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL contains an unreadable entry");
+            }
+            const auto *header = static_cast<const ACE_HEADER *>(ace);
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL contains an entry other than a plain allow entry");
+            }
+            if (header->AceFlags != 0) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL contains an inherited or inheritable entry");
+            }
+            auto *allowed = static_cast<ACCESS_ALLOWED_ACE *>(ace);
+            const PSID sid = &allowed->SidStart;
+            if (!IsValidSid(sid)) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL contains an entry with an invalid SID");
+            }
+            if (contains(expected.fullControl, sid)) {
+                continue;
+            }
+            if (!contains(expected.keyUse, sid)) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL grants access to a principal the policy doesn't name");
+            }
+            if ((allowed->Mask & ~kKekUseStoredAccess) != 0) {
+                throw HkdfGuardError(
+                    HKDFGUARD_ERR_PROVIDER_ERROR,
+                    "new key's ACL grants a key-use group more than read access");
+            }
         }
     }
 
@@ -845,15 +874,25 @@ namespace hkdfguard {
     }
 
     namespace {
+        // Whether `sid` is one service's own SID (NT SERVICE\x,
+        // S-1-5-80-<...>), which names exactly one service.
+        bool IsServiceSid(PSID sid) {
+            const SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
+            const SID_IDENTIFIER_AUTHORITY *authority = GetSidIdentifierAuthority(sid);
+            return std::memcmp(authority, &nt, sizeof(nt)) == 0 && *GetSidSubAuthorityCount(sid) >= 2 &&
+                   *GetSidSubAuthority(sid, 0) == SECURITY_SERVICE_ID_BASE_RID;
+        }
+
         // Whether a direct member of a deployer group may be trusted to have
         // written a key file: a single account, never a group. Trusted: a
-        // user account, and an individual service's own SID (NT SERVICE\x,
-        // S-1-5-80-<...>) - which Windows reports as a well-known group but
-        // which names exactly one service. Never trusted: a nested group of
-        // any kind (local, domain or well-known - Authenticated Users,
-        // Domain Users, ...), whose members would otherwise all become key
-        // file authors, nor anything over-broad, nor a member whose type
-        // couldn't be determined (deleted, unknown, unresolvable).
+        // user account, and an individual service's own SID - which Windows
+        // reports as a well-known group, and which must be reported so: a
+        // service SID whose type is unknown or deleted is not trusted. Never
+        // trusted: a nested group of any kind (local, domain or well-known -
+        // Authenticated Users, Domain Users, ...), whose members would
+        // otherwise all become key file authors, nor anything over-broad,
+        // nor a member whose type couldn't be determined (deleted, unknown,
+        // unresolvable).
         bool IsTrustableDeployerMember(PSID member, SID_NAME_USE use) {
             if (IsOverBroadSid(member)) {
                 return false;
@@ -861,10 +900,7 @@ namespace hkdfguard {
             if (use == SidTypeUser) {
                 return true;
             }
-            const SID_IDENTIFIER_AUTHORITY nt = SECURITY_NT_AUTHORITY;
-            const SID_IDENTIFIER_AUTHORITY *authority = GetSidIdentifierAuthority(member);
-            return std::memcmp(authority, &nt, sizeof(nt)) == 0 && *GetSidSubAuthorityCount(member) >= 2 &&
-                   *GetSidSubAuthority(member, 0) == SECURITY_SERVICE_ID_BASE_RID;
+            return use == SidTypeWellKnownGroup && IsServiceSid(member);
         }
 
         // Appends the SID of every direct member of the local group `sid`
@@ -917,7 +953,15 @@ namespace hkdfguard {
         }
     } // namespace
 
-    std::vector<std::vector<BYTE>> ResolveDeployerPrincipals(
+    std::optional<std::vector<BYTE>> FindHkdfGuardDeployersSid() {
+        try {
+            return TryResolveAccountSid(kHkdfGuardDeployersGroup);
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    DeployerPrincipals ResolveDeployerPrincipals(
         const std::vector<std::wstring> &deployerGroups) {
         std::vector<SidBuffer> groups;
         if (auto fixed = TryResolveAccountSid(kHkdfGuardDeployersGroup)) {
@@ -927,10 +971,16 @@ namespace hkdfguard {
             groups.push_back(ResolveKeyUseGroupSid(entry));
         }
 
-        std::vector<SidBuffer> principals;
-        for (const SidBuffer &group: groups) {
-            principals.push_back(group);
-            AppendDirectMembers(group, principals);
+        DeployerPrincipals principals;
+        for (SidBuffer &group: groups) {
+            AppendDirectMembers(group, principals.members);
+            // A DeployerGroups entry naming one service (NT SERVICE\x) is
+            // a single account, not a group anyone else can be put in.
+            if (IsServiceSid(group.data())) {
+                principals.members.push_back(std::move(group));
+            } else {
+                principals.groups.push_back(std::move(group));
+            }
         }
         return principals;
     }
