@@ -10,3 +10,5 @@
 #
 # With no key listed, every release fails at tag-signature and nothing is
 # signed.
+
+tojamismis@msn.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIATMuO0nCDR4uaCYiY+iBWiS4xXxmnu1zHff9UIgMiqL torin@torinblair.com
