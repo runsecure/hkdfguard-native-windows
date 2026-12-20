@@ -31,32 +31,19 @@ inline bool IsElevated() {
            elevation.TokenIsElevated != 0;
 }
 
-// Sets a REG_DWORD under HKLM\Software\Policies\HkdfGuard for as long as
-// the object lives - or until restore() - and then puts back whatever was
+// Sets a value under HKLM\Software\Policies\HkdfGuard for as long as the
+// object lives - or until restore() - and then puts back whatever was
 // there: the old value, or nothing. HkdfGuard.dll reads the real registry,
 // so this is how a section pins the policy it tests (see policy.h). Needs
-// elevation; active() says whether it took effect.
-class ScopedMachinePolicyDword {
+// elevation; active() says whether it took effect. The two below set a
+// REG_DWORD and a REG_MULTI_SZ.
+class ScopedMachinePolicyValue {
 public:
-    ScopedMachinePolicyDword(const wchar_t* name, DWORD value) : name_(name) {
-        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Policies\\HkdfGuard", 0, nullptr, 0,
-                            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key_, nullptr) != ERROR_SUCCESS) {
-            key_ = nullptr;
-            return;
-        }
-        DWORD size = 0;
-        if (RegQueryValueExW(key_, name_, nullptr, &old_type_, nullptr, &size) == ERROR_SUCCESS) {
-            old_.resize(size);
-            had_old_ = RegQueryValueExW(key_, name_, nullptr, &old_type_, old_.data(), &size) == ERROR_SUCCESS;
-        }
-        active_ = RegSetValueExW(key_, name_, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value)) ==
-                  ERROR_SUCCESS;
-    }
-    ~ScopedMachinePolicyDword() { restore(); }
-    ScopedMachinePolicyDword(const ScopedMachinePolicyDword&) = delete;
-    ScopedMachinePolicyDword& operator=(const ScopedMachinePolicyDword&) = delete;
-    ScopedMachinePolicyDword(ScopedMachinePolicyDword&&) = delete;
-    ScopedMachinePolicyDword& operator=(ScopedMachinePolicyDword&&) = delete;
+    ~ScopedMachinePolicyValue() { restore(); }
+    ScopedMachinePolicyValue(const ScopedMachinePolicyValue&) = delete;
+    ScopedMachinePolicyValue& operator=(const ScopedMachinePolicyValue&) = delete;
+    ScopedMachinePolicyValue(ScopedMachinePolicyValue&&) = delete;
+    ScopedMachinePolicyValue& operator=(ScopedMachinePolicyValue&&) = delete;
 
     [[nodiscard]] bool active() const { return active_; }
 
@@ -72,6 +59,21 @@ public:
         RegCloseKey(key_);
         key_ = nullptr;
         active_ = false;
+    }
+
+protected:
+    ScopedMachinePolicyValue(const wchar_t* name, DWORD type, const BYTE* data, DWORD size) : name_(name) {
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Policies\\HkdfGuard", 0, nullptr, 0,
+                            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key_, nullptr) != ERROR_SUCCESS) {
+            key_ = nullptr;
+            return;
+        }
+        DWORD old_size = 0;
+        if (RegQueryValueExW(key_, name_, nullptr, &old_type_, nullptr, &old_size) == ERROR_SUCCESS) {
+            old_.resize(old_size);
+            had_old_ = RegQueryValueExW(key_, name_, nullptr, &old_type_, old_.data(), &old_size) == ERROR_SUCCESS;
+        }
+        active_ = RegSetValueExW(key_, name_, 0, type, data, size) == ERROR_SUCCESS;
     }
 
 private:
@@ -83,58 +85,32 @@ private:
     std::vector<BYTE> old_;
 };
 
-// The same, for a REG_MULTI_SZ: `values` stored as one list.
-class ScopedMachinePolicyMultiSz {
+class ScopedMachinePolicyDword : public ScopedMachinePolicyValue {
 public:
-    ScopedMachinePolicyMultiSz(const wchar_t* name, const std::vector<std::wstring>& values) : name_(name) {
-        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Policies\\HkdfGuard", 0, nullptr, 0,
-                            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key_, nullptr) != ERROR_SUCCESS) {
-            key_ = nullptr;
-            return;
-        }
-        DWORD size = 0;
-        if (RegQueryValueExW(key_, name_, nullptr, &old_type_, nullptr, &size) == ERROR_SUCCESS) {
-            old_.resize(size);
-            had_old_ = RegQueryValueExW(key_, name_, nullptr, &old_type_, old_.data(), &size) == ERROR_SUCCESS;
-        }
+    ScopedMachinePolicyDword(const wchar_t* name, DWORD value)
+        : ScopedMachinePolicyValue(name, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value)) {}
+};
+
+// `values` stored as one list.
+class ScopedMachinePolicyMultiSz : public ScopedMachinePolicyValue {
+public:
+    ScopedMachinePolicyMultiSz(const wchar_t* name, const std::vector<std::wstring>& values)
+        : ScopedMachinePolicyMultiSz(name, Join(values)) {}
+
+private:
+    ScopedMachinePolicyMultiSz(const wchar_t* name, const std::wstring& joined)
+        : ScopedMachinePolicyValue(name, REG_MULTI_SZ, reinterpret_cast<const BYTE*>(joined.data()),
+                                   static_cast<DWORD>(joined.size() * sizeof(wchar_t))) {}
+
+    static std::wstring Join(const std::vector<std::wstring>& values) {
         std::wstring joined;
         for (const std::wstring& v : values) {
             joined += v;
             joined.push_back(L'\0');
         }
         joined.push_back(L'\0');
-        active_ = RegSetValueExW(key_, name_, 0, REG_MULTI_SZ, reinterpret_cast<const BYTE*>(joined.data()),
-                                 static_cast<DWORD>(joined.size() * sizeof(wchar_t))) == ERROR_SUCCESS;
+        return joined;
     }
-    ~ScopedMachinePolicyMultiSz() { restore(); }
-    ScopedMachinePolicyMultiSz(const ScopedMachinePolicyMultiSz&) = delete;
-    ScopedMachinePolicyMultiSz& operator=(const ScopedMachinePolicyMultiSz&) = delete;
-    ScopedMachinePolicyMultiSz(ScopedMachinePolicyMultiSz&&) = delete;
-    ScopedMachinePolicyMultiSz& operator=(ScopedMachinePolicyMultiSz&&) = delete;
-
-    [[nodiscard]] bool active() const { return active_; }
-
-    void restore() {
-        if (key_ == nullptr) return;
-        if (active_) {
-            if (had_old_) {
-                RegSetValueExW(key_, name_, 0, old_type_, old_.data(), static_cast<DWORD>(old_.size()));
-            } else {
-                RegDeleteValueW(key_, name_);
-            }
-        }
-        RegCloseKey(key_);
-        key_ = nullptr;
-        active_ = false;
-    }
-
-private:
-    const wchar_t* name_;
-    HKEY key_ = nullptr;
-    bool active_ = false;
-    bool had_old_ = false;
-    DWORD old_type_ = 0;
-    std::vector<BYTE> old_;
 };
 
 // The folder the tests keep their key files under, as KeyRootPaths names

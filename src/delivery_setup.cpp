@@ -1,6 +1,7 @@
 #include "delivery_setup.h"
 
 #include "../include/hkdfguard.h"
+#include "delivery_common.h" // Fail, Utf8, Win32Text, NotFound
 #include "hkdf_errors.h"
 #include "key_file.h" // CheckObjectTrust, CheckKeyFileMedia, TrustScope
 #include "no_follow_open.h"
@@ -31,43 +32,10 @@ namespace hkdfguard::delivery {
             "Administrators can; `hkdfguard setup-delivery-dirs` (run by every install, upgrade and repair)\r\n"
             "puts it back.\r\n";
 
-        [[noreturn]] void Fail(int32_t code, const std::string &message) {
-            throw HkdfGuardError(code, message.c_str());
-        }
-
-        std::string Utf8(const std::wstring &wide) {
-            if (wide.empty()) {
-                return {};
-            }
-            const int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0,
-                                                nullptr, nullptr);
-            if (len <= 0) {
-                return "(unprintable path)";
-            }
-            std::string out(static_cast<size_t>(len), '\0');
-            WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), len, nullptr,
-                                nullptr);
-            return out;
-        }
-
-        std::string Win32Text(DWORD error) {
-            wchar_t *buffer = nullptr;
-            const DWORD len = FormatMessageW(
-                FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
-                error, 0, reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
-            std::wstring text = len != 0 && buffer != nullptr ? std::wstring(buffer, len) : std::wstring();
-            if (buffer != nullptr) {
-                LocalFree(buffer);
-            }
-            while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L'.')) {
-                text.pop_back();
-            }
-            return (text.empty() ? std::string("error") : Utf8(text)) + " (" + std::to_string(error) + ")";
-        }
-
-        bool NotFound(DWORD error) {
-            return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
-        }
+        using common::Fail;
+        using common::NotFound;
+        using common::Utf8;
+        using common::Win32Text;
 
         // A failure to open or change an object: access refused means the
         // caller isn't SYSTEM or an elevated administrator.

@@ -128,6 +128,7 @@
 #include "delivery_setup.h"  // SetUpDeliveryDirs - setup-delivery-dirs
 #include "delivery_store.h"  // RenameThroughHandle - rewrap's replacement of the key file
 #include "service_name.h"    // NormalizeService
+#include "status_names.h"    // StatusCodeName - decrypt's messages name the code
 #include "wire_format.h"     // kTotalLen
 #include "hkdf_errors.h"  // hkdfguard::HkdfGuardError
 #include "kek_v2.h"  // InspectV2Kek, DeleteV2Kek
@@ -1267,57 +1268,8 @@ namespace {
     // The status code's name in include/hkdfguard.h, for messages that name
     // it (decrypt's, per section 15.6).
     std::string StatusName(int32_t code) {
-        switch (code) {
-            case HKDFGUARD_OK: return "HKDFGUARD_OK";
-            case HKDFGUARD_ERR_INVALID_ARGUMENT: return "HKDFGUARD_ERR_INVALID_ARGUMENT";
-            case HKDFGUARD_ERR_BUFFER_TOO_SMALL: return "HKDFGUARD_ERR_BUFFER_TOO_SMALL";
-            case HKDFGUARD_ERR_PROVIDER_UNAVAILABLE: return "HKDFGUARD_ERR_PROVIDER_UNAVAILABLE";
-            case HKDFGUARD_ERR_PROVIDER_ERROR: return "HKDFGUARD_ERR_PROVIDER_ERROR";
-            case HKDFGUARD_ERR_CRYPTO_ERROR: return "HKDFGUARD_ERR_CRYPTO_ERROR";
-            case HKDFGUARD_ERR_INTERNAL_ERROR: return "HKDFGUARD_ERR_INTERNAL_ERROR";
-            case HKDFGUARD_ERR_INVALID_SERVICE_NAME: return "HKDFGUARD_ERR_INVALID_SERVICE_NAME";
-            case HKDFGUARD_ERR_POLICY_INVALID: return "HKDFGUARD_ERR_POLICY_INVALID";
-            case HKDFGUARD_ERR_PAYLOAD_MALFORMED: return "HKDFGUARD_ERR_PAYLOAD_MALFORMED";
-            case HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED: return "HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED";
-            case HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED: return "HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED";
-            case HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED: return "HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED";
-            case HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH: return "HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH";
-            case HKDFGUARD_ERR_KEK_NOT_FOUND: return "HKDFGUARD_ERR_KEK_NOT_FOUND";
-            case HKDFGUARD_ERR_KEK_ACCESS_DENIED: return "HKDFGUARD_ERR_KEK_ACCESS_DENIED";
-            case HKDFGUARD_ERR_KEK_INVALID: return "HKDFGUARD_ERR_KEK_INVALID";
-            case HKDFGUARD_ERR_PROCESS_HARDENING_FAILED: return "HKDFGUARD_ERR_PROCESS_HARDENING_FAILED";
-            case HKDFGUARD_ERR_FILE_NOT_FOUND: return "HKDFGUARD_ERR_FILE_NOT_FOUND";
-            case HKDFGUARD_ERR_FILE_ACCESS_DENIED: return "HKDFGUARD_ERR_FILE_ACCESS_DENIED";
-            case HKDFGUARD_ERR_FILE_IO: return "HKDFGUARD_ERR_FILE_IO";
-            case HKDFGUARD_ERR_FILE_TOO_SHORT: return "HKDFGUARD_ERR_FILE_TOO_SHORT";
-            case HKDFGUARD_ERR_FILE_TOO_LONG: return "HKDFGUARD_ERR_FILE_TOO_LONG";
-            case HKDFGUARD_ERR_FILE_PLAINTEXT_KEY: return "HKDFGUARD_ERR_FILE_PLAINTEXT_KEY";
-            case HKDFGUARD_ERR_FILE_MALFORMED: return "HKDFGUARD_ERR_FILE_MALFORMED";
-            case HKDFGUARD_ERR_FILE_UNTRUSTED: return "HKDFGUARD_ERR_FILE_UNTRUSTED";
-            case HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS: return "HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS";
-            case HKDFGUARD_ERR_WIN_GROUP_INVALID: return "HKDFGUARD_ERR_WIN_GROUP_INVALID";
-            case HKDFGUARD_ERR_SESSION_SUSPENDED: return "HKDFGUARD_ERR_SESSION_SUSPENDED";
-            case HKDFGUARD_ERR_SESSION_LIMIT_REACHED: return "HKDFGUARD_ERR_SESSION_LIMIT_REACHED";
-            case HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED: return "HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED";
-            case HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED: return "HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED";
-            case HKDFGUARD_ERR_CIPHERTEXT_MALFORMED: return "HKDFGUARD_ERR_CIPHERTEXT_MALFORMED";
-            case HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED: return "HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED";
-            case HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED: return "HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED";
-            case HKDFGUARD_ERR_KEY_ROTATION_REQUIRED: return "HKDFGUARD_ERR_KEY_ROTATION_REQUIRED";
-            case HKDFGUARD_ERR_PAYLOAD_EXPIRED: return "HKDFGUARD_ERR_PAYLOAD_EXPIRED";
-            case HKDFGUARD_ERR_DELIVERY_UNSUPPORTED: return "HKDFGUARD_ERR_DELIVERY_UNSUPPORTED";
-            case HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND: return "HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND";
-            case HKDFGUARD_ERR_ENVELOPE_MALFORMED: return "HKDFGUARD_ERR_ENVELOPE_MALFORMED";
-            case HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE: return "HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE";
-            case HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY: return "HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY";
-            case HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED: return "HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED";
-            case HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID: return "HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID";
-            case HKDFGUARD_ERR_ENVELOPE_EXPIRED: return "HKDFGUARD_ERR_ENVELOPE_EXPIRED";
-            case HKDFGUARD_ERR_ENVELOPE_REPLAYED: return "HKDFGUARD_ERR_ENVELOPE_REPLAYED";
-            case HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED: return "HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED";
-            case HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED: return "HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED";
-            default: return "status " + std::to_string(code);
-        }
+        const char *name = hkdfguard::StatusCodeName(code);
+        return name != nullptr ? std::string(name) : "status " + std::to_string(code);
     }
 
     std::string DescribeStatus(int32_t code) {
@@ -2718,12 +2670,15 @@ namespace {
         }
     }
 
+    hkdfguard_nofollow::Handle OpenInputFile(const std::string &flag, const std::string &path);
+
     // Reads the DEK's base64 text from --dek-file into `scratch`. The path
     // rules are the key file's (see "The output path must be a real file"
-    // above), checked before and on the open handle:
-    //   - on a local drive: never UNC, a mapped network drive or a device,
-    //     decided before anything is opened, so this process never connects
-    //     or authenticates to a server named in the path;
+    // above), checked before and on the open handle by OpenInputFile:
+    //   - exact names, and on a local drive: never UNC, a mapped network
+    //     drive or a device, decided before anything is opened, so this
+    //     process never connects or authenticates to a server named in the
+    //     path;
     //   - reached by the walk (WalkToParent): no symbolic link or junction
     //     above it is ever followed, so nothing is opened on another machine;
     //   - a regular file, opened without following a reparse point;
@@ -2733,36 +2688,7 @@ namespace {
     // Unlike the key file, a hard link isn't refused: nothing here writes
     // through it.
     void ReadDekFile(const std::string &path, DekScratch &scratch) {
-        const std::string what = "--dek-file " + path;
-        RequireLocalDrivePath(path, what);
-        const std::string expected = FullPath(path);
-        hkdfguard_nofollow::FolderChain chain = WalkToParent(expected, what);
-
-        hkdfguard_nofollow::Handle file;
-        DWORD err = 0;
-        if (!hkdfguard_nofollow::OpenRelative(
-                chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, 0, nullptr, file, err)) {
-            throw CliError("failed to open " + what + ": " + FormatWin32Error(err));
-        }
-        if (GetFileType(file.get()) != FILE_TYPE_DISK) {
-            throw CliError("--dek-file " + path + " is not a regular file");
-        }
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(file.get(), &info)) {
-            throw CliError("failed to examine --dek-file " + path + ": " + FormatWin32Error(GetLastError()));
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-            throw CliError("--dek-file " + path + " is a symbolic link, junction or other reparse point; refusing to follow it");
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            throw CliError("--dek-file " + path + " is not a regular file");
-        }
-        const std::string actual = TrimTrailingSeparators(FinalPathOfHandle(file.get(), path));
-        if (!EqualsIgnoreCase(actual, TrimTrailingSeparators(expected))) {
-            throw CliError(
-                what + " uses an 8.3 short name (such as PROGRA~1), resolving to \"" + actual +
-                "\"; give its full local path");
-        }
+        const hkdfguard_nofollow::Handle file = OpenInputFile("--dek-file", path);
         RequireTrustedDekFile(file.get(), path);
         ReadBoundedInto(file.get(), "--dek-file", scratch);
     }
@@ -3671,6 +3597,7 @@ namespace {
     // by (see ReadDekFile): exact names, a local drive, reached by the walk
     // without following a link, a regular file that is not itself a
     // reparse point, and no 8.3 short name. `what` is "<flag> <path>".
+    // A folder opens, and is then refused as "not a regular file".
     hkdfguard_nofollow::Handle OpenInputFile(const std::string &flag, const std::string &path) {
         const std::string what = flag + " " + path;
         RequireExactPathNames(path, what);
@@ -3679,8 +3606,8 @@ namespace {
         hkdfguard_nofollow::FolderChain chain = WalkToParent(expected, what);
         hkdfguard_nofollow::Handle file;
         DWORD err = 0;
-        if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN,
-                                              FILE_NON_DIRECTORY_FILE, nullptr, file, err)) {
+        if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, 0,
+                                              nullptr, file, err)) {
             throw CliError("failed to open " + what + ": " + FormatWin32Error(err));
         }
         if (GetFileType(file.get()) != FILE_TYPE_DISK) {
@@ -4376,38 +4303,8 @@ namespace {
     // a regular file opened as itself, no 8.3 short name - but not its owner
     // and ACL rule: this file holds ciphertext (section 15.2).
     size_t ReadValueFile(const std::string &path, const WipedRegion &region) {
-        const std::string what = "--value-file " + path;
-        RequireExactPathNames(path, what);
-        RequireLocalDrivePath(path, what);
-        const std::string expected = FullPath(path);
-        hkdfguard_nofollow::FolderChain chain = WalkToParent(expected, what);
-
-        hkdfguard_nofollow::Handle file;
-        DWORD err = 0;
-        if (!hkdfguard_nofollow::OpenRelative(
-                chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, 0, nullptr, file, err)) {
-            throw CliError("failed to open " + what + ": " + FormatWin32Error(err));
-        }
-        if (GetFileType(file.get()) != FILE_TYPE_DISK) {
-            throw CliError(what + " is not a regular file");
-        }
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(file.get(), &info)) {
-            throw CliError("failed to examine " + what + ": " + FormatWin32Error(GetLastError()));
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-            throw CliError(what + " is a symbolic link, junction or other reparse point; refusing to follow it");
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            throw CliError(what + " is not a regular file");
-        }
-        const std::string actual = TrimTrailingSeparators(FinalPathOfHandle(file.get(), path));
-        if (!EqualsIgnoreCase(actual, TrimTrailingSeparators(expected))) {
-            throw CliError(
-                what + " uses an 8.3 short name (such as PROGRA~1), resolving to \"" + actual +
-                "\"; give its full local path");
-        }
-        return ReadValueBounded(file.get(), what, region);
+        const hkdfguard_nofollow::Handle file = OpenInputFile("--value-file", path);
+        return ReadValueBounded(file.get(), "--value-file " + path, region);
     }
 
     // The value's text from stdin or --value-file, in `region`, less one

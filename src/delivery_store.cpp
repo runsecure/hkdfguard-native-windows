@@ -1,6 +1,7 @@
 #include "delivery_store.h"
 
 #include "../include/hkdfguard.h"
+#include "delivery_common.h" // Fail, Utf8, Win32Text, NotFound
 #include "hkdf_errors.h"
 #include "key_file.h" // CheckObjectTrust, TrustScope
 #include "policy.h"   // LoadSecurityModel
@@ -37,46 +38,13 @@ namespace hkdfguard::delivery {
         std::optional<std::chrono::milliseconds> g_test_lock_wait;
 #endif
 
-        [[noreturn]] void Fail(int32_t code, const std::string &message) {
-            throw HkdfGuardError(code, message.c_str());
-        }
-
-        std::string Utf8(const std::wstring &wide) {
-            if (wide.empty()) {
-                return {};
-            }
-            const int len = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0,
-                                                nullptr, nullptr);
-            if (len <= 0) {
-                return "(unprintable path)";
-            }
-            std::string out(static_cast<size_t>(len), '\0');
-            WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), len, nullptr,
-                                nullptr);
-            return out;
-        }
+        using common::Fail;
+        using common::NotFound;
+        using common::Utf8;
+        using common::Win32Text;
 
         std::wstring Wide(const std::string &ascii) {
             return {ascii.begin(), ascii.end()}; // service names are ASCII (service_name.h)
-        }
-
-        std::string Win32Text(DWORD error) {
-            wchar_t *buffer = nullptr;
-            const DWORD len = FormatMessageW(
-                FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
-                error, 0, reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
-            std::wstring text = len != 0 && buffer != nullptr ? std::wstring(buffer, len) : std::wstring();
-            if (buffer != nullptr) {
-                LocalFree(buffer);
-            }
-            while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L'.')) {
-                text.pop_back();
-            }
-            return (text.empty() ? std::string("error") : Utf8(text)) + " (" + std::to_string(error) + ")";
-        }
-
-        bool NotFound(DWORD error) {
-            return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
         }
 
         // How to create the delivery directory and its state directory: the
