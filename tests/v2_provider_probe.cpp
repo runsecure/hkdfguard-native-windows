@@ -44,6 +44,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility> // std::cmp_*
 #include <vector>
 
 namespace {
@@ -360,7 +361,7 @@ void SoftwareKsp() {
         matched += ok ? 1 : 0;
         if (!ok) Info("KSP: known answer differs for a " + std::to_string(len) + "-byte service name");
     }
-    Check(matched == static_cast<int>(sizeof(lengths) / sizeof(lengths[0])),
+    Check(std::cmp_equal(matched, sizeof(lengths) / sizeof(lengths[0])),
           "KSP: the derivation equals HMAC-SHA-256 over the hand-built wrap block, service names of 0 to 128 bytes "
           "(inputs of 68 to 196 bytes)");
     Bytes fingerprint;
@@ -440,7 +441,7 @@ void PlatformCryptoProvider() {
         good += ok ? 1 : 0;
         if (!ok) Info("PCP: a " + std::to_string(len) + "-byte input misbehaves (" + Status(signed_status) + ")");
     }
-    Check(good == static_cast<int>(sizeof(lengths) / sizeof(lengths[0])),
+    Check(std::cmp_equal(good, sizeof(lengths) / sizeof(lengths[0])),
           "PCP: NCryptSignHash gives 32 bytes, deterministic and changed by the first and last input byte, for "
           "inputs of 1 to 1,024 bytes");
     {

@@ -31,6 +31,11 @@ namespace hkdfguard {
     // rather than measuring memory for a terminator.
     constexpr std::string_view kWrapLabel = "hkdfguard-wrap-v1";
     constexpr std::string_view kFingerprintLabel = "hkdfguard-kek-fingerprint-v1";
+    // Envelope delivery (docs/specs/dek-delivery-v1.md section 5.1): a
+    // delivery key's 64-byte seed is sealed exactly as a DEK is wrapped,
+    // under this label instead of kWrapLabel, so no wrapping key of one can
+    // ever be the other's.
+    constexpr std::string_view kDeliveryKeyLabel = "hkdfguard-delivery-key-v1";
     constexpr uint32_t kKdfOutputBits = 256; // [L]_32: every output is 32 bytes
 
     // One SP 800-108 counter-mode block for `label` and `context`.

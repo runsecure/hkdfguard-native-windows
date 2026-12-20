@@ -110,7 +110,16 @@ $RECYCLE.BIN/
 # Distribution Folder
 dist/
 
-# WiX extension cache (restored by scripts/Build-Msi.ps1 from the version
-# pinned there; the WiX tool itself is pinned in dotnet-tools.json)
+# WiX extension cache left by older versions of scripts/Build-Msi.ps1 (it now
+# runs WiX from hash-pinned packages in %LOCALAPPDATA%\HkdfGuard\wix)
 .wix/
 *.wixpdb
+
+# libFuzzer artifacts (a run writes them to its working folder). Replay one
+# with the target (tests/fuzz/README.md); a real finding becomes a fix and
+# a seed, never a tracked artifact.
+crash-*
+leak-*
+timeout-*
+oom-*
+slow-unit-*

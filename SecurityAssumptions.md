@@ -41,8 +41,10 @@ defended against:
   can substitute an older payload for the same service, and unwrap will
   return that older DEK. The defense is the wrapped file's ACL, which `hkdfguard_open_file` enforces (section 15) (owner
   read/write, one group read-only - see the CLI's `--group`), not the
-  payload format. An application that needs to refuse old DEKs must check
-  that itself, after unwrapping.
+  payload format. Since ADR-0005 every payload carries an authenticated
+  `dek_created_at`, and the optional `PayloadMaxAgeSeconds` policy refuses
+  DEKs older than a bound (section 20); within that bound an older genuine
+  payload still unwraps, so rollback is limited, not prevented.
 - **Only the KEK's authorized users can create payloads - and all of them
   can.** The wrapping key comes from `Z = ECDH(KEK private key, H(salt))`
   (section 13), so making a payload needs a live use of the KEK's private
@@ -257,7 +259,16 @@ administrator.
   is provably unusable for the service: the TPM provider cannot be opened,
   the TPM reports no device (`TBS_E_TPM_NOT_FOUND`, `NTE_DEVICE_NOT_FOUND`),
   or the TPM key was confirmed absent (`NTE_BAD_KEYSET`) and creating it
-  failed, with the partly-created key successfully deleted. Internally these
+  failed, with the partly-created key successfully deleted. Creating it
+  counts only when the failing step's status says the TPM can't hold the KEK
+  at all (`src/tpm_status.h`: `NTE_NOT_SUPPORTED`, `NTE_BAD_ALGID`, the two
+  "no device" codes, `TBS_E_SERVICE_DISABLED`, `TPM_E_DISABLED`,
+  `TPM_E_DEACTIVATED`), or when the key it made was read back and is not one
+  this library makes (wrong algorithm, curve or usage, exportable, not
+  hardware backed). A busy, locked-out or not-ready TPM while creating, or a
+  property it couldn't report, fails the create with
+  `HKDFGUARD_ERR_PROVIDER_ERROR` instead of leaving a permanent software KEK
+  (remediation KEK-8; owner decision, 2026-12-18). Internally these
   are the only failures thrown as `TpmUnusableError`; the public code is
   still `HKDFGUARD_ERR_PROVIDER_ERROR`. Everything else propagates, including an
   *existing* TPM KEK that fails property verification, any other error while
@@ -275,8 +286,19 @@ administrator.
   falling back. Exercise the default policy on a VM without a vTPM before
   relying on it. The test suite simulates the provider-open failure (section
   25c) and, through a test-only fault-injection seam, a TPM probe error, a
-  "no device" report, and an existing TPM KEK failing verification (section
-  26); it cannot show what a real TPM-less host reports.
+  "no device" report, an existing TPM KEK failing verification, and a
+  creation that fails as "not ready" (no fallback) or "not supported"
+  (fallback) (section 26); `test_v2_kek` does the same for version 2. It
+  cannot show what a real TPM-less host reports.
+- Version 2's create verifies an existing KEK on the provider handle that
+  found it, fingerprint included, so a later provider open that fails can't
+  be taken for "no TPM" (remediation KEK-1: before, it re-opened the
+  provider, and a transient failure there created a software KEK beside the
+  TPM's). `test_v2_kek` fails that second open through a seam and checks no
+  software KEK appears. An existing KEK's ACL is checked against the
+  policy-independent invariants only, as version 1's is, so adding a
+  `KeyUseGroups` entry doesn't make every later provision fail
+  (remediation KEK-2).
 - If any post-finalize step fails (reopen, property verification, ACL
   verification), `CreateKekOnProvider` deletes the key *it just created*,
   on its own creation handle, before rethrowing, under every policy. That
@@ -284,7 +306,9 @@ administrator.
   this in `PreferTpm`'s fallback handler instead, which could also delete
   an *existing*, in-use TPM KEK whose verification failed, destroying every
   DEK wrapped under it; it no longer can. The post-finalize failure path
-  itself has no deterministic test (it needs a post-finalize fault).
+  itself has no deterministic test (it needs a post-finalize fault). Any
+  other exception there (`std::bad_alloc`) deletes the key the same way
+  (remediation KEK-6).
 
 ## 8. Key-use principals are host-local (verified)
 
@@ -300,17 +324,19 @@ LOGON (S-1-2-1), TERMINAL SERVER USER (S-1-5-13), the
 authentication-package groups NTLM/SChannel/Digest/Cloud Account
 Authentication (S-1-5-64-10/14/21/36), IUSR (S-1-5-17, every anonymous IIS
 request), BUILTIN\IIS_IUSRS (S-1-5-32-568, every IIS application pool),
-DIALUP (S-1-5-1) and OTHER ORGANIZATION (S-1-5-1000)), nor the "Domain
-Users" group of any domain (S-1-5-21-...-513, which the local SAM names
-`None`). Local account, This Organization, ALL SERVICES, REMOTE INTERACTIVE
+DIALUP (S-1-5-1), OTHER ORGANIZATION (S-1-5-1000), This Organization
+Certificate (S-1-5-65-1), and the asserted-identity groups (S-1-18-1, in
+every domain-authenticated token, and S-1-18-2, in every S4U token)), nor
+the "Domain Users", "Domain Guests" or "Domain Computers" group of any
+domain (S-1-5-21-...-513, -514, -515; the local SAM names 513 `None`). Local account, This Organization, ALL SERVICES, REMOTE INTERACTIVE
 LOGON, TERMINAL SERVER USER, IUSR, DIALUP, OTHER ORGANIZATION and the
 authentication-package groups resolve as `SidTypeWellKnownGroup` in an
 accepted domain (`NT AUTHORITY` or `NT SERVICE`), and IIS_IUSRS as a
 `SidTypeAlias` in `BUILTIN`, so the denylist alone excludes them. `None` is worse placed still: it is a real `SidTypeGroup` in
 this machine's own domain, the primary group of every local account, and
 it has no fixed SID, so it is refused by shape (NT authority, five
-sub-authorities starting with 21, RID 513 - `IsDomainUsersRid`) rather than
-from a list. Policy validation and the existing-key ACL check share one
+sub-authorities starting with 21, RID 513, 514 or 515 -
+`IsDomainWideGroupRid`) rather than from a list. Policy validation and the existing-key ACL check share one
 implementation (`IsOverBroadSid` in `src/key_acl.cpp`).
 
 **Verified how.** Tests (section 0d) cover Everyone by name and as
@@ -319,7 +345,9 @@ added above by SID string (Local account and ALL SERVICES by name too), `None` b
 name and as its resolved SID string (skipped where the name doesn't resolve
 to a local group, i.e. on a domain controller), a user account, an
 unresolvable name, a foreign-domain-qualified name, and every branch of
-`IsHostLocalAccountDomain`. Section 28 checks that an existing KEK granting
+`IsHostLocalAccountDomain`. `IsOverBroadSid` is also checked directly for
+S-1-18-1, S-1-18-2, S-1-5-65-1 and RIDs 513-515 (remediation KEK-3), since a
+policy entry naming one may fail as unresolvable first. Section 28 checks that an existing KEK granting
 NTLM Authentication or an unresolvable RID-513 SID is refused as
 `HKDFGUARD_ERR_KEK_INVALID`. Facts established while building it, all by
 repro on this host: well-known SIDs such as Everyone report an *empty*
@@ -409,9 +437,12 @@ use) are still granted by *name*, now restricted to local groups.
 
 ## 10. Payload integrity and the KEK fingerprint (verified where noted)
 
-- The payload's *authenticated bytes* are `header || SHA-256(KEK public
-  key, raw X||Y)`, where the header is payload bytes 0..39 (`Version`,
-  `ProviderType`, `Reserved`, `KeyId`, `Salt`). They are the AES-256-GCM
+- The payload's *authenticated bytes* are `header || KEK fingerprint`,
+  where the header is payload bytes 0..47 (`Version`, `ProviderType`,
+  `Reserved`, `KeyId`, `Salt`, `dek_created_at`) and the fingerprint, under
+  payload version 1, is `SHA-256(KEK public key, raw X||Y)` (version 2's is
+  a PRF output of the KEK, and its wrapping key an SP 800-108 derivation:
+  section 17). For version 1 they are the AES-256-GCM
   AAD, **and** they end HKDF's info: `"hkdfguard-wrap-v1:" ||
   u16le(len(service)) || normalized service || authenticated bytes`. The
   payload layout, the authenticated bytes and the fingerprint encoding are
@@ -423,9 +454,14 @@ use) are still granted by *name*, now restricted to local groups.
   tag. AES-GCM doesn't commit to its key, but here a payload's context
   selects its own key: no context can be swapped and still find a key the
   tag accepts. The service is bound through the key alone, so a wrong
-  service fails at the tag. Unwrap builds the authenticated bytes once,
-  from the header exactly as received, and DeriveWrappingKey reads the salt
-  from that same copy. The `Nonce` is not authenticated bytes - it is
+  service fails at the tag. Unwrap copies the caller's payload once, before
+  parsing it (`UnwrapCore`, `src/reveal_core.cpp`). The version and routing
+  fields, the header, the authenticated bytes, the wrapping key's inputs and
+  the returned `dek_created_at` and fingerprint all come from that copy. A
+  thread rewriting the caller's buffer during the call therefore cannot pair
+  one payload's fields with another's tag. Re-wrap and the audit records
+  likewise use the copy. **Verified** (remediation ABI-1) by a test seam
+  that rewrites the caller's buffer after the KEK opens. The `Nonce` is not authenticated bytes - it is
   generated inside the encrypt call, after they are fixed - and needs no
   coverage: GCM authenticates it inherently. **Verified** in three ways:
   - The golden-payload test (section 29 of `tests/test_roundtrip.cpp`)
@@ -794,6 +830,12 @@ file that is read:
   folder of their own with inherited permissions removed
   (`icacls <folder> /inheritance:r` plus explicit grants;
   `docs/admin-guide.md`, "Where to keep key files").
+- **Attribute rights (every folder below the drive root, 2026-12-18).** The
+  same folders must also grant no other principal `FILE_WRITE_ATTRIBUTES` or
+  `FILE_WRITE_EA`. Nothing can be substituted through them, but their holder
+  could make the folder fail to open (read-only, offline, an extended
+  attribute a filter refuses). The drive root is not held to this: its
+  default ACL grants neither.
 - **The drive-root exception.** The drive root is held to the owner and
   folder-rights rules only, not the create rule. A default `C:\` grants
   Authenticated Users `FILE_ADD_SUBDIRECTORY` (`AD`); applying the create rule
@@ -837,7 +879,22 @@ file that is read:
   connect and authenticate to that server, offering an NTLM
   challenge-response it could relay, before any check on the result.
   After the walk the only way the handle's canonical path can differ from
-  the spelled one is an 8.3 short name, which is refused.
+  the spelled one is an 8.3 short name, a trailing separator on the file's
+  name, or a drive letter that leads somewhere else, and each is refused.
+- **Removable and optical media (2026-12-18).** A key file on a volume that
+  Windows reports as removable or optical media (`DRIVE_REMOVABLE`,
+  `DRIVE_CDROM`) is refused, asked of the walk's own handle on the drive root
+  (`FileFsDeviceInformation`, as `GetDriveTypeW` reads it), so a drive letter
+  redefined after the walk changes nothing. An NTFS volume prepared on another
+  machine can carry any owner and ACL, and SYSTEM and Administrators are the
+  same SIDs everywhere. The CLI's `wrap` and the delivery directory refuse the
+  same media; `--dek-file` and `--value-file`, which the owner rule doesn't
+  protect, do not. A USB disk that Windows reports as a fixed drive is not
+  caught; RAM disks are accepted.
+- **Opening the file (2026-12-18).** The file is opened sharing read only, with
+  `FILE_COMPLETE_IF_OPLOCKED`: an oplock break the holder never acknowledges
+  is a refusal, not a wait. A sharing violation is retried three times, 50 ms
+  apart, then refused as `HKDFGUARD_ERR_FILE_IO`.
 - **Text keys.** A file of 96 bytes or fewer, other than 32, is read into a
   `SecureBuffer` that is wiped when it goes out of scope. After trimming
   whitespace the way Rust's `trim_ascii` does, it is a plaintext key if it is
@@ -922,6 +979,13 @@ a KEK.
   unroutable address spent 21 s trying to connect. With the walk both are
   refused at the link in under 100 ms. The same holds for the output path and
   `hkdfguard_open_file`, which tests 24c and the CLI's section 16 check.
+- **Denial of service by a reader.** Anyone who can read the key file can
+  hold it open without sharing, or hold an oplock on it, and so make
+  `hkdfguard_open_file` fail with `HKDFGUARD_ERR_FILE_IO` for as long as they
+  like. Nothing can be substituted that way: every check is made on the
+  handle the payload is read through. Restricting read access to the key file
+  (`wrap --group`) and its folder limits who can do it. Test 24c checks that
+  an unacknowledged batch oplock is refused within a bounded time.
 - **Window between check and read.** A folder's ACL could in principle be
   widened between the check and the read, but only by someone who already
   holds `WRITE_DAC` on it, which is what was just checked for.
@@ -940,6 +1004,39 @@ a KEK.
 - **Not yet run:** in the Server 2022/2025 containers, where
   ContainerAdministrator's ownership of `C:\` needs to be confirmed.
 
+**Key file roots (`KeyRootPaths`).** On top of the checks above, never
+instead of them, a key file is read only beneath a folder
+`HKLM\Software\Policies\HkdfGuard\KeyRootPaths` lists - by default
+`%SystemDrive%\HkdfGuardKeys` - and refused otherwise with
+`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS` (-40), audited as 2003. The Linux build's
+`key_files.roots`, in registry form. It narrows *where* an application can be
+pointed: a misconfigured or attacker-influenced path can no longer reach a
+trusted-looking file elsewhere on the machine (an old key file left in a
+backup folder, say).
+
+- **Where it is decided.** On the walked folder chain, after the walk (no
+  folder a reparse point), the short-name check of the file's folder and the
+  media check, and before the file is opened: nothing outside the roots is
+  opened, not even to see what it is. A root matches one of the chain's own
+  folder paths, case-insensitively, so the comparison is folder by folder,
+  and the file itself is never a root. For a file outside every root the
+  folder trust check runs first (a folder someone else could change is -39
+  wherever it is), then a missing file is -32, from its attributes alone.
+- **As written, never resolved.** The walk refuses links, junctions, SUBST
+  and mapped drives and short names anywhere in a key file's path, so a
+  root that names a folder any other way than Windows' own long name
+  matches nothing: it fails closed, never open.
+- **Validated whole.** An empty list, a relative, UNC, `\\?\` or device
+  path, a drive root, an empty, `.` or `..` component, a reserved
+  character, a duplicate, more than 64 entries, a value of another type or
+  an unreadable policy key make the policy invalid (-9) for every read.
+- **What it doesn't do.** It doesn't stop anyone writing a file inside a
+  root - that is the trust checks' job - and the installer doesn't create
+  the default root, since its ACL depends on the deployer groups.
+- **Verified:** `tests/test_aead_sessions.cpp` ("key file roots", on the
+  library's own read and a session's), `tests/test_cli.ps1` 7b2 (wrap and
+  rewrap refuse outside the roots).
+
 ## 16. Security models: who may persist a key file (design decision + verified)
 
 **Claim.** Under the production security model (`SecurityModel` absent or `0`, the
@@ -957,15 +1054,39 @@ payload format change is needed.
 **How.**
 
 - **Trusted owners and writers** (`src/key_file.cpp`, `TrustedPrincipals`). Always
-  SYSTEM, Administrators and TrustedInstaller. Production adds each deployer group
-  (`HkdfGuardDeployers` if present, and each `DeployerGroups` entry, vetted like
-  `KeyUseGroups`) and each *direct* member of one (`ResolveDeployerPrincipals`,
+  SYSTEM, Administrators and TrustedInstaller. Production adds each *direct* member of a
+  deployer group (`HkdfGuardDeployers` if present, and each `DeployerGroups` entry,
+  vetted like `KeyUseGroups`) that is a single account: a user, or one service's own
+  `NT SERVICE` SID reported as a well-known group (`ResolveDeployerPrincipals`,
   `src/key_acl.cpp`). Developer adds the calling account instead. The rule is applied to
   the file and every folder above it, as in section 15.
-- **Membership** is read when the file is opened (`NetLocalGroupGetMembers`, level 0),
-  by SID, from this machine's own group database. No name is resolved and no domain
-  controller is contacted. A group nested in a deployer group is trusted as a principal,
-  but its members aren't expanded.
+- **Deployer groups themselves (2026-12-18, KEY-1).** Windows grants an ACE naming a
+  group to every token that carries the group, and a token carries it for members of a
+  nested group too. So a deployer group is trusted for one thing only: holding create
+  rights (`FILE_ADD_FILE`, `FILE_ADD_SUBDIRECTORY`, `GENERIC_WRITE`) on a folder below
+  the drive root, so deployers can write new key files. A group may not own a key file
+  or a folder above one, nor hold any other write-type right on them. Until 2026-12-18
+  the groups were trusted fully, and the admin guide's recipe gave `HkdfGuardDeployers`
+  Modify on the key folder, which its files inherited: a member of a group nested in
+  `HkdfGuardDeployers` could rewrite a key file copied into that folder. The recipe
+  now grants `(CI)(RX,WD,AD)`. `hkdfguard_key_file_principal_trusted` reports a deployer
+  group as `HKDFGUARD_KEY_FILE_PRINCIPAL_CREATE_ONLY` (2). The delivery state directory
+  (`TrustScope::DeliveryState`) keeps the old rule; see the residual risks.
+- **Protected key-file DACL (production).** A key file's DACL must be protected
+  (`SE_DACL_PROTECTED`), as `wrap` writes it, so it inherits nothing from its folder. A
+  file copied into a key folder is refused until it is written again with `wrap`. The
+  developer model doesn't require it: there the only principals trusted besides the
+  system ones are the caller itself.
+- **Membership** is read when the file is opened (`NetLocalGroupGetMembers`, level 1),
+  by SID, from this machine's own group database. Level 1 reports each member's account
+  type, and for a domain member Windows resolves that type by asking its domain
+  controller over LSA (never SMB). A member whose type can't be determined is not
+  trusted, so while the domain controller is unreachable a domain deployer's key files
+  are refused with `HKDFGUARD_ERR_FILE_UNTRUSTED`. `HkdfGuardDeployers` and the other
+  fixed groups are looked up as `<COMPUTERNAME>\<group>`, so a machine without the group
+  never asks a domain controller for it. A group nested in a deployer group contributes
+  no members and is not trusted as a principal. The owner decided on 2026-12-18 to keep
+  level 1 (the stricter reading) and correct this section, which said level 0.
 - **KEK access.** Deployer groups get key use on KEKs created while they exist, since
   deployers wrap.
 - **The CLI** asks the library rather than keeping a copy of the rule.
@@ -980,10 +1101,15 @@ payload format change is needed.
 **Verified how.**
 
 - `test_roundtrip` 24d: the rule on synthetic descriptors under each model, and the
-  fail-closed policy cases.
+  fail-closed policy cases. Under production, a deployer group owning a file or folder,
+  holding Modify or attribute rights on a folder, or holding write access to a file is
+  refused, and the same group holding only create rights on a folder passes. An
+  unprotected key-file DACL is refused under production and accepted under developer.
 - `test_roundtrip` 24e: end to end through the DLL. A key file owned by this account is
   refused, accepted once the account is a direct member of `HkdfGuardDeployers`, and
-  refused again after it leaves.
+  refused again after it leaves. A key file whose DACL is inherited is refused, a key
+  folder granting `HkdfGuardDeployers` Modify is refused, and the same folder granting
+  it only `RX,WD,AD` is accepted. `key_file_principal_trusted` reports the group as 2.
 - `test_roles.ps1`: real, separate throwaway accounts.
   - The deployer persists a key file, owned by its own account.
   - The application unwraps that file and wraps and unwraps ephemeral keys.
@@ -992,6 +1118,8 @@ payload format change is needed.
   - A key file the application persists elsewhere is refused by
     `hkdfguard_open_file`.
   - Once the deployer leaves the group, the deployer's file is refused.
+  - The key folder uses the admin guide's recipe, and the deployer's `wrap` refuses a
+    folder granting `HkdfGuardDeployers` Modify.
 
 **Residual risk.**
 
@@ -999,7 +1127,18 @@ payload format change is needed.
   `HkdfGuardDeployers` or setting `SecurityModel` to `1`. Security admins and deployers
   are separate only if deployers are not local administrators.
 - **Direct membership only.** A deployer reached only through a nested group is not
-  trusted. That's deliberate: nothing is resolved through a domain controller.
+  trusted. That's deliberate: a nested group's members are never expanded.
+- **Domain deployers depend on the domain controller.** Resolving a domain member's
+  account type needs its domain controller, on every open and every session refresh.
+  Membership isn't cached. A short cache was considered and not added: it would keep a
+  removed deployer trusted for its lifetime.
+- **Nested members may still create files.** A member of a group nested in a deployer
+  group can create files and folders in a key folder. They are owned by that member,
+  who is not trusted, so they are refused; it lets them clutter the folder, not
+  substitute a key file.
+- **The delivery state directory** still trusts the deployer groups fully, as its
+  installer ACL grants them Modify. A member of a nested group could delete or rewrite
+  a service's replay state there. That is tracked separately from KEY-1.
 - **Removed deployers.** Key files owned by a deployer who leaves the group stop being
   trusted. Redeploy them under a current deployer before removing one.
 
@@ -1052,7 +1191,9 @@ rejected (a hybrid, ML-KEM, a DPAPI secret) are in
   call passes a 32-byte buffer and requires 32 bytes back.
 - **Provider choice** follows `KeyStoragePolicy` as version 1's does: the TPM is
   unusable for version 2 when the PCP can't be opened, reports no TPM device, or
-  can't create the key (anything this call made deleted first). `PreferTpm` then
+  can't create the key (anything this call made deleted first), the last only for
+  a status on `src/tpm_status.h`'s allow-list or a key that came out other than
+  asked for (remediation KEK-8). `PreferTpm` then
   falls back to the software KEK (event 1001); `RequireTpm`, and any TPM payload or
   KEK, fail with `HKDFGUARD_ERR_PROVIDER_UNAVAILABLE` and event 2008. A key of
   another type under a version 2 name is `HKDFGUARD_ERR_KEK_INVALID`, never used,
@@ -1135,3 +1276,416 @@ named).
   the payloads are unrecoverable.
 - **The software KEK** is protected at rest by the Software KSP's machine DPAPI, as a
   version 1 software KEK is (section 9); it doesn't benefit from a TPM.
+
+## 18. Encrypt and decrypt sessions (design decision + verified where noted)
+
+**Claim.** `hkdfguard_encrypt` and `hkdfguard_decrypt` keep each key file's DEK in the
+library, in locked, dump-excluded, guard-paged memory, and never hand it to the caller.
+Every copy of the DEK or of the wrapping key that this library makes while revealing it
+lies in that memory. A session is used only by callers with the identity that opened it
+(18.4: logon session, user, integrity level, and whether the token is restricted or an
+AppContainer's - not every property of the token), is re-checked against the KEK, the key file and the policy every `SessionRefreshSeconds`,
+and stops being usable within `SessionRefreshSeconds × (SessionMaxRefreshFailures + 1)`
+of its last successful check. The design is in
+`docs/adr/0003-native-aead-sessions.md`, and the normative rules in
+`docs/specs/aead-sessions-v1.md`; the README's "Encrypt and decrypt" describes the
+behaviour. This section records what the spec asks the Windows implementation to
+establish. Unless another build is named, everything below was established on Windows 11
+build 26300 (x64, AMD firmware TPM), 2026-12-15.
+
+**18.1 ChaCha20-Poly1305 availability (spec §4.6).**
+
+| Build | CNG ChaCha20-Poly1305 | How established |
+|---|---|---|
+| Windows 11, build 26300 | Available | `BCryptOpenAlgorithmProvider(BCRYPT_CHACHA20_POLY1305_ALGORITHM)` succeeds; `test_aead` checks it (a failure, not a skip) and runs every `chachapoly` known-answer vector of `docs/specs/aead-sessions-v1-vectors.json` through it; the fuzz harnesses report it available. |
+| Windows Server 2022 (20348), Server 2025 (26100) | **Not yet verified** | `scripts/Test-Containers.ps1` runs `test_aead` in both; it has not yet been run with these tests. |
+| Windows 10 22H2 (19045), LTSC 2021 (19044) | **Not established** | No Windows 10 host was available. The spec's expectation (absent) stands, and Windows 10 is outside the README's support matrix. |
+
+The build requires a Windows SDK that defines `BCRYPT_CHACHA20_POLY1305_ALGORITHM`
+(10.0.22000 or later): `src/aead_format.cpp` stops the build with an `#error` otherwise,
+rather than naming the provider by a hard-coded string. A host whose CNG can't open the
+provider returns `HKDFGUARD_ERR_ALGORITHM_UNSUPPORTED` for that algorithm only.
+
+**18.2 Key object sizes and locked memory (spec §6.2, §7.2) - verified.**
+
+`BCRYPT_OBJECT_LENGTH` on build 26300 (a standalone probe, and the values
+`src/aead_format.cpp` reads at run time):
+
+| Object | Bytes |
+|---|---|
+| AES-256-GCM key (`BCRYPT_AES_ALGORITHM`, GCM) | 3,262 |
+| ChaCha20-Poly1305 key | 166 |
+| HMAC-SHA-512 hash (version 1's HKDF, during a reveal) | 582 |
+| HMAC-SHA-256 hash (`K_chacha`, during a reveal) | 422 |
+
+A session's key region is the DEK and `K_chacha` (64 bytes) and 4 key objects per
+algorithm, each at a 64-byte boundary: 64 + 4 × 3,264 + 4 × 192 = 13,888 bytes. A session
+holds two regions (active and staging, spec §7.4), so it commits and locks 27,776 bytes
+rounded to 7 pages: **28,672 bytes (28 KiB)**, between two reserved `PAGE_NOACCESS`
+guard pages. The per-process keys (`process_key` and the budget key) lock one more page,
+once. The sizes are read from CNG at run time, so another build's object lengths change
+the region size rather than overflowing it.
+
+The default minimum working set of a process on build 26300 is 200 KiB (maximum
+1,380 KiB). A probe that locked the per-process page and then sessions' allocations,
+through `src/secure_pages.cpp`, locked **6** before `VirtualLock` failed. The default
+`SessionMaxSessions` (8) therefore needs the host to raise its minimum working set;
+`docs/admin-guide.md` ("Locked memory and the working set") says by how much, and the
+tests, the fuzz harnesses and the benchmark raise their own the same way, unelevated,
+which also shows that an ordinary account holds `SeIncreaseWorkingSetPrivilege` by
+default. The library never calls `SetProcessWorkingSetSize`.
+
+One allocation per session, rather than one slab for 64 sessions (spec §7.4), follows
+from these sizes: 64 sessions would lock about 1.8 MiB up front, which no default working
+set allows. Spec §7.2 permits growing the key-object area in locked chunks; here each
+chunk is a session.
+
+**18.3 Concurrent use of one key handle (spec §6.2) - documented (absence).** No
+Microsoft documentation was found stating that concurrent `BCryptEncrypt` or
+`BCryptDecrypt` calls on one authenticated-mode (GCM or ChaCha20-Poly1305) key handle are
+safe. So, as the spec requires without such a citation, key handles are pooled
+(`src/aead_slab.h`): at most 4 per algorithm per region, created lazily, each key object
+in the session's locked pages; a call that finds none free waits, and never creates a key
+object in ordinary memory. A refresh builds the new pool in staging before the swap and
+destroys the old one (`BCryptDestroyKey`, then wipes its key objects) after. The
+algorithm provider handles are opened once per process and shared, as Microsoft
+recommends for them (the remarks of `BCryptOpenAlgorithmProvider`); a key handle is never
+used by two calls at once.
+
+Searched again on 2026-12-16, with the same result for CNG. The `BCryptEncrypt`,
+`BCryptGenerateSymmetricKey` and `BCryptDuplicateKey` pages and the CNG programming
+overview say nothing about concurrent use of one key handle. The nearest statement is one
+layer down, in the header of SymCrypt, the library under CNG's primitives
+(`inc/symcrypt.h`, section "MULTI_THREADING"). It says two threads may use the same data
+element as long as both only read it, and that "multiple threads can perform multiple
+encryptions/decryptions in parallel using the same expanded key". That covers SymCrypt's
+expanded keys, not what a `BCRYPT_KEY_HANDLE` holds above them, so the pool stays.
+Verified under AddressSanitizer on build 26300: `test_aead_sessions --stress-seconds 60`
+ran 8,339,033 encrypt/decrypt pairs on 20 threads, through refreshes, idle evictions and
+reopens, with no failure and no ASan report.
+
+**18.4 Caller identity across token variants (spec §5.1) - verified, except another
+user.** The identity is the thread's effective token, reduced to (logon session
+`AuthenticationId`, user SID, integrity level RID, restricted, AppContainer)
+(`src/aead_identity.cpp`). A standalone probe read it through the library's own
+`ReadCallerIdentity` while impersonating each variant, unelevated, as a member of
+Administrators under UAC:
+
+| Token (impersonated) | Elements that differ from the process token |
+|---|---|
+| The UAC linked (elevated) token of the filtered process token | logon session, integrity level (Medium to High) |
+| A restricted copy (`CreateRestrictedToken`, the user's SID restricting) | restricted |
+| An AppContainer process's token | integrity level (Medium to Low), AppContainer |
+| Another user | user SID, logon session: `test_aead_sessions`'s second-account check, which runs only when `HKDFGUARD_TEST_USER` and `HKDFGUARD_TEST_PASSWORD` name one. **Not yet run.** |
+
+So each variant the spec names is a distinct identity, and gets its own session. The same
+probe checked that the restricted element equals `IsTokenRestricted` for the process
+token, a token with restricting SIDs, a write-restricted token, a token with only
+deny-only SIDs, and an impersonated unrestricted copy. `test_aead_sessions` checks, end to
+end and elevated, that a thread impersonating a restricted token opens its own session,
+that revoking its access to the key file suspends only that session, that the refresher's
+threads revert to the process token after every attempt, and that an
+identification-level token fails the open with `HKDFGUARD_ERR_KEK_ACCESS_DENIED` before
+reading anything.
+
+**What the identity leaves out (design decision; remediation DOC-3).** Two tokens that
+agree on those five elements are one identity, and share a session, even where Windows
+would grant them different access:
+
+- **Groups**, including deny-only and disabled ones: a token with a group set to
+  deny-only (or a filtered token's) matches the full token of the same user, logon
+  session and integrity level, if neither is restricted.
+- **Restricting SIDs**: only *whether* a token is restricted is recorded, not which
+  SIDs restrict it, so two restricted tokens of the same user and logon session with
+  different restricting SIDs share a session.
+- **AppContainer package and capabilities**: only *whether* the token is an
+  AppContainer's, so two AppContainers in the same logon session, at the same integrity
+  level, share a session.
+- **Impersonation level**: an identification-level token is refused at open (it can't be
+  duplicated for the refresher), but any other level matches.
+- Privileges.
+
+What sharing grants: the session was opened, and is refreshed, with the token of the
+caller that opened it, so a narrower token of the same identity can encrypt and decrypt
+with a key file it might not have been allowed to read itself, until the next refresh
+fails *for the opening token*. Narrowing a token is therefore not a boundary between
+callers of these two functions within one logon session. Code that runs work under
+deny-only groups, restricting SIDs or a separate AppContainer in a shared logon session
+and must keep that work from a key file should use a different account (a different
+logon session), or keep the key file out of reach of the process. Recording every token
+property would make every group change a new session, at a reveal each; the spec's
+identity (spec §5.1) is the same five elements.
+
+**How the identity is read (design decision).** The brief asked for `OpenThreadToken` on
+every call. Instead, every call queries the calling thread's effective token through the
+`GetCurrentThreadEffectiveToken()` pseudo-handle, which names the same token (the
+impersonation token if the thread has one, otherwise the process token) without opening
+a handle. The restricted element is a `TokenRestrictedSids` query, the test
+`IsTokenRestricted` makes, since that function needs a real handle. A real handle is
+opened (`TOKEN_QUERY | TOKEN_DUPLICATE`) only when a call has to open a session, to
+duplicate it for the refresher. One consequence: a thread whose effective token can't be
+opened for `TOKEN_DUPLICATE` used to fail every call with `HKDFGUARD_ERR_INTERNAL_ERROR`;
+now it fails only when it would open a session. It can use only a session opened earlier
+by an identical identity (same logon session, user, integrity level and flags), which
+already passed every check, so it gains no access it lacked.
+
+**The identity is cached per thread, keyed by the token (design decision, approved
+2026-12-16).** Every call queries `TokenStatistics`, which carries the token's
+`AuthenticationId`, `TokenId` and `ModifiedId`. The other four queries (user, integrity
+level, AppContainer, restricting SIDs) are made only when the thread's
+(`TokenId`, `ModifiedId`) differs from the one its last call saw
+(`src/aead_identity.cpp`, `ReadCallerIdentity`). This is sound because:
+
+- **`TokenId` names one token object.** It is a locally unique identifier, never reused
+  before the next boot, so a different token on the thread (impersonating another
+  client, reverting to the process token) always reads afresh.
+- **`ModifiedId` changes whenever the token is changed.** Microsoft's `TOKEN_STATISTICS`
+  documentation says it "changes each time the token is modified".
+  Verified on build 26300: lowering an impersonation token's integrity with
+  `SetTokenInformation(TokenIntegrityLevel)` changed its `ModifiedId` and left its
+  `TokenId` alone.
+- **The rest can't change without one of the two changing.** The user SID, the
+  restricting SIDs and the AppContainer flag are fixed when a token is created, and
+  the integrity level changes only through `SetTokenInformation`, which updates
+  `ModifiedId`.
+
+The cache is `thread_local` (no lock) and holds nothing secret. `test_aead`'s "identity
+cache" checks run unelevated. On one thread they:
+
+- impersonate a copy of the process token;
+- lower that token's integrity in place;
+- revert to the process token;
+- impersonate a restricted token;
+- check that the identity changes, or doesn't, after each step.
+
+A mutant that ignores `ModifiedId` fails the in-place check.
+
+Measured (`bench_hkdfguard`, Release, build 26300, AMD Ryzen 5 7600), median per call:
+
+| Read | Time |
+|---|---|
+| Opening the token (`OpenThreadToken`) | 2.6 µs |
+| Pseudo-handle, five queries | 1.3–1.5 µs |
+| Cached, one query | 0.3 µs |
+
+**18.5 Absent policy values (spec §9) - verified.** `LoadSessionPolicy`
+(`src/policy.cpp`) reads the seven `Session*` values as the existing values are read:
+with no `HKLM\Software\Policies\HkdfGuard` key, every value takes its default; with the
+key, an absent value takes its default; a key that exists but can't be opened fails
+closed (`HKDFGUARD_ERR_POLICY_INVALID`), as `LoadEffectivePolicy` does for
+`KeyStoragePolicy`, `ClassicalMode` and `SecurityModel`. Where they differ from
+`SetupMinDelayMs` and `AuditUnwrapSuccess`, which fall back to their defaults on a bad
+value, is deliberate (spec §9): a present but invalid session value, or
+`SessionMaxRefreshFailures` 0 without `SessionAllowFailOpen` 1, makes the whole session
+policy invalid. `test_aead` checks the parsing (absent, in range, out of range, wrong
+type, unreadable) and the cross-value rule.
+
+**18.6 Copies of `K_wrap` and the DEK outside the session's pages (spec §7.4) -
+verified for this library's own copies; the rest is opaque.** Every buffer this library
+writes `K_wrap`, version 1's shared secret `Z` (and its byte-reversed form), the HKDF PRK
+and `T(1)`, the DEK, or a CNG hash or key object into during a reveal is registered with a
+test-build probe (`HKDFGUARD_REVEAL_PROBE`, compiled out of the shipped DLL). `test_aead`
+runs both payload versions on every provider the machine has, elevated, through the
+shared reveal core with its staging in protected pages, as sessions call it, and through
+`hkdfguard_unwrap_dek`. It checks that the two return identical codes and DEKs for a
+corpus of good and bad payloads, that the probe saw every one of those secrets, and that
+every probed range lies inside the protected pages. Copies this library can't place or
+wipe:
+
+- **TPM (Platform Crypto Provider).** Version 2's `NCryptSignHash` result, or version 1's
+  shared secret, passes through the provider's and TBS's own command and response buffers
+  in this process before reaching the caller's buffer. For version 1 the provider's secret
+  handle holds the shared secret until it is freed, straight after extraction. Their
+  lifetime and wiping are unknown.
+- **Software KSP.** The same values are computed in the key isolation service
+  (`lsass.exe`) and returned over local RPC, so copies exist in `lsass` and in the RPC
+  runtime's marshalling buffers in this process. Opaque.
+- **CNG.** Temporary cipher and HMAC state on `bcrypt.dll`'s own stack during each call.
+  Whether it is wiped is unknown.
+- **The caller's own buffers**, by design: the plaintext it passes to encrypt or receives
+  from decrypt. CNG has no verify-before-decrypt mode, so `BCryptDecrypt` may write
+  plaintext into the caller's `out` before reporting a bad tag; decrypt zeroes all of
+  `out`'s declared capacity on every failure.
+
+The README's "Encrypt and decrypt: reveal path" table lists the same. `hkdfguard_unwrap_dek`
+uses the same reveal code with its working memory on the stack, wiped on return; its DEK
+goes to the caller, as before.
+
+**18.7 No test seams in the shipped DLL (spec §11.3) - verified.** Every seam (clock,
+nonce, budget and policy overrides, refresh injection, the manual refresher, counters, the
+audit capture, the reveal probe) compiles only under
+`HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE`, which no shipped target defines. The `no_seams`
+test (`tests/test_no_seams.ps1`) searches the built `HkdfGuard.dll` for marker strings
+that exist only in seam code, and requires them to be present in a binary built with the
+seams, so a broken search can't pass.
+
+**Assumed / not verified.**
+
+- **ChaCha20-Poly1305 on Server 2022 and 2025, and its absence on Windows 10** (18.1).
+- **Another user's identity** (18.4), until the second-account check runs.
+- **The opaque copies** of 18.6: that the TPM provider, TBS, the RPC runtime and CNG don't
+  keep `K_wrap` or the shared secret longer than the call. Nothing here can check it.
+- **`WerRegisterExcludedMemoryBlock` covers Windows Error Reporting only.** A dump taken
+  by `MiniDumpWriteDump` or a debugger includes the pages. `hkdfguard_harden_process`
+  keeps same-user processes from taking one (section 14); an administrator with
+  `SeDebugPrivilege` can.
+
+**Residual risk.**
+
+- **A cached DEK is in memory for the life of its session**, by design (ADR-0003). Locked
+  pages keep it out of the page file, but not out of hibernation files, and not from the
+  kernel, SYSTEM or an administrator. The VBS enclave mode that would (spec §7.5) is not
+  in this build: `SessionUseVbsEnclave` 1 fails closed.
+- **Revocation is not immediate**: up to `SessionRefreshSeconds × (SessionMaxRefreshFailures
+  + 1)` (4 minutes by default), or never under fail-open (`SessionMaxRefreshFailures` 0
+  with `SessionAllowFailOpen` 1, audited as event 1010).
+- **`SessionRequireLockedMemory` 0** lets a session's keys be paged out (event 1012).
+- **The encryption budget is per process.** Random 96-bit nonces bound a key to 2^31
+  encryptions per process, but many processes or hosts sharing one DEK are not counted
+  together; the DEK must be rotated before their total nears that.
+
+## 19. Signed, ML-KEM-encrypted DEK delivery (design decision + verified where noted)
+
+**Claim.** `hkdfguard.exe wrap --dek-envelope-*` wraps a DEK only if the envelope meets
+every one of these conditions:
+
+- it is for this service;
+- it was sealed to this machine's current or previous delivery key for the service;
+- it was signed with ML-DSA-87 by a signer pinned under
+  `HKLM\Software\Policies\HkdfGuard\PinnedSigners\<service>`;
+- it is inside its validity window;
+- it has not been accepted before, and it was not created before any envelope already
+  accepted for the service (envelopes sealed in the same second may arrive in either
+  order). An envelope held back and dated between the replay floor and a newer one already
+  accepted is refused too, so it cannot put the older DEK back (spec §5.3).
+
+All of that is checked before any secret is touched: no KEK, seed or provider is used
+until the signature and the replay state pass (spec §7.1 steps 0 to 7). The DEK is
+then wrapped by the same `WrapPayload` that a plaintext wrap uses, so the key file is
+indistinguishable from one. The design is
+`docs/adr/0004-signed-ml-kem-dek-delivery.md`. The format and order are
+`docs/specs/dek-delivery-v1.md`, and the Windows specifics are
+`docs/specs/dek-delivery-v1-windows.md`.
+
+**Verified** (`tests/test_delivery.cpp`, `tests/test_cli_delivery.ps1`,
+`fuzz_delivery_formats`):
+
+- **Vectors.** Every vector of `dek-delivery-v1-vectors.json` is reproduced byte for
+  byte through CNG: key derivation from seeds, encapsulation, `K`, sealing, `M`, `mu`
+  and signatures. `attach-signature` rebuilds the vector envelope from its unsigned form
+  and signature. Each invalid vector is refused with its own reason.
+- **Order.** The order of checks holds with a counting fake KEK. An envelope refused
+  at any of steps 1 to 7 makes no `LabeledKey` call. Each refusal writes exactly one
+  2012 record with the right severity and leaves the replay state unchanged.
+- **Commit.** Replay state is committed only after the key file is written, and a
+  failed write leaves the envelope usable.
+- **Seed.** The sealed seed uses the label `hkdfguard-delivery-key-v1`, so it cannot open
+  as a DEK and a DEK cannot open as it. A `.dk` whose seed does not derive its `ek` is
+  `FILE_MALFORMED`.
+- **Step 8 mapping.** The mapping is read-write while in use and no longer mapped
+  afterwards (test seam `TestLastMapping`).
+- **Plaintext refusal.** `RequireSignedDelivery` refuses a plaintext DEK before it is
+  read, with event 2013. The policy rules of spec §6 hold, including that a requirement
+  without pins is invalid.
+- **Exports.** `HkdfGuard.dll` exports nothing new. The delivery sources are linked into
+  `hkdfguard.exe` and the tests only.
+- **File replacement.** Delivery files are replaced by renaming through the file's own
+  handle relative to its folder handle (`NtSetInformationFile`, `RootDirectory`). A
+  bare-name `SetFileInformationByHandle(FileRenameInfo)` turned out to resolve the name
+  against the process's current directory, not the file's folder, so it is not used.
+
+**Assumed / not verified.**
+
+- **CNG's ML-KEM and ML-DSA** are correct and constant-time. The vectors check
+  correctness only.
+- **CNG's own copies.** CNG wipes the expanded decapsulation and signing keys held in
+  its key objects when the handle is destroyed. Its allocations are outside this
+  library's locked mapping.
+- **The elevated host flow** of `test_cli_delivery.ps1`, with the real KEK, real
+  `Program Files` ACLs and the MSI's folders, runs only from an elevated prompt.
+  `test_delivery` covers the same procedure with a fake KEK.
+
+**Residual risk.**
+
+- **`RequireSignedDelivery` binds the CLI only** (R6). An account allowed to call
+  `hkdfguard_wrap_dek` can still wrap a DEK of its choosing.
+- **A deployer can delete a service's replay state** (it must be able to write it).
+  Replay is then bounded by the envelope lifetime (`DeliveryMaxEnvelopeLifetimeSeconds`),
+  the pinned signature and the binding to this host's delivery key.
+- **A signer key must have no other use.** A KMS signing `mu` signs blind.
+- **The delivery folder must persist.** Losing it loses the delivery keys, and the
+  pipeline must pin new ones.
+
+## 20. Wrapped-key sessions, DEK age and re-wrapping (design decision + verified where noted)
+
+**Claim.** `hkdfguard_encrypt_wrapped` and `hkdfguard_decrypt_wrapped` grant nothing
+`hkdfguard_unwrap_dek` doesn't: their first call with a payload runs every check unwrap
+runs, on the protected reveal path, and the DEK never crosses the ABI. A payload's
+`dek_created_at` can't be changed without the KEK. `hkdfguard_rewrap_dek` moves a DEK to the
+current KEK without it leaving protected memory and without changing its age. The design is
+`docs/adr/0005-wrapped-key-sessions.md` (Windows notes) and the Linux ADR-0005, the rules spec
+§16-17.
+
+**Verified.**
+
+- **Session identity is the payload's bytes** (with the caller's identity, the service and
+  the kind), compared in full, so a payload one byte off opens a separate session and fails
+  authentication; a key-file path can never name a payload session or the reverse
+  (`test_aead_sessions`, elevated: "wrapped").
+- **`dek_created_at` is authenticated.** It sits at offset 40, inside the 48-byte header
+  that is both the KDF context and the AES-GCM associated data; changing it is
+  `PAYLOAD_AUTH_FAILED` (`test_aead_sessions`, elevated; golden vector in
+  `test_roundtrip` section 30).
+- **It is set only on a first wrap,** from `GetSystemTimePreciseAsFileTime`, refused before
+  2026-01-01; no exported function, CLI flag (`test_cli`), policy or envelope field supplies
+  it. `hkdfguard_rewrap_dek` copies it from the authenticated original.
+- **Age limits** are checked against the wall clock on every encrypt and decrypt of an open
+  session, not only at refresh; past `PayloadMaxAgeSeconds` the session is ended and its
+  keys wiped (`test_aead_sessions`: "DEK age policy", and elevated "DEK age limits").
+- **Payload length is bounded before parsing:** above `HKDFGUARD_WRAPPED_MAX_LEN` is
+  `PAYLOAD_MALFORMED` without reading the bytes; a structurally bad payload never reaches a
+  provider (`fuzz_wrapped`).
+- **Rewrap zeroes `out`** across its declared capacity on every failure after the size
+  check, and refuses an `out` that overlaps the payload (`fuzz_wrapped`,
+  `test_aead_sessions`).
+- **The CLI's `rewrap` replaces the file atomically.**
+  - It renames a temporary file, created with `FILE_CREATE` in the same folder, over the
+    original through the folder's handle (`NtSetInformationFile` with `RootDirectory`, as
+    delivery files are). It first re-reads the original, and refuses if it changed.
+  - The new file is owned by the caller, with a protected DACL granting the original's
+    single reader.
+  - The original must have the exact DACL `wrap` writes (remediation CLI-5). A Deny ACE, an
+    extra or inherited ACE, wider rights, or an over-broad reader is refused, so access is
+    never carried over from a file `wrap` didn't write.
+  - A re-wrap that changes nothing is refused unless `--fingerprint` names the current KEK.
+    The new payload's KEK is checked against the one read beforehand.
+  - Event 1016 is written only after the rename. Otherwise event 2005 names the key file
+    (spec 17.6, Linux F1 and F9).
+- **A re-wrap across key stores is visible** (spec 17.7, Linux F7).
+  - Event 1016 names `old_provider` and is a warning when it differs from `provider`.
+  - Under `PreferTpm`, the first Software KSP payload a process opens for a service that
+    also has a TPM KEK writes event 1017, once. Each service is probed at most once per
+    process, after the unwrap's transient secrets are wiped.
+  - No policy blocks such payloads: `PreferTpm` hosts keep working while they migrate.
+  - Tests: `test_aead_sessions` (lower provider, with a TPM) and `test_cli.ps1` 13c and
+    13d.
+- **Exports.** `HkdfGuard.dll` exports four new functions: the three wrapped-key functions
+  and `hkdfguard_rewrap_dek`. The wall-clock seam compiles only under
+  `HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE` (section 18.7).
+
+**Assumed / not verified.**
+
+- **The host clock** is right when a DEK is first wrapped and when a limit is checked. A
+  host whose clock is wrong, or an administrator who moves it, shifts every age.
+- **The elevated paths** (real KEK: wrapped sessions, age limits on open sessions, rewrap
+  through the DLL and the CLI) run only from an elevated prompt.
+
+**Residual risk.**
+
+- **`dek_created_at` is a claim from the host, not a trusted timestamp.** Anyone who can
+  use the KEK outside the library can make a payload with any time.
+- **A payload in managed memory can be copied.** Anyone who copies it and can use the KEK as
+  the same identity can unwrap it; that was already true of every payload.
+- **Rollback within the age limits** is still possible (section 1).
+- **Payloads made before 0.9.4 (132 bytes)** no longer parse and must be wrapped again from
+  their source; `rewrap` can't read them.

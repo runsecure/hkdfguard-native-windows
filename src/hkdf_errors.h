@@ -38,4 +38,16 @@ namespace hkdfguard {
     public:
         explicit KekAccessControlError(const char *what) : HkdfGuardError(HKDFGUARD_ERR_KEK_INVALID, what) {}
     };
+
+    // A provider call that failed, with the SECURITY_STATUS it returned,
+    // for a caller that decides by status: PreferTpm's creation fallback
+    // (tpm_status.h). Across the ABI it is just its code.
+    class ProviderStatusError : public HkdfGuardError {
+    public:
+        ProviderStatusError(int code, const char *what, long status) : HkdfGuardError(code, what), status_(status) {}
+        [[nodiscard]] long status() const noexcept { return status_; }
+
+    private:
+        long status_;
+    };
 } // namespace hkdfguard

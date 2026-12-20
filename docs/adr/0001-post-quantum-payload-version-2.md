@@ -48,7 +48,8 @@ Windows has constraints of its own:
 | 2 | SP 800-108 counter-mode KDF with HMAC-SHA-256 keyed by the KEK, then AES-256-GCM | HMAC-SHA-256 key in the PCP, or SP800_108_CTR_HMAC key in the Software KSP |
 
 Both versions use the same 132-byte layout (`src/wire_format.h`), so
-payload sizes and `HKDFGUARD_WRAPPED_MAX_LEN` don't change. The
+payload sizes and `HKDFGUARD_WRAPPED_MAX_LEN` don't change. (ADR-0005 later added
+`dek_created_at` to both versions' header, making it 140 bytes.) The
 ProviderType byte keeps its meaning (1 = TPM, 2 = software).
 
 The machine policy value `HKLM\Software\Policies\HkdfGuard\ClassicalMode`

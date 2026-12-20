@@ -9,15 +9,19 @@
        Azure Artifact Signing (scripts\ArtifactSigning.ps1) *before*
        packaging, so the files the MSI installs are the signed ones. Build-Dist
        does that signing when it runs; with -SkipBuild, staged binaries that
-       aren't already validly signed and timestamped are signed here.
-    3. Restores the repo-pinned WiX toolset (dotnet-tools.json, WiX 5.0.2)
-       and its Util extension, then builds installer\hkdfguard-native-windows.wxs
-       into dist\hkdfguard-native-windows-<version>-win-<arch>.msi.
-    4. With -Sign, signs the MSI itself too.
-    5. Reads the built MSI's own tables back (File, Directory, Registry,
+       aren't already validly signed and timestamped are signed here. With
+       -RequireSignedBinaries instead, they must already be signed.
+    3. Fetches WiX 5.0.2 and its Util extension from nuget.org, pinned by
+       version and SHA-256 (the packages are kept in
+       %LOCALAPPDATA%\HkdfGuard\wix and re-hashed on every run), then builds
+       installer\hkdfguard-native-windows.wxs into
+       dist\hkdfguard-native-windows-<version>-win-<arch>.msi.
+    4. Reads the built MSI's own tables back (File, Directory, Registry,
        CustomAction) and checks they contain exactly what the installer is
-       supposed to install, so a packaging mistake fails here rather than on
-       a target machine.
+       supposed to install, and that the files in its embedded cabinet are
+       byte for byte the staged binaries. A packaging mistake fails here
+       rather than on a target machine, and an MSI that fails is never signed.
+    5. With -Sign, signs the MSI itself, after it has passed step 4.
 
     Building does not need elevation. *Installing* the MSI does (it writes to
     Program Files and HKLM, and creates a local group); see README.md.
@@ -57,6 +61,20 @@
 .PARAMETER SkipBuild
     Package whatever is already staged in dist\win-<arch> instead of
     rebuilding it first.
+
+.PARAMETER RequireSignedBinaries
+    Refuse to package staged binaries that aren't already validly signed and
+    timestamped, without signing anything. For a job that holds no signing
+    access, such as the release workflow's MSI job.
+
+.PARAMETER CheckExisting
+    Skip the build and WiX (steps 1 and 3) and sign nothing: check the MSI
+    already in dist against the staged binaries.
+
+.PARAMETER SignExisting
+    -CheckExisting, then sign the MSI if it passes. Requires -Sign. The
+    release workflow signs MSIs this way, so no third-party build tool runs
+    in a job that holds the signing credentials.
 #>
 param(
     [ValidateSet("x64", "ARM64")]
@@ -67,10 +85,17 @@ param(
     [switch]$Sign,
     [string]$SigningMetadata,
     [string]$SigningDlib,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$RequireSignedBinaries,
+    [switch]$CheckExisting,
+    [switch]$SignExisting
 )
 
 $ErrorActionPreference = "Stop"
+if ($SignExisting -and -not $Sign) { throw "-SignExisting signs an MSI that is already built; give -Sign with it." }
+if ($CheckExisting -and $Sign) { throw "-CheckExisting signs nothing; use -SignExisting -Sign to sign the MSI." }
+$Existing = $CheckExisting -or $SignExisting
+if ($Existing) { $SkipBuild = [switch]$true }
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
@@ -110,6 +135,8 @@ if ($Sign) {
     . (Join-Path $PSScriptRoot "ArtifactSigning.ps1")
     $signingConfig = Initialize-ArtifactSigning -MetadataPath $SigningMetadata -DlibPath $SigningDlib
     Write-Ok "signing setup is ready"
+} elseif ($RequireSignedBinaries) {
+    . (Join-Path $PSScriptRoot "ArtifactSigning.ps1") # Test-ArtifactSignature only: no signing access needed
 }
 
 # ---- 1. Release build -------------------------------------------------------
@@ -146,42 +173,105 @@ if ($Sign) {
     Write-Section "Checking the staged binaries' signatures"
     $unsigned = @($stagedFiles | Where-Object { -not (Test-ArtifactSignature -File $_) })
     if ($unsigned.Count -gt 0) {
+        # An MSI already built holds its own copies: signing the staged
+        # files now would only make them differ from what it installs.
+        if ($SignExisting) { throw "-SignExisting: the staged binaries must already be signed: $($unsigned -join ', ')" }
         Write-Host "Signing $($unsigned.Count) staged binary(ies) that aren't validly signed yet..."
         Invoke-ArtifactSigning -Files $unsigned -Config $signingConfig
     }
     Assert-ArtifactSignature -Files $stagedFiles -Config $signingConfig
+} elseif ($RequireSignedBinaries) {
+    Write-Section "Checking the staged binaries' signatures"
+    $unsigned = @($stagedFiles | Where-Object { -not (Test-ArtifactSignature -File $_) })
+    if ($unsigned.Count -gt 0) { throw "-RequireSignedBinaries: not validly signed and timestamped: $($unsigned -join ', ')" }
+    Write-Ok "staged binaries are validly signed and timestamped"
+    Write-Host "[WARN] -Sign not given: the MSI will be UNSIGNED (sign it with -SignExisting -Sign)" -ForegroundColor Yellow
 } else {
     Write-Host "[WARN] -Sign not given: binaries and MSI will be UNSIGNED (local testing only)" -ForegroundColor Yellow
 }
 
 # ---- 3. Build the MSI ------------------------------------------------------------
-Write-Section "Restoring WiX (pinned in dotnet-tools.json)"
-dotnet tool restore
-if ($LASTEXITCODE -ne 0) { throw "dotnet tool restore failed" }
-dotnet tool run wix extension add WixToolset.Util.wixext/5.0.2
-if ($LASTEXITCODE -ne 0) { throw "adding WixToolset.Util.wixext failed" }
-
-Write-Section "Building $(Split-Path -Leaf $MsiPath)"
-if (Test-Path $MsiPath) { Remove-Item -Force $MsiPath }
-dotnet tool run wix build $WxsPath `
-    -arch $WixArch `
-    -ext WixToolset.Util.wixext `
-    -d "SourceDir=$StageDir" `
-    -d "ProductVersion=$Version" `
-    -d "Manufacturer=$Manufacturer" `
-    -o $MsiPath
-if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit $LASTEXITCODE)" }
-# wix writes a .wixpdb debug file next to the MSI; it isn't shipped.
-Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($MsiPath, ".wixpdb"))
-Write-Ok "built $MsiPath"
-
-# ---- 4. Sign the MSI ---------------------------------------------------------------
-if ($Sign) {
-    Write-Section "Signing the MSI"
-    Invoke-ArtifactSigning -Files @($MsiPath) -Config $signingConfig
+# WiX and its Util extension come from nuget.org, pinned by version AND
+# SHA-256: a version alone names whatever the feed serves. They run straight
+# from a fresh extraction of the checked packages, not through `dotnet tool
+# restore` or `wix extension add`, which would use (and trust) whatever is
+# already in the NuGet and WiX caches. To move to a new version, download its
+# packages, check them against the SHA-512 nuget.org's catalog lists, and
+# update the version and both hashes.
+$WixVersion = "5.0.2"
+$WixPackages = [ordered]@{
+    "wix"                    = "F30EF0C74E2A986126539C5780BE93AC24E8136EAF723B1937B26272703AE173"
+    "wixtoolset.util.wixext" = "DDA1CC1B4D3B2305B1246F167C6AF6FCDED5000BE84B3BBFF3DDA4F442BF4740"
 }
 
-# ---- 5. Verify what the MSI actually contains --------------------------------------
+# The package `Id` at $WixVersion, from a per-user cache (downloaded on first
+# use), checked against its pinned SHA-256 on every call; returns the path of
+# a fresh extraction under `ExtractRoot`.
+function Expand-PinnedWixPackage([string]$Id, [string]$ExtractRoot) {
+    $cache = Join-Path $env:LOCALAPPDATA "HkdfGuard\wix"
+    $pkg = Join-Path $cache "$Id.$WixVersion.nupkg"
+    $pinned = $WixPackages[$Id]
+    if (-not (Test-Path $pkg)) {
+        New-Item -ItemType Directory -Force -Path $cache | Out-Null
+        $partial = "$pkg.partial"
+        Write-Host "Downloading $Id $WixVersion into $cache"
+        $savedProgress = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue" # Windows PowerShell's progress bar slows Invoke-WebRequest badly
+        try {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -OutFile $partial `
+                -Uri "https://api.nuget.org/v3-flatcontainer/$Id/$WixVersion/$Id.$WixVersion.nupkg"
+        } finally {
+            $ProgressPreference = $savedProgress
+        }
+        $actual = (Get-FileHash -Path $partial -Algorithm SHA256).Hash
+        if ($actual -ne $pinned) {
+            Remove-Item -Force $partial
+            throw "$Id $WixVersion from nuget.org has SHA-256 $actual, not the pinned $pinned."
+        }
+        Move-Item -Path $partial -Destination $pkg
+    }
+    $actual = (Get-FileHash -Path $pkg -Algorithm SHA256).Hash
+    if ($actual -ne $pinned) {
+        throw "The cached $pkg has SHA-256 $actual, not the pinned $pinned. Delete it to download it again."
+    }
+    $dir = Join-Path $ExtractRoot $Id
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($pkg, $dir)
+    return $dir
+}
+
+if ($Existing) {
+    if (-not (Test-Path $MsiPath)) { throw "no MSI at $MsiPath to check" }
+    Write-Ok "checking the MSI already built$(if ($Sign) { ', then signing it' }): $MsiPath"
+} else {
+    Write-Section "Fetching WiX $WixVersion (pinned by SHA-256)"
+    $wixRoot = Join-Path ([IO.Path]::GetTempPath()) "hkdfguard-wix-$([guid]::NewGuid().ToString('N'))"
+    try {
+        $wixDll = Join-Path (Expand-PinnedWixPackage "wix" $wixRoot) "tools\net6.0\any\wix.dll"
+        $utilExt = Join-Path (Expand-PinnedWixPackage "wixtoolset.util.wixext" $wixRoot) "wixext5\WixToolset.Util.wixext.dll"
+        foreach ($f in $wixDll, $utilExt) { if (-not (Test-Path $f)) { throw "$f is missing from its package" } }
+        Write-Ok "wix and WixToolset.Util.wixext $WixVersion match their pinned SHA-256"
+
+        Write-Section "Building $(Split-Path -Leaf $MsiPath)"
+        if (Test-Path $MsiPath) { Remove-Item -Force $MsiPath }
+        dotnet $wixDll build $WxsPath `
+            -arch $WixArch `
+            -ext $utilExt `
+            -d "SourceDir=$StageDir" `
+            -d "ProductVersion=$Version" `
+            -d "Manufacturer=$Manufacturer" `
+            -o $MsiPath
+        if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit $LASTEXITCODE)" }
+    } finally {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $wixRoot
+    }
+    # wix writes a .wixpdb debug file next to the MSI; it isn't shipped.
+    Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($MsiPath, ".wixpdb"))
+    Write-Ok "built $MsiPath"
+}
+
+# ---- 4. Verify what the MSI actually contains --------------------------------------
+# Before signing: an MSI that fails here is never signed.
 Write-Section "Verifying MSI contents"
 $installer = New-Object -ComObject WindowsInstaller.Installer
 # 0 = msiOpenDatabaseModeReadOnly.
@@ -207,9 +297,10 @@ function Get-Rows([string]$sql, [int]$columns) {
     [void]$view.Close()
     return , $rows.ToArray()
 }
-# Copies the stream of the Binary table row `Name` to a file. The automation
-# interface can't hand back binary data intact, so this goes through msi.dll.
-function Export-MsiBinary([string]$MsiPath, [string]$Name, [string]$OutPath) {
+# Copies the stream in the `Data` column of row `Name` of `Table` (Binary,
+# or _Streams for an embedded cabinet) to a file. The automation interface
+# can't hand back binary data intact, so this goes through msi.dll.
+function Export-MsiStream([string]$MsiPath, [ValidateSet("Binary", "_Streams")][string]$Table, [string]$Name, [string]$OutPath) {
     if (-not ("HkdfGuardMsiBinary" -as [type])) {
         Add-Type -TypeDefinition @'
 using System; using System.IO; using System.Runtime.InteropServices;
@@ -220,13 +311,13 @@ public static class HkdfGuardMsiBinary {
     [DllImport("msi.dll")] static extern uint MsiViewFetch(IntPtr view, out IntPtr record);
     [DllImport("msi.dll")] static extern uint MsiRecordReadStream(IntPtr record, uint field, byte[] buffer, ref uint size);
     [DllImport("msi.dll")] static extern uint MsiCloseHandle(IntPtr handle);
-    public static void Export(string msi, string name, string outPath) {
+    public static void Export(string msi, string table, string name, string outPath) {
         IntPtr db, view = IntPtr.Zero, record = IntPtr.Zero;
         if (MsiOpenDatabaseW(msi, IntPtr.Zero, out db) != 0) throw new IOException("cannot open " + msi);
         try {
-            if (MsiDatabaseOpenViewW(db, "SELECT `Data` FROM `Binary` WHERE `Name`='" + name.Replace("'", "") + "'", out view) != 0 ||
+            if (MsiDatabaseOpenViewW(db, "SELECT `Data` FROM `" + table + "` WHERE `Name`='" + name.Replace("'", "") + "'", out view) != 0 ||
                 MsiViewExecute(view, IntPtr.Zero) != 0 || MsiViewFetch(view, out record) != 0)
-                throw new IOException("no Binary row named " + name);
+                throw new IOException("no " + table + " row named " + name);
             using (var file = File.Create(outPath)) {
                 var buffer = new byte[65536];
                 while (true) {
@@ -245,7 +336,7 @@ public static class HkdfGuardMsiBinary {
 }
 '@
     }
-    [HkdfGuardMsiBinary]::Export($MsiPath, $Name, $OutPath)
+    [HkdfGuardMsiBinary]::Export($MsiPath, $Table, $Name, $OutPath)
 }
 
 $failures = 0
@@ -280,19 +371,26 @@ Expect ($null -ne $msgFileRow -and $null -ne $typesRow) "registers the hkdfguard
 # msidbCustomActionTypeInScript (0x400) + NoImpersonate (0x800) = deferred,
 # as LocalSystem; ContinueOnReturn (0x40) must be clear so a failure fails
 # the install.
-foreach ($group in 'HkdfGuardUsers', 'HkdfGuardDeployers') {
-    $ca = Get-Rows "SELECT ``Action``, ``Type`` FROM ``CustomAction`` WHERE ``Action``='Create${group}Group'" 2
+foreach ($action in 'CreateHkdfGuardUsersGroup', 'CreateHkdfGuardDeployersGroup', 'CreateHkdfGuardDeliveryDirs') {
+    $ca = Get-Rows "SELECT ``Action``, ``Type`` FROM ``CustomAction`` WHERE ``Action``='$action'" 2
     $caType = if ($ca.Count -eq 1) { [int]$ca[0][1] } else { 0 }
-    Expect ($ca.Count -eq 1 -and ($caType -band 0xC00) -eq 0xC00 -and ($caType -band 0x40) -eq 0) "creates $group in a deferred, non-impersonated, checked custom action"
+    Expect ($ca.Count -eq 1 -and ($caType -band 0xC00) -eq 0xC00 -and ($caType -band 0x40) -eq 0) "runs $action as a deferred, non-impersonated, checked custom action"
 }
 
 # Nothing else runs at install time. WiX and its Util extension come from
 # NuGet pinned by version only, so a poisoned package could add an action,
 # change the commands above, or swap the helper DLL they run in - which runs
 # as LocalSystem on every machine the signed MSI reaches. So the MSI must
-# hold exactly these tables, exactly these four custom actions (commands
+# hold exactly these tables, exactly these six custom actions (commands
 # included), and one embedded binary: WiX's own helper, signed by the WiX
 # Toolset. A new WiX version or a change to the .wxs updates these lists.
+#
+# The delivery command runs as LocalSystem on a folder (Delivery\state)
+# HkdfGuardDeployers write into. It must be the installed hkdfguard.exe's
+# argument-free setup-delivery-dirs, which works by handle and refuses a
+# junction, never a command that acts by path (INST-1 in
+# docs/agents/security-review-2026-12-remediation.md). Review any change to it
+# against that finding.
 $expectedTables = 'AdminExecuteSequence', 'AdminUISequence', 'AdvtExecuteSequence', 'Binary', 'Component', 'CustomAction',
     'Directory', 'Feature', 'FeatureComponents', 'File', 'InstallExecuteSequence', 'InstallUISequence', 'LaunchCondition',
     'Media', 'Property', 'Registry', 'Upgrade', '_Validation'
@@ -304,13 +402,20 @@ $expectedActions = foreach ($group in 'HkdfGuardUsers', 'HkdfGuardDeployers') {
     "SetCreate${group}Group|51|Create${group}Group|`"[System64Folder]cmd.exe`" /d /c `"`"[System64Folder]net.exe`" localgroup $group >nul 2>&1 || `"[System64Folder]net.exe`" localgroup $group /add`""
     "Create${group}Group|3073|$caBinary|WixQuietExec"
 }
+$expectedActions += 'SetCreateHkdfGuardDeliveryDirs|51|CreateHkdfGuardDeliveryDirs|"[#HkdfGuardCliFile]" setup-delivery-dirs'
+$expectedActions += "CreateHkdfGuardDeliveryDirs|3073|$caBinary|WixQuietExec"
 $actualActions = (Get-Rows "SELECT ``Action``, ``Type``, ``Source``, ``Target`` FROM ``CustomAction``" 4) | ForEach-Object { $_ -join '|' }
-Expect ((($actualActions | Sort-Object) -join "`n") -ceq (($expectedActions | Sort-Object) -join "`n")) "runs exactly the four expected custom actions, with the expected commands"
+$actionsMatch = (($actualActions | Sort-Object) -join "`n") -ceq (($expectedActions | Sort-Object) -join "`n")
+Expect $actionsMatch "runs exactly the six expected custom actions, with the expected commands"
+if (-not $actionsMatch) {
+    $actualActions | Where-Object { $expectedActions -cnotcontains $_ } | ForEach-Object { Write-Host "  unexpected: $_" }
+    $expectedActions | Where-Object { $actualActions -cnotcontains $_ } | ForEach-Object { Write-Host "  missing:    $_" }
+}
 
 $binaries = (Get-Rows "SELECT ``Name`` FROM ``Binary``" 1) | ForEach-Object { $_[0] }
 $caPath = Join-Path ([IO.Path]::GetTempPath()) "hkdfguard-msi-$([guid]::NewGuid())-$caBinary.dll"
 try {
-    Export-MsiBinary -MsiPath $MsiPath -Name $caBinary -OutPath $caPath
+    Export-MsiStream -MsiPath $MsiPath -Table Binary -Name $caBinary -OutPath $caPath
     $caSig = Get-AuthenticodeSignature -FilePath $caPath
     $caSigned = $caSig.Status -eq "Valid" -and $caSig.SignerCertificate.Subject -match '^CN=WiX Toolset \(\.NET Foundation\), O=WiX Toolset \(\.NET Foundation\),'
 } catch {
@@ -328,13 +433,61 @@ Expect ($seq['RemoveExistingProducts'] -gt $seq['InstallInitialize'] -and $seq['
 $tables = (Get-Rows "SELECT ``Name`` FROM ``_Tables``" 1) | ForEach-Object { $_[0] }
 Expect (-not ($tables -contains 'LockPermissions') -and -not ($tables -contains 'MsiLockPermissionsEx')) "sets no custom permissions (install folder keeps the Program Files ACL)"
 
+# The files the MSI installs are the staged binaries, byte for byte: one
+# cabinet, embedded, holding exactly one file per File row, each named by
+# its File key. The tables alone don't show this, and with -SignExisting the
+# MSI was built elsewhere (by WiX, in a job without signing access), so this
+# is what ties the signature about to be made to the signed binaries.
+$media = Get-Rows "SELECT ``DiskId``, ``Cabinet`` FROM ``Media``" 2
+$fileRows = Get-Rows "SELECT ``File``, ``FileName`` FROM ``File``" 2
+$cabOk = $false
+$cabDir = Join-Path ([IO.Path]::GetTempPath()) "hkdfguard-msi-cab-$([guid]::NewGuid().ToString('N'))"
+try {
+    if ($media.Count -eq 1 -and $media[0][1] -match '^#([A-Za-z0-9_]+\.cab)$') {
+        $cabStream = $Matches[1]
+        $extractDir = Join-Path $cabDir "files"
+        New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+        $cabPath = Join-Path $cabDir $cabStream
+        Export-MsiStream -MsiPath $MsiPath -Table _Streams -Name $cabStream -OutPath $cabPath
+        & "$env:SystemRoot\System32\expand.exe" $cabPath "-F:*" $extractDir | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "expand.exe failed (exit $LASTEXITCODE)" }
+        $cabOk = @(Get-ChildItem -File -LiteralPath $extractDir).Count -eq $fileRows.Count
+        if (-not $cabOk) { Write-Host "  the cabinet does not hold exactly one file per File row" }
+        foreach ($row in $fileRows) {
+            $inCab = Join-Path $extractDir $row[0]
+            $staged = Join-Path $StageDir (($row[1] -split '\|')[-1])
+            $same = (Test-Path -LiteralPath $inCab) -and (Test-Path -LiteralPath $staged) -and
+                ((Get-FileHash -LiteralPath $inCab -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash)
+            if (-not $same) {
+                Write-Host "  $($row[0]) in the cabinet is missing or differs from $staged"
+                $cabOk = $false
+            }
+        }
+    } else {
+        Write-Host "  expected one Media row with an embedded cabinet, found: $(($media | ForEach-Object { $_ -join ' ' }) -join '; ')"
+    }
+} catch {
+    Write-Host "  could not read the MSI's cabinet: $($_.Exception.Message)"
+    $cabOk = $false
+} finally {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $cabDir
+}
+Expect $cabOk "installs exactly the staged binaries, byte for byte"
+
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer) | Out-Null
 
-Write-Section "Done"
 if ($failures -gt 0) {
-    Write-Host "$failures MSI content check(s) failed." -ForegroundColor Red
+    Write-Host "$failures MSI content check(s) failed$(if ($Sign) { '; the MSI was not signed' })." -ForegroundColor Red
     exit 1
 }
+
+# ---- 5. Sign the MSI, now that it has passed -------------------------------------
+if ($Sign) {
+    Write-Section "Signing the MSI"
+    Invoke-ArtifactSigning -Files @($MsiPath) -Config $signingConfig
+}
+
+Write-Section "Done"
 Write-Host "MSI: $MsiPath"
 Write-Host "Install (elevated):   msiexec /i `"$MsiPath`" /qn /l*v install.log"

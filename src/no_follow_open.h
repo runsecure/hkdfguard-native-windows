@@ -58,6 +58,9 @@
 #ifndef FILE_OPEN_REPARSE_POINT
 #define FILE_OPEN_REPARSE_POINT 0x00200000
 #endif
+#ifndef FILE_COMPLETE_IF_OPLOCKED
+#define FILE_COMPLETE_IF_OPLOCKED 0x00000100
+#endif
 
 namespace hkdfguard_nofollow {
 
@@ -200,7 +203,54 @@ namespace hkdfguard_nofollow {
             win32 = RtlNtStatusToDosError(status);
             return false;
         }
+        // STATUS_OPLOCK_BREAK_IN_PROGRESS: with FILE_COMPLETE_IF_OPLOCKED, an
+        // open that would have waited for another handle's oplock to be
+        // given up returns at once instead. Whoever holds the oplock decides
+        // when, or whether, that happens, so the open is refused as a
+        // sharing violation rather than left to wait on them.
+        constexpr NTSTATUS kOplockBreakInProgress = 0x00000108;
+        if (status == kOplockBreakInProgress && (options & FILE_COMPLETE_IF_OPLOCKED) != 0) {
+            CloseHandle(h);
+            win32 = ERROR_SHARING_VIOLATION;
+            return false;
+        }
         out = Handle(h);
+        return true;
+    }
+
+    // Whether the volume holding the open `handle` is removable or optical
+    // media (what GetDriveTypeW calls DRIVE_REMOVABLE and DRIVE_CDROM),
+    // asked of the handle itself: FileFsDeviceInformation, as GetDriveTypeW
+    // reads it, so a drive letter redefined since the path was walked
+    // changes nothing. Such a volume may have been prepared on another
+    // machine, where SYSTEM and Administrators - the same SIDs everywhere -
+    // could be made the owners of anything. False with `removable` unset if
+    // the volume can't be asked.
+    inline bool IsRemovableOrOpticalVolume(HANDLE handle, bool &removable) {
+        struct DeviceInformation {
+            ULONG device_type;
+            ULONG characteristics;
+        };
+        using QueryVolume = NTSTATUS(NTAPI *)(HANDLE, PIO_STATUS_BLOCK, PVOID, ULONG, int);
+        constexpr int kFileFsDeviceInformation = 4;
+        constexpr ULONG kRemovableMedia = 0x00000001;     // FILE_REMOVABLE_MEDIA
+        constexpr ULONG kDeviceCdRom = 0x00000002;        // FILE_DEVICE_CD_ROM
+        constexpr ULONG kDeviceCdRomFs = 0x00000003;      // FILE_DEVICE_CD_ROM_FILE_SYSTEM
+        constexpr ULONG kDeviceDvd = 0x00000033;          // FILE_DEVICE_DVD
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        const auto query = ntdll == nullptr
+                               ? nullptr
+                               : reinterpret_cast<QueryVolume>(GetProcAddress(ntdll, "NtQueryVolumeInformationFile"));
+        if (query == nullptr) {
+            return false;
+        }
+        IO_STATUS_BLOCK io{};
+        DeviceInformation info{};
+        if (query(handle, &io, &info, sizeof(info), kFileFsDeviceInformation) < 0) {
+            return false;
+        }
+        removable = (info.characteristics & kRemovableMedia) != 0 || info.device_type == kDeviceCdRom ||
+                    info.device_type == kDeviceCdRomFs || info.device_type == kDeviceDvd;
         return true;
     }
 

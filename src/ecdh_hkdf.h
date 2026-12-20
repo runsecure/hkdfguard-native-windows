@@ -4,10 +4,13 @@
 #include "secure_buffer.h" // SecureBuffer<N>
 #include "wire_format.h"   // kSaltLen, kPublicPointLen, kFingerprintLen
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace hkdfguard {
+    class Staging;
+
     // Derives the 32-byte AES-256-GCM wrapping key for a payload, for wrap
     // and unwrap alike. The KDF matches the documented HkdfGuard
     // construction, but the authenticated bytes are this build's own (its
@@ -36,10 +39,24 @@ namespace hkdfguard {
     // caller's own copy, built once - so the point, HKDF's salt and its info
     // all see the same bytes even if a payload buffer is changed by another
     // thread. The shared secret and every intermediate buffer are wiped
-    // before returning. The caller (hkdfguard.cpp) owns `wrapping_key_out`,
-    // the one copy of the wrapping key.
+    // before returning. The caller owns `wrapping_key_out`, the one copy of
+    // the wrapping key.
+    //
+    // Every intermediate secret (Z, the HKDF PRK and T(1), CNG's HMAC hash
+    // objects) is placed in `staging` and wiped before this returns; the
+    // reveal path (reveal_core.h) passes a session's slab here. The
+    // SecureBuffer overload runs the same code over a stack staging area,
+    // for wrap and for the tests that derive a key directly.
     //
     // Throws HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR) if any step fails.
+    void DeriveWrappingKey(
+        NCRYPT_PROV_HANDLE provider,
+        NCRYPT_KEY_HANDLE kek_key,
+        const std::string &service,
+        const std::vector<uint8_t> &authenticated,
+        Staging &staging,
+        std::span<uint8_t, 32> wrapping_key_out);
+
     void DeriveWrappingKey(
         NCRYPT_PROV_HANDLE provider,
         NCRYPT_KEY_HANDLE kek_key,

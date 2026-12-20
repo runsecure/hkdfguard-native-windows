@@ -60,7 +60,11 @@ if ($LASTEXITCODE -ne 0) { throw "cmake configure failed (exit $LASTEXITCODE)" }
 cmake --build $buildDir -- -k 0
 if ($LASTEXITCODE -ne 0) { throw "analysis build failed (exit $LASTEXITCODE): see the clang-tidy / compiler errors above" }
 
-ctest --test-dir $buildDir --output-on-failure
+# --timeout: a test that stops making progress fails the run instead of
+# stalling it indefinitely (one fuzz smoke run once hung for hours, without
+# a cause found). The slowest test, fuzz_api_threads, takes about 4 minutes
+# under ASan; 15 minutes leaves room for a slower machine.
+ctest --test-dir $buildDir --output-on-failure --timeout 900
 if ($LASTEXITCODE -ne 0) { throw "ctest failed under AddressSanitizer (exit $LASTEXITCODE)" }
 
 Write-Host "clang-tidy, /analyze and AddressSanitizer: all clean." -ForegroundColor Green

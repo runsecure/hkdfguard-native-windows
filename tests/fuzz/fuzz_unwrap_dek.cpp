@@ -15,12 +15,14 @@
 //   - The argument checks answer in the documented order: out_len, the
 //     capacity's sign, the service name, the size (BUFFER_TOO_SMALL reports
 //     32, and only below it), `out`.
-//   - A payload that isn't 132 bytes of a known version and shape gets its
+//   - A payload that isn't 140 bytes of a known version and shape gets its
 //     documented refusal, before any key is touched.
 //   - Never INTERNAL_ERROR.
 //
 // Seeds: tests/fuzz/Make-AbiSeeds.ps1.
 #include "fuzz_abi.h"
+
+#include <utility> // std::cmp_*
 
 using namespace fuzz;
 
@@ -57,7 +59,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         FUZZ_CHECK(ret.rc == HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED, "unwrap_dek: payload version %u returned %d", payload[0], ret.rc);
     } else if (!PayloadParses(payload)) {
         FUZZ_CHECK(ret.rc == HKDFGUARD_ERR_PAYLOAD_MALFORMED, "unwrap_dek: a misshapen payload returned %d", ret.rc);
-    } else if (payload[0] != version) {
+    } else if (std::cmp_not_equal(payload[0], version)) {
         FUZZ_CHECK(ret.rc == HKDFGUARD_ERR_PAYLOAD_VERSION_REFUSED, "unwrap_dek: a version %u payload under version %d returned %d",
                    payload[0], version, ret.rc);
     }

@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <ncrypt.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -100,10 +101,37 @@ namespace hkdfguard {
     void VerifyExistingKekDacl(
         PACL acl);
 
-    // VerifyKeyAcl's checks on a DACL already in hand, fuzzed alongside
-    // VerifyExistingKekDacl. A NULL `acl` fails too. Throws
-    // HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR) when a principal is
-    // missing, as VerifyKeyAcl does.
+    // The principals ApplyKeyAcl grants, as SIDs: full control (SYSTEM,
+    // Administrators, HkdfGuardAdmins if present) and key use
+    // (HkdfGuardUsers and HkdfGuardDeployers if present, then each of
+    // `additionalGroups`, vetted as ValidateKeyUseGroups vets them). Throws
+    // as ApplyKeyAcl does for a bad entry.
+    struct KekPrincipals {
+        std::vector<std::vector<BYTE>> fullControl;
+        std::vector<std::vector<BYTE>> keyUse;
+    };
+    KekPrincipals ExpectedKekPrincipals(
+        const std::vector<std::wstring> &additionalGroups);
+
+    // What the providers store for the rights ApplyKeyAcl grants a key-use
+    // principal (GENERIC_READ): the Software KSP keeps the generic bit and
+    // adds the mapped rights (0x80120089), the Platform Crypto Provider
+    // stores the mapped rights only (0x120089, "FR"). Seen on both,
+    // remediation KEK-7. A key-use ACE may hold these bits and no others.
+    inline constexpr ACCESS_MASK kKekUseStoredAccess =
+        GENERIC_READ | READ_CONTROL | SYNCHRONIZE | 0x0001 /* read data */ | 0x0008 /* read EA */ |
+        0x0080 /* read attributes */;
+
+    // VerifyKeyAcl's checks on a freshly created key's DACL, fuzzed alongside
+    // VerifyExistingKekDacl: exactly the ACL ApplyKeyAcl wrote, as the
+    // provider stored it (remediation KEK-7). Every principal
+    // ExpectedKekPrincipals names is present, and the DACL holds nothing
+    // else: only plain allow ACEs, with no inheritance flags, each naming
+    // one of those principals, and a key-use principal's granting no more
+    // than kKekUseStoredAccess. Whether the DACL is marked protected is not
+    // checked: a key's descriptor inherits from nothing, and the Software
+    // KSP doesn't keep the bit. A NULL `acl` fails too. Throws
+    // HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR), as VerifyKeyAcl does.
     void VerifyKekDaclGrants(
         PACL acl,
         const std::vector<std::wstring> &additionalGroups);
@@ -118,24 +146,45 @@ namespace hkdfguard {
         NCRYPT_KEY_HANDLE key,
         const std::vector<std::wstring>& additionalGroups);
 
-    // Every principal the production security model trusts to have written
-    // a key file (see SecurityModel in policy.h): the SID of
-    // HkdfGuardDeployers (if present - see the constant above) and of each
-    // DeployerGroups entry, each vetted exactly as ValidateKeyUseGroups
-    // vets a key-use entry, plus the SID of each *direct* member that is a
-    // single account: a user account, or one service's own NT SERVICE SID.
-    // A group nested inside a deployer group - local, domain or well-known
-    // (Authenticated Users, Domain Users, ...) - is not trusted at all,
-    // neither as a principal nor through its members, and nothing
-    // over-broad ever is. Members are read from this machine's group
-    // database (NetLocalGroupGetMembers, level 1); resolving a domain
-    // member's account type asks its domain controller over LSA, and a
-    // member whose type can't be determined is not trusted. A well-known
-    // deployer group (an NT SERVICE or NT AUTHORITY principal) has no
-    // enumerable members and contributes only its own SID.
+    // The principals the production security model trusts with key files
+    // (see SecurityModel in policy.h), in two tiers.
+    struct DeployerPrincipals {
+        // The SID of HkdfGuardDeployers (if present - see the constant
+        // above) and of each DeployerGroups entry, each vetted exactly as
+        // ValidateKeyUseGroups vets a key-use entry. Windows grants a
+        // group's ACE to every token that carries the group, members of a
+        // nested group included, so a group SID is trusted only to create
+        // files and folders in a key folder: never to own a key file or a
+        // folder above one, nor to hold any other write-type right on them.
+        std::vector<std::vector<BYTE>> groups;
+        // The SID of each *direct* member of those groups that is a single
+        // account: a user account, or one service's own NT SERVICE SID
+        // (which Windows reports as a well-known group). Also a deployer
+        // group that is itself one service's SID. Trusted to own and write
+        // key files and their folders.
+        std::vector<std::vector<BYTE>> members;
+    };
+
+    // Resolves the deployer groups. A group nested inside a deployer group
+    // - local, domain or well-known (Authenticated Users, Domain Users,
+    // ...) - contributes no members, and nothing over-broad is ever
+    // trusted. Members are read from this machine's group database
+    // (NetLocalGroupGetMembers, level 1); resolving a domain member's
+    // account type asks its domain controller over LSA, and a member whose
+    // type can't be determined is not trusted. HkdfGuardDeployers is looked
+    // up as <COMPUTERNAME>\HkdfGuardDeployers, so a machine without the
+    // group never asks a domain controller for it. A well-known deployer
+    // group (an NT SERVICE or NT AUTHORITY principal) has no enumerable
+    // members.
     // Throws HkdfGuardError(HKDFGUARD_ERR_WIN_GROUP_INVALID) for an entry
     // that fails vetting, or a group whose members can't be read.
-    std::vector<std::vector<BYTE>> ResolveDeployerPrincipals(
+    DeployerPrincipals ResolveDeployerPrincipals(
         const std::vector<std::wstring>& deployerGroups);
+
+    // The SID of the local group HkdfGuardDeployers, looked up as
+    // <COMPUTERNAME>\HkdfGuardDeployers exactly as ResolveDeployerPrincipals
+    // looks it up: a group in this machine's own SAM, or nothing. std::nullopt
+    // if there is no such group. Never throws.
+    std::optional<std::vector<BYTE>> FindHkdfGuardDeployersSid();
 
 }

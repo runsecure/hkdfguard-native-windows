@@ -21,7 +21,22 @@
 # access can read. The alert is the only copy.
 #
 # A scheduled workflow runs from the default branch's copy of this file,
-# and fuzzes the branch named below.
+# and fuzzes main. A manual run fuzzes the branch it is started on
+# (Actions > Fuzz > Run workflow > Use workflow from), with that branch's
+# copy of this file.
+#
+# What may write the caches a scheduled run restores (the counterpart of
+# hkdfguard-native-linux's code scanning alert #39): only code from main.
+# A run's cache entries belong to the branch the run was started on -
+# GitHub enforces that for every write, through the cache action or
+# straight to the cache service - and main's are readable from every
+# branch, a feature branch's only from that branch. Scheduled runs are
+# main's, and run main's code. main changes only through reviewed pull
+# requests, so whatever it puts in main's caches is reviewed code's. A
+# manual run on any other branch runs that branch's code, and anything it
+# writes stays in that branch's scope. There is deliberately no input
+# naming another ref to fuzz: it would run unreviewed code in main's
+# scope, able to plant a corpus that the next scheduled run restores.
 name: Fuzz
 
 on:
@@ -32,9 +47,6 @@ on:
       seconds:
         description: Seconds of fuzzing per target
         default: "900"
-      ref:
-        description: Branch, tag or commit to fuzz
-        default: main
 
 permissions:
   contents: read
@@ -65,24 +77,35 @@ jobs:
           - fuzz_open_file
           - fuzz_string_bounds
           - fuzz_api_threads
+          - fuzz_decrypt
+          - fuzz_encrypt_round_trip
+          - fuzz_aead_threads
+          - fuzz_wrapped
+          - fuzz_cli_decrypt
           - fuzz_kek_dacl
           - fuzz_v2_kdf
+          - fuzz_delivery_formats
     steps:
+      # Scheduled: main. Manual: the commit the run was started on, so what
+      # runs is what the cache scope belongs to (see the top).
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref || 'main' }}
+          ref: ${{ github.event_name == 'schedule' && 'main' || github.sha }}
           persist-credentials: false
 
       # What earlier nights found interesting. Saved under a new key every
       # run (a cache entry is never overwritten) and restored from the
-      # newest one for this target.
+      # newest one for this target. Scheduled and manual runs keep separate
+      # corpora, so a short manual run on main never becomes the nightly
+      # starting point; that is housekeeping, not the security boundary,
+      # which is the branch scope described at the top.
       - name: Restore the corpus
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build-fuzz/campaign-corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
-          restore-keys: fuzz-corpus-${{ matrix.target }}-
+          key: fuzz-corpus-${{ github.event_name == 'schedule' && 'trusted' || 'untrusted' }}-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ github.event_name == 'schedule' && 'trusted' || 'untrusted' }}-${{ matrix.target }}-
 
       - name: Fuzz
         id: fuzz

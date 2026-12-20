@@ -38,6 +38,27 @@
 
 $script:ArtifactSigningTimestampUrl = "http://timestamp.acs.microsoft.com"
 
+# Who the shipped files must be signed by. A valid signature alone proves
+# only that some Artifact Signing customer signed them; these pin it to this
+# project's validated identity. Assert-ArtifactSignature checks all three.
+#   - The subject: the identity Microsoft validated for the certificate
+#     profile in scripts\signing\metadata.json.
+#   - The identity-validation EKU (1.3.6.1.4.1.311.97.<id>): Artifact Signing
+#     puts one in every certificate a profile is issued, unique to that
+#     identity validation and the same across the 3-day renewals - the pin
+#     Microsoft recommends, since it can't be had by validating a look-alike
+#     name.
+#   - The root: Microsoft's identity verification root. The issuing CA
+#     under it (Microsoft ID Verified CS EOC CA 0n) rotates, so isn't pinned.
+# A new identity validation changes the EKU and possibly the subject: update
+# both from a file the new profile signed - (Get-AuthenticodeSignature
+# <file>).SignerCertificate's Subject and EnhancedKeyUsageList. A fork
+# signing under its own account sets HKDFGUARD_SIGNING_SUBJECT and
+# HKDFGUARD_SIGNING_IDENTITY_EKU instead.
+$script:ArtifactSigningExpectedSubject = "CN=Torin Blair, O=Torin Blair, L=Littleton, S=co, C=US"
+$script:ArtifactSigningExpectedIdentityEku = "1.3.6.1.4.1.311.97.492781510.305179978.413069662.611988563"
+$script:ArtifactSigningExpectedRoot = "CN=Microsoft Identity Verification Root Certificate Authority 2020, O=Microsoft Corporation, C=US"
+
 # Newest x64 signtool.exe from Windows SDK 10.0.22621 or later.
 function Get-ArtifactSigningSignTool {
     param([string]$Path)
@@ -224,8 +245,42 @@ function Test-ArtifactSignature {
     return ($signature.Status -eq "Valid" -and $null -ne $signature.TimeStamperCertificate)
 }
 
-# Fails unless every file has a valid, timestamped signature, and reports
-# who signed each one.
+# Fails unless the signer certificate is this project's (see
+# $ArtifactSigningExpectedSubject above): its subject, its identity EKU, and
+# a chain to Microsoft's identity verification root.
+function Assert-ArtifactSigner {
+    param([Parameter(Mandatory)][string]$File,
+          [Parameter(Mandatory)][Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+    $subject = $script:ArtifactSigningExpectedSubject
+    if ($env:HKDFGUARD_SIGNING_SUBJECT) { $subject = $env:HKDFGUARD_SIGNING_SUBJECT }
+    $eku = $script:ArtifactSigningExpectedIdentityEku
+    if ($env:HKDFGUARD_SIGNING_IDENTITY_EKU) { $eku = $env:HKDFGUARD_SIGNING_IDENTITY_EKU }
+
+    if ($Certificate.Subject -cne $subject) {
+        throw "$File is signed by '$($Certificate.Subject)', not the expected '$subject'."
+    }
+    $ekus = @($Certificate.EnhancedKeyUsageList | ForEach-Object { $_.ObjectId })
+    if ($ekus -notcontains $eku) {
+        throw "$File's signer certificate lacks the pinned identity-validation EKU $eku (it has: $($ekus -join ', '))."
+    }
+    # Chain trust was checked by signtool verify /pa; this checks where the
+    # chain ends. No revocation check here: that was signtool's too.
+    $chain = New-Object Security.Cryptography.X509Certificates.X509Chain
+    $chain.ChainPolicy.RevocationMode = [Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+    try {
+        [void]$chain.Build($Certificate)
+        $elements = $chain.ChainElements
+        $root = $elements[$elements.Count - 1].Certificate.Subject
+    } finally {
+        $chain.Dispose()
+    }
+    if ($root -cne $script:ArtifactSigningExpectedRoot) {
+        throw "$File's signer certificate chains to '$root', not '$($script:ArtifactSigningExpectedRoot)'."
+    }
+}
+
+# Fails unless every file has a valid, timestamped signature from this
+# project's signer (Assert-ArtifactSigner), and reports who signed each one.
 function Assert-ArtifactSignature {
     param([Parameter(Mandatory)][string[]]$Files, [Parameter(Mandatory)] $Config)
     & $Config.SignTool verify /pa /tw $Files | Out-Null
@@ -238,6 +293,7 @@ function Assert-ArtifactSignature {
         if ($null -eq $signature.TimeStamperCertificate) {
             throw "$file is signed but not timestamped; it would stop validating when the 3-day certificate expires."
         }
+        Assert-ArtifactSigner -File $file -Certificate $signature.SignerCertificate
         Write-Host ("[OK]   {0}: signed by {1}, timestamped" -f (Split-Path -Leaf $file),
             $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)) -ForegroundColor Green
     }

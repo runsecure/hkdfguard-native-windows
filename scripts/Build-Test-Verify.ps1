@@ -164,7 +164,10 @@ foreach ($bin in $dllPath, $cliPath) {
 
 # ---- ctest --------------------------------------------------------------
 Write-Section "Running ctest (roundtrip)"
-ctest --test-dir build -C $Configuration --output-on-failure
+# --timeout: a test that stops making progress fails the run instead of
+# stalling it indefinitely. 15 minutes matches Build-Analysis.ps1, where
+# the same tests run slower, under AddressSanitizer.
+ctest --test-dir build -C $Configuration --output-on-failure --timeout 900
 if ($LASTEXITCODE -eq 0) {
     Write-Ok "ctest: all tests passed"
 } else {
@@ -228,6 +231,12 @@ if ($appliedSddl -notmatch '^O:BAD:P' -or $appliedAceSids.Count -eq 0 -or
     throw "the verification key folder $verifyDir didn't get the intended permissions: wanted '$verifySddl', got '$appliedSddl'"
 }
 $keyFile = Join-Path $verifyDir "verify.key"
+# Key files are read and written only under KeyRootPaths (default
+# %SystemDrive%\HkdfGuardKeys): this folder, for as long as the
+# verification runs, then put back - also if the script stops on an error.
+. (Join-Path $RepoRoot "tests\KeyRootPaths.ps1")
+Set-TestKeyRootPaths -Roots @($verifyDir)
+trap { Restore-TestKeyRootPaths; break }
 # Alphanumeric only - hkdfguard.exe's ValidateServiceCharset
 # rejects anything else (including hyphens) in --service-name.
 $serviceName = "hkdfguardverifyscript"
@@ -284,10 +293,10 @@ if ($provisionExit -eq 0) {
 
 if ($cliExit -eq 0) {
     $wrapped = [System.IO.File]::ReadAllBytes($keyFile)
-    if ($wrapped.Length -ne 132) {
-        Write-Bad "wrapped file is $($wrapped.Length) bytes, expected 132"
+    if ($wrapped.Length -ne 140) {
+        Write-Bad "wrapped file is $($wrapped.Length) bytes, expected 140"
     } else {
-        Write-Ok "wrapped file is the expected 132 bytes"
+        Write-Ok "wrapped file is the expected 140 bytes"
     }
 
     $providerType = $wrapped[1]
@@ -327,17 +336,17 @@ public static class HkdfGuardNative {
     # way a consumer would, and unwrap *those* bytes: CLI wrap -> file ->
     # open_file -> unwrap, end to end.
     $pathBytes = [System.Text.Encoding]::UTF8.GetBytes($keyFile + [char]0)
-    $fromFile = New-Object byte[] 132
-    $fromFileLen = 132
+    $fromFile = New-Object byte[] 140
+    $fromFileLen = 140
     $rc = [HkdfGuardNative]::hkdfguard_open_file($pathBytes, $fromFile, [ref]$fromFileLen)
     if ($rc -ne 0) {
         Write-Bad "hkdfguard_open_file returned status $rc (expected 0/HKDFGUARD_OK)"
-    } elseif ($fromFileLen -ne 132) {
-        Write-Bad "hkdfguard_open_file reported $fromFileLen bytes, expected 132"
+    } elseif ($fromFileLen -ne 140) {
+        Write-Bad "hkdfguard_open_file reported $fromFileLen bytes, expected 140"
     } elseif ([Convert]::ToBase64String($fromFile) -ne [Convert]::ToBase64String($wrapped)) {
         Write-Bad "hkdfguard_open_file returned different bytes than the file holds"
     } else {
-        Write-Ok "hkdfguard_open_file read the CLI's wrapped file: 132 bytes, still wrapped, identical to the file"
+        Write-Ok "hkdfguard_open_file read the CLI's wrapped file: 140 bytes, still wrapped, identical to the file"
     }
 
     $outBuf = New-Object byte[] 32
@@ -386,6 +395,8 @@ public static class HkdfGuardNative {
 
 [Array]::Clear($dekBytes, 0, $dekBytes.Length)
 $dekBase64 = $null
+
+Restore-TestKeyRootPaths
 
 # ---- Cleanup --------------------------------------------------------------
 if (-not $NoCleanup) {

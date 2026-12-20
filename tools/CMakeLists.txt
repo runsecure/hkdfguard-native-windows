@@ -1,6 +1,7 @@
 # hkdfguard-cli (built as hkdfguard.exe): the command-line tool that
 # provisions KEKs, wraps a caller-supplied DEK and writes it to a file, and
-# inspects and retires KEKs. Provisioning and wrapping go through
+# inspects and retires KEKs, and decrypts a value. Provisioning, wrapping and
+# decrypting go through
 # HkdfGuard.dll's public C ABI (include/hkdfguard.h) only. The hkdfguard
 # target supplies include/.
 #
@@ -10,8 +11,9 @@
 # 2 KEK has no public key - its fingerprint is a PRF output of the KEK,
 # an HMAC computed by the TPM or the Software KSP - so for it the tool
 # compiles the library's own version 2 key code
-# (kek_v2.cpp and what it uses) rather than a second copy of it. Nothing else
-# from src/ is compiled in; and none of this is in the DLL that
+# (kek_v2.cpp and what it uses) rather than a second copy of it. Apart from
+# the strict base64 codec (decrypt's --base64 output), nothing else from
+# src/ is compiled in; and none of this is in the DLL that
 # applications load, so the library itself still can't delete a key.
 add_executable(hkdfguard-cli
     hkdfguard_cli.cpp
@@ -21,13 +23,47 @@ add_executable(hkdfguard-cli
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/policy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/event_log.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/wire_format.cpp
+    # decrypt --base64: the library's own strict codec, not a second copy.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/base64_strict.cpp
+    # Envelope delivery (docs/specs/dek-delivery-v1.md): the host side -
+    # the delivery key, the delivery policy, the checks before any secret
+    # is touched, the replay state - and the pipeline side (seal-dek,
+    # attach-signature, signer-key). Here and in the tests only, never in
+    # HkdfGuard.dll: no C function delivers an envelope (ADR-0004 R2).
+    # wrap_core.cpp is the one wrap a plaintext DEK takes too, inside the
+    # DLL; it brings the version 1 key code with it.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_crypto.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_format.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_host.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_policy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_seal.cpp
+    # setup-delivery-dirs: the installer's set-up of the delivery directory.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_setup.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/delivery_store.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/wrap_core.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/aes_gcm.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/ecdh_hkdf.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/hash_to_curve.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/kek_store.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/key_file.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/secure_pages.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/service_name.cpp
+    # rewrap (ADR-0005 decision 11): the library's own re-wrap, so event
+    # 1016 can name the key file, with the reveal and the age limits it
+    # runs. wall_clock.cpp also stamps every DEK an envelope delivers.
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/wall_clock.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/dek_age.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/reveal_core.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/rewrap.cpp
 )
 # The src/ files above are linted in HkdfGuard.dll's build (see
 # HKDFGUARD_CLANG_TIDY); this directory's copies need not be again.
 file(GLOB HKDFGUARD_SRC_COPIES ${CMAKE_CURRENT_SOURCE_DIR}/../src/*.cpp)
 set_source_files_properties(${HKDFGUARD_SRC_COPIES} PROPERTIES SKIP_LINTING ON)
+# shell32 and ole32: the delivery directory's default, under the Program
+# Files known folder (SHGetKnownFolderPath, CoTaskMemFree).
 target_link_libraries(hkdfguard-cli PRIVATE hkdfguard bcrypt.lib ncrypt.lib advapi32.lib ntdll.lib
-    netapi32.lib)
+    netapi32.lib shell32.lib ole32.lib)
 # src/ for no_follow_open.h and dacl_walk.h - header-only and exception-free:
 # the path walk that never follows a link and the ACE walk behind every
 # owner/DACL trust check, which the wrapped-key and --dek-file paths must use

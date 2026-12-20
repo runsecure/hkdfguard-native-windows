@@ -40,6 +40,7 @@ param(
 # go through ADSI (WinNT://) and file permissions through .NET's ACL API.
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "KeyRootPaths.ps1") # Set-TestKeyRootPaths, Restore-TestKeyRootPaths
 $failures = 0
 function Check($condition, $what) {
     if ($condition) {
@@ -246,10 +247,17 @@ try {
 
     # ---- Folders: binaries everyone may run, and the key folder. ----
     New-Item -ItemType Directory -Path $root, $bin, $keys | Out-Null
+    # Key files are read and written only under KeyRootPaths: the key
+    # folder, put back in the finally block. The planted file below is
+    # outside it, and still FILE_UNTRUSTED: trust is judged first.
+    Set-TestKeyRootPaths -Roots @($keys)
     Set-ProtectedAcl $root "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
     $deployers = Get-AccountSid "HkdfGuardDeployers"
     $users = Get-AccountSid "HkdfGuardUsers"
-    Set-ProtectedAcl $keys "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;$deployers)(A;OICI;0x1200a9;;;$users)"
+    # The admin guide's recipe: deployers may create entries in the key
+    # folder (RX,WD,AD), nothing more - a group's rights reach the members
+    # of every group nested in it.
+    Set-ProtectedAcl $keys "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CI;0x1200af;;;$deployers)(A;OICI;0x1200a9;;;$users)"
     foreach ($file in $CliExePath, $ProbeExePath, $DllPath) { Copy-Item -LiteralPath $file -Destination $bin }
     # An AddressSanitizer build (HKDFGUARD_ENABLE_ASAN) also needs the ASan
     # runtime, which CMake puts next to HkdfGuard.dll. The test accounts
@@ -284,9 +292,9 @@ try {
     $r = Invoke-As $dep $probe @("unwrap", $service, $keyFile)
     Check ($r.StdOut -match "open=0 unwrap=0") "deployer: may unwrap the key file it deployed"
 
-    # The next release: the deployer replaces its own key file in place with
-    # `wrap --force` - which overwrites, then deletes, the old file before
-    # writing the new one - not elevated, as a deployer runs it.
+    # The next release: the deployer replaces its own key file with
+    # `wrap --force` - which stages the new file beside it and renames it
+    # over the old one - not elevated, as a deployer runs it.
     $nextDek = New-Object byte[] 32
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($nextDek)
     $r = Invoke-As $dep $cli @("wrap", "-kf", $keyFile, "-sn", $service, "--dek-stdin", "-g", "HkdfGuardUsers", "--force") -StdIn ([Convert]::ToBase64String($nextDek))
@@ -295,6 +303,17 @@ try {
     if ($r.ExitCode -ne 0) { Write-Host "    stderr: $($r.StdErr)" }
     $r = Invoke-As $dep $probe @("unwrap", $service, $keyFile)
     Check ($r.StdOut -match "open=0 unwrap=0") "deployer: the replaced key file reads and unwraps"
+
+    # A key folder that grants HkdfGuardDeployers Modify, as the admin guide
+    # once recommended: refused before anything is written, because Modify
+    # would reach the members of any group nested in HkdfGuardDeployers.
+    $modifyKeys = Join-Path $root "keys-modify"
+    New-Item -ItemType Directory -Path $modifyKeys | Out-Null
+    Set-ProtectedAcl $modifyKeys "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;$deployers)(A;OICI;0x1200a9;;;$users)"
+    $modifyKeyFile = Join-Path $modifyKeys "service.key"
+    $r = Invoke-As $dep $cli @("wrap", "-kf", $modifyKeyFile, "-sn", $service, "--dek-stdin", "-g", "HkdfGuardUsers") -StdIn ([Convert]::ToBase64String($nextDek))
+    Check (($r.ExitCode -ne 0) -and -not (Test-Path -LiteralPath $modifyKeyFile) -and ($r.StdErr -match "deployer group may only create entries")) "deployer: wrap refuses a key folder that grants HkdfGuardDeployers Modify"
+    if ($r.ExitCode -eq 0 -or $r.StdErr -notmatch "deployer group may only create entries") { Write-Host "    exit $($r.ExitCode), stderr: $($r.StdErr)" }
 
     # ---- Application runner. ----
     $r = Invoke-As $app $probe @("model")
@@ -307,6 +326,18 @@ try {
     $r = Invoke-As $app $probe @("ephemeral", $service)
     Check ($r.StdOut -match "generate=0 unwrap=0 wrap=0 unwrap2=0") "application: wraps and unwraps ephemeral keys in memory"
     if ($r.StdOut -notmatch "generate=0 unwrap=0 wrap=0 unwrap2=0") { Write-Host "    $($r.StdOut) $($r.StdErr)" }
+
+    # What reading the KEK's DACL gives a key-use account. The KEK ACL check
+    # on every use runs it when it can and skips it only when the read is
+    # refused as access-denied (KEK_ACCESS_DENIED: NTE_PERM 0x80090010, or
+    # ERROR_ACCESS_DENIED); any other read failure fails the use
+    # (remediation KEK-5). So the read must succeed or be refused that way,
+    # on whichever provider holds the KEK - the unwrap checks above are the
+    # proof that the application still works.
+    $r = Invoke-As $app $probe @("kekacl", $service)
+    Write-Host "    application reading the KEK's DACL (open/read): $($r.StdOut.Trim())"
+    $held = [regex]::Matches($r.StdOut, "(tpm|software)=0x00000000/(0x[0-9A-F]{8})")
+    Check (($held.Count -eq 1) -and ($held[0].Groups[2].Value -in @("0x00000000", "0x80090010", "0x00000005"))) "application: reading the KEK's DACL succeeds or is refused as access-denied, nothing else"
 
     $appKey = Join-Path $keys "app.key"
     $r = Invoke-As $app $cli @("wrap", "-kf", $appKey, "-sn", $service, "--dek-stdin") -StdIn ([Convert]::ToBase64String($dekBytes))
@@ -353,6 +384,7 @@ finally {
     # output (retire's warnings, say) would otherwise become a terminating
     # error and end this block early, leaving accounts behind.
     $ErrorActionPreference = "Continue"
+    Restore-TestKeyRootPaths
 
     # The KEK: by the fingerprint provision printed, or - if that was never
     # captured - by the one status reports now, so it is never left behind.
