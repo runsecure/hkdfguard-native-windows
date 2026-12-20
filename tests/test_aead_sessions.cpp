@@ -771,7 +771,7 @@ std::wstring TestDirectory(const wchar_t* tag) {
     return dir;
 }
 
-void RemoveTree(const std::wstring& dir) {
+void RemoveTree(const std::wstring& dir) { // NOLINT(misc-no-recursion): the test's own scratch tree, a few levels deep
     WIN32_FIND_DATAW found{};
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &found);
     if (h != INVALID_HANDLE_VALUE) {
@@ -965,9 +965,9 @@ void KeyFileRootsChecks() {
         std::array<uint8_t, HKDFGUARD_WRAPPED_MAX_LEN> out{};
         try {
             hkdfguard::ReadWrappedKeyFile(path, out.data());
-            return static_cast<int>(HKDFGUARD_OK);
+            return HKDFGUARD_OK;
         } catch (const hkdfguard::HkdfGuardError& e) {
-            return static_cast<int>(e.code());
+            return e.code();
         }
     };
     hkdfguard::SetTestKeyFileRootsOverride(Roots{keys});
@@ -2810,9 +2810,9 @@ void LowerProviderChecks(const Fixture& f) {
             hkdfguard::Staging staging(memory.subspan(HKDFGUARD_DEK_LEN, hkdfguard::kRevealStagingBytes));
             (void)hkdfguard::UnwrapCore(kService, p, staging,
                                         std::span<uint8_t, HKDFGUARD_DEK_LEN>(memory.data(), HKDFGUARD_DEK_LEN));
-            return static_cast<int>(HKDFGUARD_OK);
+            return HKDFGUARD_OK;
         } catch (const hkdfguard::HkdfGuardError& e) {
-            return static_cast<int>(e.code());
+            return e.code();
         }
     };
     auto rewrap = [&](const std::vector<uint8_t>& p, std::vector<uint8_t>& out) {
@@ -2822,9 +2822,9 @@ void LowerProviderChecks(const Fixture& f) {
                 hkdfguard::RewrapCore(kService, p, std::span<uint8_t, hkdfguard::kTotalLen>(out.data(), out.size()));
             hkdfguard::LogRewrap(kService, r, std::span<const uint8_t, hkdfguard::kTotalLen>(out.data(), out.size()),
                                  nullptr);
-            return static_cast<int>(HKDFGUARD_OK);
+            return HKDFGUARD_OK;
         } catch (const hkdfguard::HkdfGuardError& e) {
-            return static_cast<int>(e.code());
+            return e.code();
         }
     };
 
@@ -2834,7 +2834,12 @@ void LowerProviderChecks(const Fixture& f) {
           "lower provider: under SoftwareOnly a Software KSP payload writes no 1017");
 
     struct RestorePolicy {
+        RestorePolicy() = default;
         ~RestorePolicy() { hkdfguard::SetTestPolicyOverride(std::nullopt); }
+        RestorePolicy(const RestorePolicy&) = delete;
+        RestorePolicy& operator=(const RestorePolicy&) = delete;
+        RestorePolicy(RestorePolicy&&) = delete;
+        RestorePolicy& operator=(RestorePolicy&&) = delete;
     } restore;
     hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::PreferTpm);
     bool tpm = false;

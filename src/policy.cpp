@@ -2,7 +2,7 @@
 
 #include <windows.h>
 
-#include <algorithm> // std::find, std::replace
+#include <algorithm> // std::find, std::ranges::replace
 #include <cwctype>   // std::towupper
 #include <string_view>
 
@@ -830,7 +830,7 @@ namespace hkdfguard {
         std::optional<std::wstring> NormalizeKeyFileRoot(const std::wstring &raw)
         {
             std::wstring root = TrimW(raw);
-            std::replace(root.begin(), root.end(), L'/', L'\\');
+            std::ranges::replace(root, L'/', L'\\');
             while (root.size() > 3 && root.back() == L'\\')
             {
                 root.pop_back();

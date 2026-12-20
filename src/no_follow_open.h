@@ -238,9 +238,9 @@ namespace hkdfguard_nofollow {
         constexpr ULONG kDeviceCdRomFs = 0x00000003;      // FILE_DEVICE_CD_ROM_FILE_SYSTEM
         constexpr ULONG kDeviceDvd = 0x00000033;          // FILE_DEVICE_DVD
         const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-        const auto query = ntdll == nullptr ? nullptr
-                                            : reinterpret_cast<QueryVolume>(reinterpret_cast<void *>(
-                                                  GetProcAddress(ntdll, "NtQueryVolumeInformationFile")));
+        const auto query = ntdll == nullptr
+                               ? nullptr
+                               : reinterpret_cast<QueryVolume>(GetProcAddress(ntdll, "NtQueryVolumeInformationFile"));
         if (query == nullptr) {
             return false;
         }

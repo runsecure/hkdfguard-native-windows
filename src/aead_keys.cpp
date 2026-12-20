@@ -111,6 +111,9 @@ namespace hkdfguard::aead {
         return *slot;
     }
 
+    // Only std::mutex::lock can throw here, on a deadlock or resource error:
+    // a bug, and a release that can't be skipped, so ending the process is right.
+    // NOLINTNEXTLINE(bugprone-exception-escape)
     void ReleaseBudget(const BudgetIndex &index) noexcept {
         const std::scoped_lock guard(g_budget_lock);
         BudgetMap &budgets = Budgets();

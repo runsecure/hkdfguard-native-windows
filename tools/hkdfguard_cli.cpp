@@ -3981,6 +3981,7 @@ namespace {
     // file. Anything else - a Deny ACE, an extra grant, wider rights, an
     // over-broad reader - is not a file wrap wrote, and is refused, the
     // file unchanged, rather than guessed at.
+    // NOLINTNEXTLINE(misc-redundant-expression): the two FILE_GENERIC_* masks share READ_CONTROL and SYNCHRONIZE
     constexpr DWORD kKeyFileOwnerRights = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE; // KeyFileSecurity's
     constexpr DWORD kKeyFileReaderRights = FILE_GENERIC_READ;
 

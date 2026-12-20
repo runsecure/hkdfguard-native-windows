@@ -6,6 +6,7 @@
 #include <lm.h>   // NetLocalGroupGetMembers - ResolveDeployerPrincipals
 #include <sddl.h> // ConvertStringSidToSidW
 
+#include <algorithm> // std::ranges::any_of
 #include <cstring> // memcmp - IsDomainUsersRid compares SID identifier authorities
 #include <cwchar> // _wcsicmp
 #include <optional>
@@ -815,12 +816,9 @@ namespace hkdfguard {
         }
 
         const auto contains = [](const std::vector<SidBuffer> &list, PSID sid) {
-            for (const SidBuffer &entry: list) {
-                if (EqualSid(const_cast<BYTE *>(entry.data()), sid)) {
-                    return true;
-                }
-            }
-            return false;
+            return std::ranges::any_of(list, [sid](const SidBuffer &entry) {
+                return EqualSid(const_cast<BYTE *>(entry.data()), sid) != FALSE;
+            });
         };
 
         // Nothing else: the DACL a fresh key carries is exactly the one

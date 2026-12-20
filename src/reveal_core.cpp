@@ -47,7 +47,12 @@ namespace hkdfguard {
         constexpr size_t kMaxLowerProviderProbes = 256;
         std::atomic<bool> g_lower_provider_warned{false};
         std::mutex g_lower_provider_mutex;
-        std::set<std::string> g_lower_provider_probed; // guarded by g_lower_provider_mutex
+        // Guarded by g_lower_provider_mutex. Built on first use, so a failed
+        // allocation is an exception there, not at DLL load.
+        std::set<std::string> &LowerProviderProbed() {
+            static std::set<std::string> probed;
+            return probed;
+        }
 
         void NoteLowerProviderPayload(const std::string &normalized_service, uint8_t version,
                                       uint8_t provider_type) noexcept {
@@ -59,9 +64,9 @@ namespace hkdfguard {
                     return; // SoftwareOnly has no TPM KEK to move to; RequireTpm never opens such a payload
                 }
                 {
-                    const std::lock_guard<std::mutex> lock(g_lower_provider_mutex);
-                    if (g_lower_provider_probed.size() >= kMaxLowerProviderProbes ||
-                        !g_lower_provider_probed.insert(normalized_service).second) {
+                    const std::scoped_lock lock(g_lower_provider_mutex);
+                    std::set<std::string> &probed = LowerProviderProbed();
+                    if (probed.size() >= kMaxLowerProviderProbes || !probed.insert(normalized_service).second) {
                         return;
                     }
                 }
@@ -84,8 +89,8 @@ namespace hkdfguard {
     }
 
     void TestResetLowerProviderWarning() {
-        const std::lock_guard<std::mutex> lock(g_lower_provider_mutex);
-        g_lower_provider_probed.clear();
+        const std::scoped_lock lock(g_lower_provider_mutex);
+        LowerProviderProbed().clear();
         g_lower_provider_warned.store(false);
     }
 #endif
@@ -103,7 +108,8 @@ namespace hkdfguard {
 
     // UnwrapCore's work, before the lower-provider note: its own frame
     // holds the wrapping key's staging, released when it returns.
-    static RevealedPayload UnwrapAndAuthenticate(
+    namespace {
+    RevealedPayload UnwrapAndAuthenticate(
         const std::string &normalized_service,
         std::span<const uint8_t> payload,
         Staging &staging,
@@ -223,6 +229,7 @@ namespace hkdfguard {
         std::memcpy(revealed.fingerprint.data(), expected_fingerprint, kFingerprintLen);
         return revealed;
     } // wrapping_key is wiped here, after the AES key object.
+    } // namespace
 
     RevealedPayload UnwrapCore(
         const std::string &normalized_service,

@@ -511,6 +511,7 @@ extern "C" HKDFGUARD_API int hkdfguard_open_file(
                 }
                 LogPlaintextKeyFile(loggable);
             } catch (...) {
+                // best-effort, as every audit record: the refusal stands either way
             }
         } else if (code == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) {
             try {
@@ -526,6 +527,7 @@ extern "C" HKDFGUARD_API int hkdfguard_open_file(
                 }
                 LogKeyFileOutsideRoots(loggable, roots);
             } catch (...) {
+                // best-effort, as every audit record: the refusal stands either way
             }
         }
         return code;

@@ -777,7 +777,7 @@ namespace hkdfguard {
             return false; // \\server\share, \\?\..., \\.\...
         }
         const bool letter = path.size() >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'));
-        return !(letter && path[1] == ':' && sep(path[2])); // not X:\...
+        return !letter || path[1] != ':' || !sep(path[2]); // not X:\...
     }
 
     RelativeKeyFilePath ResolveRelativeKeyFilePath(const std::wstring &relative) {
@@ -786,7 +786,7 @@ namespace hkdfguard {
         // pair one directory's identity with another's name. Opened without
         // following a reparse point, with no access beyond its attributes,
         // and shared every way, so nothing anyone else does is blocked.
-        const HANDLE dir = CreateFileW(L".", FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        HANDLE dir = CreateFileW(L".", FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                                        nullptr);
         if (dir == INVALID_HANDLE_VALUE) {

@@ -48,7 +48,7 @@ namespace hkdfguard {
         g_sink += static_cast<uint64_t>(op) + static_cast<uint64_t>(code);
     }
 
-    void LogKeyFileOutsideRoots(const std::wstring &, const std::wstring &) noexcept {}
+    void LogKeyFileOutsideRoots(const std::wstring & /*path*/, const std::wstring & /*roots*/) noexcept {}
     void LogPlaintextKeyFile(const std::wstring &path) noexcept {
         Touch(path.data(), path.size() * sizeof(wchar_t));
     }

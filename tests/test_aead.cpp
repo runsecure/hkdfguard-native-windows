@@ -456,7 +456,7 @@ void KeyedRevealChecks(uint8_t version, DWORD key_storage_policy, uint8_t provid
         int out_len = static_cast<int>(shared.size());
         const int whole = hkdfguard_unwrap_dek(service, shared.data(), static_cast<int>(payload.size()),
                                                shared.data(), &out_len);
-        const bool whole_zero = std::all_of(shared.begin(), shared.end(), [](uint8_t v) { return v == 0; });
+        const bool whole_zero = std::ranges::all_of(shared, [](uint8_t v) { return v == 0; });
         shared = payload;
         out_len = HKDFGUARD_DEK_LEN;
         const int tail = hkdfguard_unwrap_dek(service, shared.data(), static_cast<int>(payload.size()),

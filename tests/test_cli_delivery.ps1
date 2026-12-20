@@ -272,9 +272,27 @@ try {
         Set-ItemProperty -Path $policyKey -Name KeyStoragePolicy -Type DWord -Value 2
         # SYSTEM and Administrators only, owned by Administrators, inherited
         # by the delivery directory (with its state folder, as the installer
-        # makes them) and the key folder.
-        New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
-        & icacls.exe $testRoot /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+        # makes them) and the key folder. The whole owner and DACL are set
+        # in one step and read back, as Build-Test-Verify.ps1 does for its
+        # key folder: icacls can leave an Authenticated Users entry on a new
+        # folder under C:\ on GitHub's hosted runners, which every key-file
+        # check below would (rightly) refuse.
+        $testRootInfo = New-Item -ItemType Directory -Path $testRoot -Force
+        $rootSecurity = New-Object System.Security.AccessControl.DirectorySecurity
+        $rootSecurity.SetSecurityDescriptorSddlForm("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", [System.Security.AccessControl.AccessControlSections]::Access)
+        $rootSecurity.SetOwner((New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")))
+        $aclExtensions = [Type]::GetType("System.IO.FileSystemAclExtensions, System.IO.FileSystem.AccessControl", $false)
+        if ($aclExtensions) {
+            $aclExtensions::SetAccessControl($testRootInfo, $rootSecurity)
+            $rootSddl = $aclExtensions::GetAccessControl($testRootInfo).GetSecurityDescriptorSddlForm("Owner, Access")
+        } else {
+            $testRootInfo.SetAccessControl($rootSecurity)
+            $rootSddl = $testRootInfo.GetAccessControl().GetSecurityDescriptorSddlForm("Owner, Access")
+        }
+        $rootAceSids = @([regex]::Matches($rootSddl, '\(([^;]*;){5}([^)]*)\)') | ForEach-Object { $_.Groups[2].Value })
+        if ($rootSddl -notmatch '^O:BAD:P' -or $rootAceSids.Count -eq 0 -or @($rootAceSids | Where-Object { $_ -notin 'SY', 'BA' }).Count -gt 0) {
+            throw "the test folder $testRoot didn't get the intended permissions: got '$rootSddl'"
+        }
         New-Item -ItemType Directory -Path (Join-Path $deliveryDir "state") -Force | Out-Null
         New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
         # The key folder too, for the host checks.

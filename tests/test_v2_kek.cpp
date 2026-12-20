@@ -528,7 +528,7 @@ void ElevatedChecks() {
             DWORD sid_size = sizeof(sid);
             wchar_t domain[256];
             DWORD domain_size = 256;
-            SID_NAME_USE use{};
+            SID_NAME_USE use = SidTypeUnknown; // an output
             LPWSTR text = nullptr;
             if (LookupAccountNameW(nullptr, group_name, sid, &sid_size, domain, &domain_size, &use) &&
                 ConvertSidToStringSidW(sid, &text)) {
