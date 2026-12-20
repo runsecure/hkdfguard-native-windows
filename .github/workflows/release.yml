@@ -120,8 +120,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # Every branch and tag, annotated tag objects included, so the
-          # tag, its signature and the default branch can all be read.
+          # Full history, so the default branch can be read. The tag itself
+          # is fetched again in the next step (see there).
           fetch-depth: 0
           persist-credentials: false
 
@@ -131,10 +131,22 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          FETCH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           ref="refs/tags/${TAG}"
           fail() { echo "::error::$1"; exit 1; }
+
+          # actions/checkout writes the pushed tag as a lightweight ref
+          # (+<sha>:refs/tags/<tag>, actions/checkout#290), replacing the
+          # annotated tag object and its signature. Fetch the tag as GitHub
+          # holds it. The read-only token is passed for this one command and
+          # never stored in .git/config (persist-credentials: false).
+          auth="$(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
+            fetch --force --no-tags origin "+${ref}:${ref}" ||
+            fail "Could not fetch tag '${TAG}' from origin."
 
           [ "$(git cat-file -t "$ref")" = "tag" ] ||
             fail "Tag '${TAG}' is a lightweight tag. Release tags must be annotated and signed: git tag -s ${TAG} -m ${TAG}"
