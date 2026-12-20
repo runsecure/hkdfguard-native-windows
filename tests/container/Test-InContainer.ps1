@@ -221,6 +221,17 @@ Copy-Item -LiteralPath $keyFile -Destination $defaultKey
 $plainFile = Join-Path $keyDir "plain.key"
 [IO.File]::WriteAllBytes($plainFile, (New-Object byte[] 32))
 
+# Under the production security model (the CI runners' model) a key file must
+# carry its own protected ACL, as wrap writes it; one that inherits from its
+# folder is refused as untrusted (-39) before its size is looked at. A file
+# copied or written here inherits, so give both test files the protected
+# SYSTEM/Administrators ACL: the plaintext check must see plain.key, and the
+# ProgramData copy must be refused for its folders, not for its own ACL.
+foreach ($protectedFile in @($plainFile, $defaultKey)) {
+    & icacls.exe $protectedFile /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" *> $null
+    Check ($LASTEXITCODE -eq 0) "test setup: icacls /inheritance:r gives $protectedFile its own protected ACL"
+}
+
 # The P/Invoke calls run in a CHILD PowerShell process: a loaded DLL stays
 # loaded until its process exits, so loading HkdfGuard.dll here would hold it
 # in use through the uninstall below, and on a machine with an interactive
