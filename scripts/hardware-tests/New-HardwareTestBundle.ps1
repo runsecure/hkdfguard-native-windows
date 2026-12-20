@@ -52,6 +52,7 @@ $files = @(
     "$repo\tests\test_cli.ps1",
     "$repo\tests\test_cli_v2.ps1",
     "$repo\tests\test_roles.ps1",
+    "$repo\tests\KeyRootPaths.ps1", # dot-sourced by test_cli.ps1 and test_roles.ps1 from their own folder
     "$PSScriptRoot\Run-HardwareTests.ps1",
     "$PSScriptRoot\README.md"
 )

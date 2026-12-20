@@ -99,7 +99,7 @@ $workRoot = Join-Path $RepoRoot "build-containers"
 $payload = Join-Path $workRoot "payload"
 if (Test-Path $payload) { Remove-Item -Recurse -Force $payload }
 New-Item -ItemType Directory -Force -Path $payload | Out-Null
-Copy-Item (@($msiPath) + $testExes + @((Join-Path $RepoRoot "tests\test_cli.ps1"), (Join-Path $RepoRoot "tests\container\Test-InContainer.ps1"))) $payload
+Copy-Item (@($msiPath) + $testExes + @((Join-Path $RepoRoot "tests\test_cli.ps1"), (Join-Path $RepoRoot "tests\KeyRootPaths.ps1"), (Join-Path $RepoRoot "tests\container\Test-InContainer.ps1"))) $payload
 Get-ChildItem $payload | ForEach-Object { Write-Host "  $($_.Name)" }
 
 # ---- 3. Run each server version ----------------------------------------------------

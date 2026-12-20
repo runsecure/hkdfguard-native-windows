@@ -4,9 +4,10 @@
 // (docs/specs/aead-sessions-v1.md section 5.1): the thread's effective
 // token - its impersonation token if it has one, else the process token -
 // reduced to (logon session, user SID, integrity level, restricted,
-// AppContainer). A session is never shared across identities, because every
-// check a reveal makes depends on who is calling. Checked on every call; not
-// secret.
+// AppContainer, whether it can act as its user, and a digest of its groups,
+// restricting SIDs, enabled privileges and AppContainer capabilities). A
+// session is never shared across identities, because every check a reveal
+// makes depends on who is calling. Checked on every call; not secret.
 
 #include <windows.h>
 
@@ -49,10 +50,16 @@ namespace hkdfguard::aead {
     };
 
     // The identity's bytes: AuthenticationId (8), integrity level RID (4),
-    // restricted (1), AppContainer (1), SID length (1), SID (at most
-    // SECURITY_MAX_SID_SIZE). Fixed size, so building it allocates nothing.
+    // restricted (1), AppContainer (1), can act (1: a primary token, or an
+    // impersonation token at impersonation level or above), the token-state
+    // digest (32: SHA-256 over the groups with their attributes, the
+    // restricting SIDs, the enabled privileges, and the AppContainer SID and
+    // capabilities), SID length (1), SID (at most SECURITY_MAX_SID_SIZE).
+    // Fixed size; only a full read (a token this thread hasn't seen)
+    // allocates.
     struct CallerIdentity {
-        static constexpr size_t kMaxLen = 8 + 4 + 1 + 1 + 1 + SECURITY_MAX_SID_SIZE;
+        static constexpr size_t kStateDigestLen = 32;
+        static constexpr size_t kMaxLen = 8 + 4 + 1 + 1 + 1 + kStateDigestLen + 1 + SECURITY_MAX_SID_SIZE;
         uint8_t bytes[kMaxLen] = {};
         size_t len = 0;
 

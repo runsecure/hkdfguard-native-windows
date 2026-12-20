@@ -2339,6 +2339,121 @@ namespace {
         return true;
     }
 
+    // The key folder's writer lock: an exclusive LockFileEx on
+    // `.hkdfguard.lock` in the folder, opened through the folder's handle.
+    // `wrap --force` and `rewrap` hold it from before they look at the key
+    // file they replace until the replacing rename, so neither can replace
+    // a file the other installed after it looked: rewrap's "is it still
+    // the file I re-wrapped" comparison and its rename are one step to
+    // every other writer. Waited for up to LockWait() (30 seconds).
+    //
+    // The lock file is created on first use with a protected DACL: SYSTEM
+    // and Administrators, this account, and - under the production
+    // security model - read for each deployer group, which is all
+    // LockFileEx needs. Nobody else can open it, so nobody else can hold
+    // it, and only an account trusted to create files in a key folder can
+    // create it there. An existing one must pass the key-file owner and
+    // DACL test, as a key file must. It is never removed: a lock file that
+    // came and went would let two writers lock two different files.
+    class KeyFolderLock {
+    public:
+        explicit KeyFolderLock(hkdfguard::delivery::FileLock lock) : lock_(std::move(lock)) {}
+
+    private:
+        hkdfguard::delivery::FileLock lock_;
+    };
+
+    std::wstring KeyFolderLockSddl() {
+        auto sidText = [](PSID sid) {
+            LPWSTR text = nullptr;
+            if (!ConvertSidToStringSidW(sid, &text)) {
+                throw CliError("ConvertSidToStringSid failed: " + FormatWin32Error(GetLastError()));
+            }
+            std::wstring out(text);
+            LocalFree(text);
+            return out;
+        };
+        std::vector<BYTE> self = GetProcessOwnerSid();
+        std::wstring sddl = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + sidText(self.data()) + L")";
+        int model = HKDFGUARD_SECURITY_MODEL_PRODUCTION;
+        int ignored = 0;
+        if (const int32_t rc = hkdfguard_security_model(&model, &ignored); rc != HKDFGUARD_OK) {
+            throw CliError("could not read the security model: " + DescribeStatus(rc));
+        }
+        if (model != HKDFGUARD_SECURITY_MODEL_DEVELOPER) {
+            hkdfguard::DeployerPrincipals deployers;
+            try {
+                deployers = hkdfguard::ResolveDeployerPrincipals(hkdfguard::LoadDeployerGroupsPolicy());
+            } catch (const hkdfguard::HkdfGuardError &e) {
+                throw CliError("the deployer groups could not be resolved for the key folder's lock: " +
+                               StatusName(e.code()) + ": " + DescribeStatus(e.code()));
+            }
+            for (std::vector<BYTE> &group : deployers.groups) {
+                sddl += L"(A;;FR;;;" + sidText(group.data()) + L")";
+            }
+        }
+        return sddl;
+    }
+
+    KeyFolderLock LockKeyFolder(const hkdfguard_nofollow::FolderChain &chain, const std::string &path) {
+        static constexpr wchar_t kLockName[] = L".hkdfguard.lock";
+        const size_t separator = path.find_last_of("\\/");
+        const std::string what = "the key folder's writer lock " +
+                                 (separator == std::string::npos ? std::string() : path.substr(0, separator + 1)) +
+                                 ".hkdfguard.lock";
+        const std::wstring sddl = KeyFolderLockSddl();
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+            throw CliError("the key folder's lock: its security descriptor could not be built: " +
+                           FormatWin32Error(GetLastError()));
+        }
+        hkdfguard_nofollow::Handle file;
+        DWORD err = 0;
+        const bool opened = hkdfguard_nofollow::OpenRelative(
+            chain.parent(), kLockName, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, sd, file, err);
+        LocalFree(sd);
+        if (!opened) {
+            if (err == ERROR_ACCESS_DENIED) {
+                throw CliError(what + " can't be opened by this account: it is open only to SYSTEM, "
+                               "Administrators, the deployer groups and the account that made it; nothing was "
+                               "changed");
+            }
+            throw CliError(what + " could not be opened: " + FormatWin32Error(err) + "; nothing was changed");
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(file.get(), &info)) {
+            throw CliError(what + " could not be examined: " + FormatWin32Error(GetLastError()));
+        }
+        if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+            GetFileType(file.get()) != FILE_TYPE_DISK) {
+            throw CliError(what + " is not a regular file; remove it, and nothing else, then run this again");
+        }
+        try {
+            hkdfguard::CheckObjectTrust(file.get(), hkdfguard::KeyFileObject::File, hkdfguard::TrustScope::KeyFiles,
+                                        what + " can't be trusted: it");
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            throw CliError(std::string(e.what()) + "; nothing was changed");
+        }
+        const auto deadline = std::chrono::steady_clock::now() + hkdfguard::delivery::LockWait();
+        while (true) {
+            OVERLAPPED at{};
+            if (LockFileEx(file.get(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) {
+                return KeyFolderLock(hkdfguard::delivery::FileLock(std::move(file)));
+            }
+            const DWORD lockError = GetLastError();
+            if (lockError != ERROR_LOCK_VIOLATION && lockError != ERROR_IO_PENDING) {
+                throw CliError(what + " could not be locked: " + FormatWin32Error(lockError) + "; nothing was changed");
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                throw CliError("timed out waiting for " + what +
+                               ", which another wrap --force or rewrap holds; nothing was changed. Run this again "
+                               "once it has finished");
+            }
+            Sleep(50);
+        }
+    }
+
     // `wrap --force`: replaces the key file at `path` with one holding
     // `bytes` and `security`'s ACL, so that at every moment the path holds
     // either the old key file, whole, or the new one, whole.
@@ -2364,6 +2479,9 @@ namespace {
         hkdfguard_nofollow::FolderChain chain = WalkToParent(full, path);
         RequireTrustedKeyFileFolders(chain, path); // re-checked on these handles
         constexpr ULONG kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        // Held until the file is replaced: no rewrap can put back an older
+        // key file over this one (LockKeyFolder).
+        const KeyFolderLock writers = LockKeyFolder(chain, path);
 
         // 1. The file being replaced.
         hkdfguard_nofollow::Handle old;
@@ -4156,7 +4274,11 @@ namespace {
             }
 
             // The file at the path must still be the one re-wrapped: a
-            // change since it was read is not overwritten.
+            // change since it was read is not overwritten. The writer lock
+            // makes that comparison and the rename below one step: no
+            // wrap --force can install a newer file between them, only to
+            // be replaced by this older DEK (LockKeyFolder).
+            const KeyFolderLock writers = LockKeyFolder(chain, path);
             {
                 hkdfguard_nofollow::Handle now_handle;
                 if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_READ_DATA | FILE_READ_ATTRIBUTES,

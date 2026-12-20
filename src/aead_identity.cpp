@@ -3,7 +3,10 @@
 #include "../include/hkdfguard.h"
 #include "hkdf_errors.h"
 
+#include <bcrypt.h> // BCryptHash - the token-state digest
+
 #include <cstring>
+#include <vector>
 
 namespace hkdfguard::aead {
     namespace {
@@ -14,21 +17,133 @@ namespace hkdfguard::aead {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, what);
         }
 
-        // IsTokenRestricted's own test - whether the token has restricting
-        // SIDs - made through GetTokenInformation, which takes the
-        // pseudo-handle: a buffer with room for a count and no SIDs holds
-        // the answer when there are none, and is too small when there is
-        // one.
-        bool HasRestrictingSids(HANDLE token) {
-            alignas(8) uint8_t buffer[sizeof(TOKEN_GROUPS)];
-            DWORD got = 0;
-            if (GetTokenInformation(token, TokenRestrictedSids, buffer, sizeof(buffer), &got)) {
-                return reinterpret_cast<TOKEN_GROUPS *>(buffer)->GroupCount != 0;
+        // A variable-length token information class, whole. Empty when the
+        // token has none of it (a call with no buffer that succeeds).
+        std::vector<uint8_t> TokenInfo(HANDLE token, TOKEN_INFORMATION_CLASS cls, const char *what) {
+            DWORD size = 0;
+            if (GetTokenInformation(token, cls, nullptr, 0, &size)) {
+                return {};
             }
-            if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+            if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size == 0) {
+                IdentityUnreadable(what);
+            }
+            std::vector<uint8_t> buffer(size); // operator new's alignment suffices for every class read here
+            if (!GetTokenInformation(token, cls, buffer.data(), size, &size)) {
+                IdentityUnreadable(what);
+            }
+            return buffer;
+        }
+
+        // The canonical bytes the token-state digest is taken over: each
+        // part tagged and counted, each SID with its length, so no two
+        // different states encode alike.
+        class StateEncoder {
+        public:
+            void Tag(uint8_t tag) { bytes_.push_back(tag); }
+            void U32(uint32_t v) {
+                const auto *p = reinterpret_cast<const uint8_t *>(&v);
+                bytes_.insert(bytes_.end(), p, p + sizeof(v));
+            }
+            void Sid(PSID sid) {
+                if (sid == nullptr) {
+                    U32(0);
+                    return;
+                }
+                if (!IsValidSid(sid)) {
+                    IdentityUnreadable("token SID invalid");
+                }
+                const DWORD len = GetLengthSid(sid);
+                U32(len);
+                const auto *p = static_cast<const uint8_t *>(sid);
+                bytes_.insert(bytes_.end(), p, p + len);
+            }
+            // A TOKEN_GROUPS buffer (groups, restricting SIDs, capabilities):
+            // every SID with its attributes, in the token's order.
+            void Groups(uint8_t tag, const std::vector<uint8_t> &buffer) {
+                Tag(tag);
+                if (buffer.empty()) {
+                    U32(0);
+                    return;
+                }
+                const auto *groups = reinterpret_cast<const TOKEN_GROUPS *>(buffer.data());
+                U32(groups->GroupCount);
+                for (DWORD i = 0; i < groups->GroupCount; ++i) {
+                    Sid(groups->Groups[i].Sid);
+                    U32(groups->Groups[i].Attributes);
+                }
+            }
+            [[nodiscard]] const std::vector<uint8_t> &bytes() const noexcept { return bytes_; }
+
+        private:
+            std::vector<uint8_t> bytes_;
+        };
+
+        // The SHA-256 of what the identity's fixed fields can't show but a
+        // reveal's checks depend on: the groups and their attributes
+        // (enabled, deny-only), the restricting SIDs, the enabled
+        // privileges, and the AppContainer's SID and capabilities. Two
+        // restricted tokens with different restricting SIDs, or one with a
+        // group disabled, are two identities. Returns whether the token has
+        // restricting SIDs.
+        bool DigestTokenState(HANDLE raw, uint8_t (&digest)[CallerIdentity::kStateDigestLen]) {
+            StateEncoder encoder;
+            encoder.Groups(1, TokenInfo(raw, TokenGroups, "GetTokenInformation(TokenGroups) failed"));
+
+            const std::vector<uint8_t> restricting =
+                TokenInfo(raw, TokenRestrictedSids, "GetTokenInformation(TokenRestrictedSids) failed");
+            encoder.Groups(2, restricting);
+            const bool restricted =
+                !restricting.empty() && reinterpret_cast<const TOKEN_GROUPS *>(restricting.data())->GroupCount != 0;
+
+            // Enabled privileges only, by LUID: their other attribute bits
+            // (SE_PRIVILEGE_USED_FOR_ACCESS) say nothing about access.
+            const std::vector<uint8_t> privileges =
+                TokenInfo(raw, TokenPrivileges, "GetTokenInformation(TokenPrivileges) failed");
+            encoder.Tag(3);
+            if (!privileges.empty()) {
+                const auto *list = reinterpret_cast<const TOKEN_PRIVILEGES *>(privileges.data());
+                for (DWORD i = 0; i < list->PrivilegeCount; ++i) {
+                    if ((list->Privileges[i].Attributes & SE_PRIVILEGE_ENABLED) != 0) {
+                        encoder.U32(list->Privileges[i].Luid.LowPart);
+                        encoder.U32(static_cast<uint32_t>(list->Privileges[i].Luid.HighPart));
+                    }
+                }
+            }
+
+            const std::vector<uint8_t> package =
+                TokenInfo(raw, TokenAppContainerSid, "GetTokenInformation(TokenAppContainerSid) failed");
+            encoder.Tag(4);
+            encoder.Sid(package.empty() ? nullptr
+                                        : reinterpret_cast<const TOKEN_APPCONTAINER_INFORMATION *>(package.data())
+                                              ->TokenAppContainer);
+            encoder.Groups(5, TokenInfo(raw, TokenCapabilities, "GetTokenInformation(TokenCapabilities) failed"));
+
+            const std::vector<uint8_t> &bytes = encoder.bytes();
+            if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(bytes.data()),
+                                           static_cast<ULONG>(bytes.size()), digest, sizeof(digest)))) {
+                IdentityUnreadable("BCryptHash(token state) failed");
+            }
+            return restricted;
+        }
+
+        // Whether the token can act as its user: a primary token, or an
+        // impersonation token at impersonation or delegation level. An
+        // identification-level (or anonymous) token can't open what its
+        // user can, so it never shares a session with one that can.
+        bool CanAct(HANDLE raw) {
+            TOKEN_TYPE type = TokenPrimary;
+            DWORD got = 0;
+            if (!GetTokenInformation(raw, TokenType, &type, sizeof(type), &got)) {
+                IdentityUnreadable("GetTokenInformation(TokenType) failed");
+            }
+            if (type == TokenPrimary) {
                 return true;
             }
-            IdentityUnreadable("GetTokenInformation(TokenRestrictedSids) failed");
+            SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+            if (!GetTokenInformation(raw, TokenImpersonationLevel, &level, sizeof(level), &got)) {
+                IdentityUnreadable("GetTokenInformation(TokenImpersonationLevel) failed");
+            }
+            return level >= SecurityImpersonation;
         }
     } // namespace
 
@@ -64,7 +179,9 @@ namespace hkdfguard::aead {
             if (!GetTokenInformation(raw, TokenIsAppContainer, &app_container, sizeof(app_container), &got)) {
                 IdentityUnreadable("GetTokenInformation(TokenIsAppContainer) failed");
             }
-            const bool restricted = HasRestrictingSids(raw);
+            uint8_t digest[CallerIdentity::kStateDigestLen] = {};
+            const bool restricted = DigestTokenState(raw, digest);
+            const bool can_act = CanAct(raw);
 
             size_t o = 0;
             std::memcpy(id.bytes + o, &authentication_id, sizeof(LUID));
@@ -73,6 +190,9 @@ namespace hkdfguard::aead {
             o += sizeof(integrity);
             id.bytes[o++] = restricted ? 1 : 0;
             id.bytes[o++] = app_container != 0 ? 1 : 0;
+            id.bytes[o++] = can_act ? 1 : 0;
+            std::memcpy(id.bytes + o, digest, sizeof(digest));
+            o += sizeof(digest);
             id.bytes[o++] = static_cast<uint8_t>(sid_len);
             std::memcpy(id.bytes + o, user, sid_len);
             o += sid_len;
@@ -90,9 +210,10 @@ namespace hkdfguard::aead {
         // changes whenever the token is changed (SetTokenInformation,
         // AdjustTokenPrivileges, AdjustTokenGroups). The user SID,
         // restricting SIDs and AppContainer flag are fixed when a token is
-        // made, and the integrity level changes only through
-        // SetTokenInformation. So the same (TokenId, ModifiedId) means the
-        // same identity. Not secret; per thread, so no lock.
+        // made, as is the impersonation level; the integrity level, groups'
+        // attributes and enabled privileges change only through the calls
+        // above, which update ModifiedId. So the same (TokenId, ModifiedId)
+        // means the same identity. Not secret; per thread, so no lock.
         struct ThreadIdentityCache {
             bool valid = false;
             LUID token_id{};

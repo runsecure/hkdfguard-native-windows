@@ -158,7 +158,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $payload | Out-Null
           $msi = @(Get-ChildItem dist -Filter "hkdfguard-native-windows-*-win-x64.msi")
           if ($msi.Count -ne 1) { throw "expected one x64 MSI in dist, found $($msi.Count)" }
-          Copy-Item $msi[0].FullName, tests-bin\test_roundtrip.exe, tests-bin\test_aead.exe, tests-bin\test_aead_sessions.exe, tests-bin\aead_unload_probe.exe, tests\test_cli.ps1, tests\container\Test-InContainer.ps1 $payload
+          Copy-Item $msi[0].FullName, tests-bin\test_roundtrip.exe, tests-bin\test_aead.exe, tests-bin\test_aead_sessions.exe, tests-bin\aead_unload_probe.exe, tests\test_cli.ps1, tests\KeyRootPaths.ps1, tests\container\Test-InContainer.ps1 $payload
           Get-ChildItem $payload | ForEach-Object { Write-Host "  $($_.Name)" }
 
       - name: Install, test and uninstall on ${{ matrix.runner }}

@@ -39,6 +39,7 @@
 
 #include <windows.h>
 #include <wincrypt.h> // CryptBinaryToStringA
+#include <sddl.h>     // ConvertStringSidToSidW - the identity checks' marker SID
 
 #include <algorithm>
 #include <array>
@@ -776,31 +777,76 @@ void IdentityCacheChecks() {
         CloseHandle(copy);
     }
 
-    // A different token, impersonated on the same thread: restricted.
-    HANDLE restricted = nullptr;
+    // A different token, impersonated on the same thread: restricted. And
+    // a second, restricted by another list: the restricted flag alone
+    // can't tell the two apart, the identity must.
     alignas(8) uint8_t user_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
     DWORD got = 0;
-    if (GetTokenInformation(process, TokenUser, user_buffer, sizeof(user_buffer), &got)) {
-        SID_AND_ATTRIBUTES restricting{reinterpret_cast<TOKEN_USER*>(user_buffer)->User.Sid, 0};
+    const bool have_user = GetTokenInformation(process, TokenUser, user_buffer, sizeof(user_buffer), &got) != FALSE;
+    PSID marker = nullptr;
+    ConvertStringSidToSidW(L"S-1-5-21-1-2-3-4242", &marker); // in no real token
+    auto make_restricted = [&](bool with_marker) -> HANDLE {
+        if (!have_user || marker == nullptr) {
+            return nullptr;
+        }
+        SID_AND_ATTRIBUTES restricting[2] = {{reinterpret_cast<TOKEN_USER*>(user_buffer)->User.Sid, 0}, {marker, 0}};
         HANDLE primary = nullptr;
-        if (CreateRestrictedToken(process, 0, 0, nullptr, 0, nullptr, 1, &restricting, &primary)) {
+        HANDLE impersonation = nullptr;
+        if (CreateRestrictedToken(process, 0, 0, nullptr, 0, nullptr, with_marker ? 2 : 1, restricting, &primary)) {
             DuplicateTokenEx(primary, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityImpersonation,
-                             TokenImpersonation, &restricted);
+                             TokenImpersonation, &impersonation);
             CloseHandle(primary);
         }
-    }
-    Check(restricted != nullptr, "identity cache: test setup: a restricted token");
-    if (restricted != nullptr) {
-        if (SetThreadToken(nullptr, restricted)) {
-            const CallerIdentity r = ReadCallerIdentity();
-            RevertToSelf();
+        return impersonation;
+    };
+    auto read_as = [](HANDLE token, CallerIdentity& out) {
+        if (!SetThreadToken(nullptr, token)) {
+            return false;
+        }
+        out = ReadCallerIdentity();
+        RevertToSelf();
+        return true;
+    };
+    HANDLE restricted = make_restricted(false);
+    HANDLE restricted_other = make_restricted(true);
+    Check(restricted != nullptr && restricted_other != nullptr, "identity cache: test setup: two restricted tokens");
+    if (restricted != nullptr && restricted_other != nullptr) {
+        CallerIdentity r;
+        CallerIdentity r_other;
+        if (read_as(restricted, r) && read_as(restricted_other, r_other)) {
             Check(r.len > 12 && r.bytes[12] == 1 && !SameIdentity(r, self),
                   "identity cache: a restricted token impersonated on the same thread is its own identity");
+            Check(r_other.bytes[12] == 1 && !SameIdentity(r, r_other),
+                  "identity cache: two tokens restricted by different SIDs are two identities");
             Check(SameIdentity(ReadCallerIdentity(), self), "identity cache: and reverting gives the process token's again");
         } else {
             Check(false, "identity cache: test setup: SetThreadToken(restricted)");
         }
+    }
+    if (restricted != nullptr) {
         CloseHandle(restricted);
+    }
+    if (restricted_other != nullptr) {
+        CloseHandle(restricted_other);
+    }
+    LocalFree(marker);
+
+    // An identification-level copy of the process token: the same user,
+    // logon session and groups, but it can't act as them, so it is not the
+    // process token's identity (byte 14, aead_identity.h).
+    HANDLE identification = nullptr;
+    const bool ident_made = DuplicateTokenEx(process, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr,
+                                             SecurityIdentification, TokenImpersonation, &identification) != FALSE;
+    Check(ident_made, "identity cache: test setup: an identification-level token");
+    if (ident_made) {
+        CallerIdentity id;
+        if (read_as(identification, id)) {
+            Check(id.len > 14 && id.bytes[14] == 0 && self.bytes[14] == 1 && !SameIdentity(id, self),
+                  "identity cache: an identification-level copy of the process token is another identity");
+        } else {
+            Check(false, "identity cache: test setup: SetThreadToken(identification)");
+        }
+        CloseHandle(identification);
     }
     CloseHandle(process);
 }

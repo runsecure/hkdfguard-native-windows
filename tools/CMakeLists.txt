@@ -61,9 +61,11 @@ add_executable(hkdfguard-cli
 file(GLOB HKDFGUARD_SRC_COPIES ${CMAKE_CURRENT_SOURCE_DIR}/../src/*.cpp)
 set_source_files_properties(${HKDFGUARD_SRC_COPIES} PROPERTIES SKIP_LINTING ON)
 # shell32 and ole32: the delivery directory's default, under the Program
-# Files known folder (SHGetKnownFolderPath, CoTaskMemFree).
+# Files known folder (SHGetKnownFolderPath, CoTaskMemFree). wer.lib: the
+# copy of secure_pages.cpp (WerRegisterExcludedMemoryBlock), as the DLL
+# links it; HkdfGuard's PRIVATE libraries don't reach this target.
 target_link_libraries(hkdfguard-cli PRIVATE hkdfguard bcrypt.lib ncrypt.lib advapi32.lib ntdll.lib
-    netapi32.lib shell32.lib ole32.lib)
+    netapi32.lib shell32.lib ole32.lib wer.lib)
 # src/ for no_follow_open.h and dacl_walk.h - header-only and exception-free:
 # the path walk that never follows a link and the ACE walk behind every
 # owner/DACL trust check, which the wrapped-key and --dek-file paths must use

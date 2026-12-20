@@ -457,7 +457,7 @@ if(HKDFGUARD_BUILD_BENCHMARKS)
         ${CMAKE_CURRENT_SOURCE_DIR}/../src
     )
     target_compile_definitions(bench_hkdfguard PRIVATE UNICODE _UNICODE NOMINMAX)
-    target_link_libraries(bench_hkdfguard PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib)
+    target_link_libraries(bench_hkdfguard PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib wer.lib)
     hkdfguard_apply_hardening(bench_hkdfguard)
     add_test(NAME bench_smoke COMMAND bench_hkdfguard --quick)
     # Elevated, it sets machine policy values and creates KEKs, like
@@ -571,10 +571,13 @@ set_tests_properties(roles PROPERTIES
     TIMEOUT 1200
 )
 
-# roundtrip, cli and roles each change machine-wide state while they run -
-# KEKs, local accounts and groups, and the SecurityModel policy value, which
-# roundtrip and cli set and then restore. Run concurrently (ctest -j), one
-# could save the other's temporary value and "restore" it, leaving the
-# machine in the developer model. A shared lock makes ctest run them one at
-# a time, whatever -j says; harden_process touches none of it.
-set_tests_properties(roundtrip cli cli_v2 cli_decrypt roles v2_kek aead aead_sessions PROPERTIES RESOURCE_LOCK HkdfGuardMachineState)
+# These tests change machine-wide state while they run - KEKs, local
+# accounts and groups, and policy values (SecurityModel, KeyRootPaths,
+# ClassicalMode, KeyStoragePolicy, DeliveryKeyDir) that they set and then
+# restore. Run concurrently (ctest -j), one could save another's temporary
+# value and "restore" it as the machine's permanent state, or change a
+# policy under another mid-run. A shared lock makes ctest run them one at a
+# time, whatever -j says. harden_process, delivery and
+# delivery_unsupported touch none of it.
+set_tests_properties(roundtrip cli cli_v2 cli_decrypt cli_delivery roles v2_kek aead aead_sessions
+                     PROPERTIES RESOURCE_LOCK HkdfGuardMachineState)
