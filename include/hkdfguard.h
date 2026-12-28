@@ -706,8 +706,10 @@ HKDFGUARD_API int hkdfguard_open_file(
  *     bypass a DACL entirely.
  *   - Threads created after the call keep the default thread DACL; their
  *     registers stay readable, and their execution redirectable, by the
- *     same user (the process's memory does not). Call again after starting
- *     threads to cover them, or pass
+ *     same user (the process's memory does not). A register can hold part
+ *     of a key while a thread uses one, and the threads that refresh this
+ *     library's encrypt/decrypt sessions start later too. Call again after
+ *     starting threads to cover those running then, or pass
  *     HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE (below), which covers
  *     them for good.
  *   - Handles to the process or its threads opened *before* the call keep
@@ -742,7 +744,8 @@ HKDFGUARD_API int hkdfguard_harden_process(void);
  *     process.
  *       macOS: that depends on the host executable's code signature, which
  *         the library can only check.
- *       Linux: PR_SET_DUMPABLE already guarantees it; no further check.
+ *       Linux: PR_SET_DUMPABLE already guarantees it; the flag also fails
+ *         if a debugger is already attached.
  *       Windows: the three steps above leave threads created after the
  *         call open (see "Limits"), so this flag adds two more, applied
  *         first:
@@ -924,8 +927,9 @@ HKDFGUARD_API int hkdfguard_harden_process_with_flags(unsigned int flags);
  * the session; HKDFGUARD_ERR_KEY_ROTATION_REQUIRED past
  * PayloadEncryptMaxAgeSeconds, while decryption still works); the key's
  * encryption budget (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31
- * encryptions per key and algorithm per process, kept across idle
- * evictions; rotate the DEK to reset it. An RNG or cipher failure is
+ * encryptions per key and algorithm per process. A count that has reached
+ * 2^16 is kept until the process ends; a lower one ends with the key's last
+ * session. Rotate the DEK to reset it. An RNG or cipher failure is
  * HKDFGUARD_ERR_CRYPTO_ERROR.
  */
 HKDFGUARD_API int hkdfguard_encrypt(

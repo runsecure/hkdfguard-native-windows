@@ -767,7 +767,8 @@ Known ones to start from:
 |---|---|---|
 | Linux, TPM2 | `TPM2_HMAC` response (`K_wrap`) in tss-esapi / tpm2-tss buffers | Session parameter encryption keeps it off the bus; process memory is the library's. Record whether those types zeroize. |
 | Linux, PKCS#11 | `C_Sign` output (`K_wrap`) in the cryptoki result `Vec` and the module's own buffers | Copy into staging and wipe the `Vec` immediately. The module is opaque. |
-| Linux, external-secret / ephemeral | HMAC inner and outer pad state on the stack | Already documented in `provider::software_prf`. |
+| Linux, every provider | HMAC pad blocks derived from the DEK (step 4's `K_chacha`) and the DEK as a commitment's message, on the stack | The HMAC library has no zeroize support. The stack beneath the call MUST be zeroed as it returns. |
+| Linux, external-secret / ephemeral | HMAC pad blocks derived from the KEK, on the stack | As above: the stack beneath the call MUST be zeroed as it returns (`provider::software_prf`). |
 | macOS | ECDH / ML-KEM shared secret and the HKDF-derived wrapping key as CryptoKit `SymmetricKey`; `AES.GCM.open`'s returned `Data` | `SymmetricKey` can't be zeroed or placed. Copy the DEK out of the `Data` into staging and `secureZero` the `Data` at once (mind copy-on-write). |
 | Windows, TPM (Platform Crypto Provider) | Version 2: the `NCryptSignHash` HMAC result (`K_wrap`). Version 1: the ECDH shared secret from `NCryptSecretAgreement` / `NCryptDeriveKey`. Both pass through the PCP KSP's and TBS's command and response buffers in this process before reaching the caller's buffer. | Opaque to HKDFGuard. Record what the agent can establish about their lifetime and wiping. |
 | Windows, Software KSP | The same values, computed in the key isolation service (LSA, `lsass.exe`) and returned over local RPC: the KSP's copy in `lsass`, and the RPC runtime's marshalling buffers in this process | Opaque to HKDFGuard. `lsass` is outside this process; record it as such. |

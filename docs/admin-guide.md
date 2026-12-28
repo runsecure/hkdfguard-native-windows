@@ -202,7 +202,9 @@ trusted, so redeploy them under a current deployer.
 
 Because the KEK's access list names the group, you can change who has access later by
 changing the group's membership. You don't need a new KEK. A running service only picks up
-a new group membership after it restarts.
+a change of its group membership after it restarts, and that goes for removal too: a service
+you take out of the group keeps using the KEK, and the keys it has cached, until you restart
+it.
 
 `HkdfGuardAdmins` is optional and for delegating key administration: its members get full
 control of every KEK created while the group exists, including the ability to delete those

@@ -427,7 +427,11 @@ made for it, and counts against `SessionMaxSessions`.
   revert to the service's own identity before calling.
 - **The refresher impersonates the opener.** Each session keeps a duplicate of the token
   that opened it, and every refresh runs impersonating it, so a revoked KEK grant or key
-  file permission suspends only that identity's session. A client that allowed only
+  file permission suspends only that identity's session. The token carries the group
+  memberships of the logon that made it: removing the account from a group suspends
+  nothing until the service restarts (or, for an impersonated client, logs on again). To
+  cut off access at once, remove the group's grant on the KEK or the key file, or restart
+  the service. A client that allowed only
   identification-level impersonation can't open a session at all
   (`HKDFGUARD_ERR_KEK_ACCESS_DENIED`), since no refresh could re-check it.
 
@@ -472,8 +476,8 @@ can still unload it.
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key may encrypt at
 most 2^31 values per process (event 1011 at 2^28, then
 `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and event 2010). The count is per key and
-algorithm, shared by every session with that DEK and kept across idle evictions;
-decryption never uses it. It is not counted across processes or hosts: rotate the DEK well
+algorithm, shared by every session with that DEK. Once it reaches 2^16 it is kept until the process
+ends; a lower count ends with the key's last session. Decryption never uses it. It is not counted across processes or hosts: rotate the DEK well
 before the total gets near the limit.
 
 Windows has no `fork()`, so nothing here depends on one; a child process starts with no

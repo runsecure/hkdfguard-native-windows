@@ -1,0 +1,32 @@
+# Proposes updates to the actions the workflows use as pull requests, so the
+# commit-SHA pins don't fall behind silently: each moves the SHA and its
+# version comment together. CI runs on every one and it is reviewed like any
+# other change; nothing merges itself.
+#
+# GitHub reads this file from the default branch, so a change here takes
+# effect once it is merged there.
+#
+# The cooldown holds a version back until it has been public for two weeks: a
+# hijacked action is most often caught and pulled within days, and these run in
+# the workflow that publishes releases. Security updates (Dependabot's own, for
+# a version with an advisory) aren't held back, but need Dependabot alerts and
+# security updates turned on (Settings > Code security).
+#
+# Actions only: the library and the command have no third-party packages. WiX,
+# the signing plugin and the actionlint image are pinned by hash where they are
+# used, and moved by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    # Updates land on develop, and reach main with the next release.
+    target-branch: develop
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      actions:
+        patterns: ["*"]
