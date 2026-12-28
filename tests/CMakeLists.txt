@@ -129,7 +129,7 @@ target_include_directories(test_aead PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
 )
 target_compile_definitions(test_aead PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
-target_link_libraries(test_aead PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib wer.lib crypt32.lib)
+target_link_libraries(test_aead PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib wer.lib crypt32.lib userenv.lib)
 hkdfguard_apply_warnings(test_aead)
 add_test(NAME aead COMMAND test_aead)
 set_tests_properties(aead PROPERTIES

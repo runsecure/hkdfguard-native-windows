@@ -1414,7 +1414,39 @@ void IdentityChecks(const Fixture& f) {
                       "session: KEK_ACCESS_DENIED, nothing cached" + Code(warm_rc) + Code(ident_rc));
             }
         }
-        TakeEvents(); // the two refused opens' 2000s: not this section's subject
+        // Warm cache, the user's own SID deny-only (N-3): the same user,
+        // logon session, groups and integrity level as the process token,
+        // but a grant to the user is no grant to it. With the key file
+        // readable through that grant alone, it must not use the process
+        // token's session, and its own open is refused.
+        {
+            HANDLE process = nullptr;
+            HANDLE deny_only = nullptr;
+            std::vector<uint8_t> me_sid = ProcessUserSid();
+            SID_AND_ATTRIBUTES disable{me_sid.data(), 0};
+            const bool made = !me_sid.empty() &&
+                              OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY |
+                                                                        TOKEN_IMPERSONATE, &process) &&
+                              CreateRestrictedToken(process, 0, 1, &disable, 0, nullptr, 0, nullptr, &deny_only) != FALSE;
+            if (process != nullptr) {
+                CloseHandle(process);
+            }
+            Check(made, "identity: test setup: a token whose user SID is deny-only");
+            if (made) {
+                Check(SetProtectedDacl(file, L"D:(A;;FA;;;SY)(A;;FA;;;" + me + L")"),
+                      "identity: test setup: the key file readable by the user, not by Administrators");
+                const int warm_rc = EncryptVia(false, kService, path, 1, {}, pt).rc;
+                const size_t sessions = OpenSessions();
+                int deny_rc = 0;
+                const bool ran_deny = RunAs(deny_only, [&] { deny_rc = EncryptVia(false, kService, path, 1, {}, pt).rc; });
+                Check(warm_rc == HKDFGUARD_OK && ran_deny && deny_rc != HKDFGUARD_OK && OpenSessions() == sessions,
+                      "identity: warm cache - a token whose user SID is deny-only never uses the process token's "
+                      "session; its own open is refused" + Code(warm_rc) + Code(deny_rc));
+                Check(SetProtectedDacl(file, L"D:" + allow), "identity: test setup: restore the key file's access");
+                CloseHandle(deny_only);
+            }
+        }
+        TakeEvents(); // the refused opens' 2000s: not this section's subject
 
         // Every refresh worker reverted before going back to the pool.
         PoolProbe probe;

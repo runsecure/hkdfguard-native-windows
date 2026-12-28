@@ -1036,8 +1036,8 @@ A session belongs to the identity that opened it: the calling thread's token, wh
 service acting for its clients (IIS, WCF, RPC or named-pipe servers that impersonate) is
 the client's. Each client identity gets its own session, needs its own read access to the
 key file and use of the KEK, and counts against `SessionMaxSessions`. The identity is the
-token's logon session, user, integrity level, and whether it is restricted or an
-AppContainer, so even one account's elevated and non-elevated tokens are two identities.
+token's logon session, user, integrity level, whether it is restricted or an
+AppContainer, and its groups, privileges and claims, so even one account's elevated and non-elevated tokens are two identities.
 
 - Size `SessionMaxSessions`, and the working set, for the clients served at once, or have
   the service revert to its own identity (`RevertToSelf`) before encrypting or decrypting

@@ -4,8 +4,8 @@
 // (docs/specs/aead-sessions-v1.md section 5.1): the thread's effective
 // token - its impersonation token if it has one, else the process token -
 // reduced to (logon session, user SID, integrity level, restricted,
-// AppContainer, whether it can act as its user, and a digest of its groups,
-// restricting SIDs, enabled privileges and AppContainer capabilities). A
+// AppContainer, whether it can act as its user, and a digest of the rest of
+// its access-relevant state - see CallerIdentity). A
 // session is never shared across identities, because every check a reveal
 // makes depends on who is calling. Checked on every call; not secret.
 
@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace hkdfguard::aead {
     // An owned Win32 HANDLE (a token), closed on destruction.
@@ -52,9 +53,12 @@ namespace hkdfguard::aead {
     // The identity's bytes: AuthenticationId (8), integrity level RID (4),
     // restricted (1), AppContainer (1), can act (1: a primary token, or an
     // impersonation token at impersonation level or above), the token-state
-    // digest (32: SHA-256 over the groups with their attributes, the
-    // restricting SIDs, the enabled privileges, and the AppContainer SID and
-    // capabilities), SID length (1), SID (at most SECURITY_MAX_SID_SIZE).
+    // digest (32: SHA-256 over the user SID's attributes (deny-only), the
+    // groups with theirs, the restricting SIDs and whether they apply to
+    // writes only, the enabled privileges, the AppContainer SID,
+    // capabilities and whether it is a less-privileged one, the process
+    // trust level, the user and device claims and the device groups), SID
+    // length (1), SID (at most SECURITY_MAX_SID_SIZE).
     // Fixed size; only a full read (a token this thread hasn't seen)
     // allocates.
     struct CallerIdentity {
@@ -75,6 +79,15 @@ namespace hkdfguard::aead {
     // HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR) if the token can't be
     // read: such a call opens nothing.
     CallerIdentity ReadCallerIdentity();
+
+    // The canonical bytes of a CLAIM_SECURITY_ATTRIBUTES_INFORMATION buffer
+    // (TokenUserClaimAttributes, TokenDeviceClaimAttributes), as the
+    // token-state digest takes them: names, types, flags and values, never
+    // the pointers, which differ on every read. Throws
+    // HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR) for a version or value
+    // type it doesn't know, or a pointer out of `buffer`. Declared here for
+    // test_aead: only a domain controller issues claims.
+    std::vector<uint8_t> EncodeClaims(std::span<const uint8_t> buffer);
 
     // The same effective token, opened (TOKEN_QUERY | TOKEN_DUPLICATE) for
     // a session's open to duplicate; called on the calling thread, only on

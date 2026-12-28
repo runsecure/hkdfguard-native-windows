@@ -412,8 +412,9 @@ first call at once wait for one reveal.
 ([ADR-0003](docs/adr/0003-native-aead-sessions.md) decision 9). Whether a key file is
 trusted and a KEK may be used depends on who is calling, so on every call the library checks
 the calling thread's effective token (its impersonation token if it has one, otherwise the
-process token): the logon session, the user SID, the integrity level, and whether it is
-restricted or an AppContainer. Each thread keeps the identity it last read, keyed by the
+process token): the logon session, the user SID, the integrity level, whether it is
+restricted or an AppContainer, and everything else about it that Windows' access checks
+use, such as its groups, privileges and claims (spec §5.1). Each thread keeps the identity it last read, keyed by the
 token's `TokenId` and `ModifiedId`. Every call reads those two IDs, and a different or
 changed token is read in full. An administrator's elevated and filtered tokens are
 therefore two identities, and so are a token and a restricted copy of it. A call under

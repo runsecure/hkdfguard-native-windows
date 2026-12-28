@@ -5,11 +5,23 @@
 
 #include <bcrypt.h> // BCryptHash - the token-state digest
 
+#include <algorithm>
 #include <cstring>
+#include <string_view>
 #include <vector>
 
 namespace hkdfguard::aead {
     namespace {
+        // TOKEN_ACCESS_INFORMATION.Flags: the token's restricting SIDs are
+        // checked for write access only (CreateRestrictedToken's
+        // WRITE_RESTRICTED). The SDK gives the bit no name and calls the
+        // field reserved; test_aead checks that Windows still sets it.
+        constexpr DWORD kTokenWriteRestricted = 0x8;
+
+        // The token attribute that makes an AppContainer a less-privileged
+        // one (LPAC), which ALL APPLICATION PACKAGES grants don't reach.
+        constexpr std::wstring_view kLpacAttribute = L"WIN://NOALLAPPPKG";
+
         // Room for TOKEN_USER or TOKEN_MANDATORY_LABEL and the SID after it.
         constexpr size_t kTokenInfoBytes = sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE + 16;
 
@@ -44,6 +56,14 @@ namespace hkdfguard::aead {
                 const auto *p = reinterpret_cast<const uint8_t *>(&v);
                 bytes_.insert(bytes_.end(), p, p + sizeof(v));
             }
+            void U64(uint64_t v) {
+                const auto *p = reinterpret_cast<const uint8_t *>(&v);
+                bytes_.insert(bytes_.end(), p, p + sizeof(v));
+            }
+            void Blob(std::span<const uint8_t> blob) {
+                U32(static_cast<uint32_t>(blob.size()));
+                bytes_.insert(bytes_.end(), blob.begin(), blob.end());
+            }
             void Sid(PSID sid) {
                 if (sid == nullptr) {
                     U32(0);
@@ -73,19 +93,35 @@ namespace hkdfguard::aead {
                 }
             }
             [[nodiscard]] const std::vector<uint8_t> &bytes() const noexcept { return bytes_; }
+            [[nodiscard]] std::vector<uint8_t> Take() noexcept { return std::move(bytes_); }
 
         private:
             std::vector<uint8_t> bytes_;
         };
 
+        // Whether an AppContainer token is a less-privileged one. The
+        // attribute is looked for by name in the whole buffer, following
+        // none of its pointers: the information class works, but its layout
+        // is not documented (test_aead checks the answer on real tokens).
+        bool IsLessPrivilegedAppContainer(HANDLE raw) {
+            const std::vector<uint8_t> attributes =
+                TokenInfo(raw, TokenSecurityAttributes, "GetTokenInformation(TokenSecurityAttributes) failed");
+            const auto *name = reinterpret_cast<const uint8_t *>(kLpacAttribute.data());
+            return std::search(attributes.begin(), attributes.end(), name,
+                               name + kLpacAttribute.size() * sizeof(wchar_t)) != attributes.end();
+        }
+
         // The SHA-256 of what the identity's fixed fields can't show but a
-        // reveal's checks depend on: the groups and their attributes
-        // (enabled, deny-only), the restricting SIDs, the enabled
-        // privileges, and the AppContainer's SID and capabilities. Two
-        // restricted tokens with different restricting SIDs, or one with a
-        // group disabled, are two identities. Returns whether the token has
-        // restricting SIDs.
-        bool DigestTokenState(HANDLE raw, uint8_t (&digest)[CallerIdentity::kStateDigestLen]) {
+        // reveal's checks depend on: whether the user's own SID is deny-only,
+        // the groups and their attributes (enabled, deny-only), the
+        // restricting SIDs and whether they apply to writes only, the enabled
+        // privileges, the AppContainer's SID, capabilities and whether it is
+        // a less-privileged one, the process trust level, and the user
+        // claims, device claims and device groups. Two restricted tokens with
+        // different restricting SIDs, or one with a group disabled, are two
+        // identities. Returns whether the token has restricting SIDs.
+        bool DigestTokenState(HANDLE raw, DWORD user_attributes, bool app_container,
+                              uint8_t (&digest)[CallerIdentity::kStateDigestLen]) {
             StateEncoder encoder;
             encoder.Groups(1, TokenInfo(raw, TokenGroups, "GetTokenInformation(TokenGroups) failed"));
 
@@ -118,6 +154,34 @@ namespace hkdfguard::aead {
                                               ->TokenAppContainer);
             encoder.Groups(5, TokenInfo(raw, TokenCapabilities, "GetTokenInformation(TokenCapabilities) failed"));
 
+            // SE_GROUP_USE_FOR_DENY_ONLY: a grant to the user is no grant to
+            // this token.
+            encoder.Tag(6);
+            encoder.U32(user_attributes);
+
+            const std::vector<uint8_t> access =
+                TokenInfo(raw, TokenAccessInformation, "GetTokenInformation(TokenAccessInformation) failed");
+            if (access.size() < sizeof(TOKEN_ACCESS_INFORMATION)) {
+                IdentityUnreadable("TokenAccessInformation too short");
+            }
+            const auto *info = reinterpret_cast<const TOKEN_ACCESS_INFORMATION *>(access.data());
+            encoder.Tag(7);
+            encoder.U32(info->Flags & kTokenWriteRestricted);
+            encoder.Tag(8);
+            encoder.Sid(info->TrustLevelSid);
+
+            encoder.Tag(9);
+            encoder.U32(app_container && IsLessPrivilegedAppContainer(raw) ? 1 : 0);
+
+            // What a conditional ACE can test besides groups.
+            encoder.Tag(10);
+            encoder.Blob(EncodeClaims(
+                TokenInfo(raw, TokenUserClaimAttributes, "GetTokenInformation(TokenUserClaimAttributes) failed")));
+            encoder.Tag(11);
+            encoder.Blob(EncodeClaims(
+                TokenInfo(raw, TokenDeviceClaimAttributes, "GetTokenInformation(TokenDeviceClaimAttributes) failed")));
+            encoder.Groups(12, TokenInfo(raw, TokenDeviceGroups, "GetTokenInformation(TokenDeviceGroups) failed"));
+
             const std::vector<uint8_t> &bytes = encoder.bytes();
             if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(bytes.data()),
                                            static_cast<ULONG>(bytes.size()), digest, sizeof(digest)))) {
@@ -147,6 +211,93 @@ namespace hkdfguard::aead {
         }
     } // namespace
 
+    std::vector<uint8_t> EncodeClaims(std::span<const uint8_t> buffer) {
+        StateEncoder encoder;
+        if (buffer.empty()) {
+            encoder.U32(0);
+            return encoder.Take();
+        }
+
+        // `count` objects of type T at `p`, which must lie within `buffer`.
+        const auto array = [&buffer]<typename T>(const T *p, size_t count) -> const T * {
+            const auto begin = reinterpret_cast<uintptr_t>(buffer.data());
+            const auto at = reinterpret_cast<uintptr_t>(p);
+            if (at < begin || at - begin > buffer.size() || count > (buffer.size() - (at - begin)) / sizeof(T)) {
+                IdentityUnreadable("token claims point outside their buffer");
+            }
+            return p;
+        };
+        // A null-terminated string within `buffer`, with its length.
+        const auto string = [&](const wchar_t *text) {
+            size_t length = 0;
+            while (*array(text + length, 1) != L'\0') {
+                ++length;
+            }
+            encoder.Blob({reinterpret_cast<const uint8_t *>(text), length * sizeof(wchar_t)});
+        };
+
+        const auto *claims = array(reinterpret_cast<const CLAIM_SECURITY_ATTRIBUTES_INFORMATION *>(buffer.data()), 1);
+        if (claims->Version != CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1) {
+            IdentityUnreadable("token claims have an unknown version");
+        }
+        encoder.U32(claims->AttributeCount);
+        if (claims->AttributeCount == 0) {
+            return encoder.Take();
+        }
+        const CLAIM_SECURITY_ATTRIBUTE_V1 *attributes = array(claims->Attribute.pAttributeV1, claims->AttributeCount);
+        for (DWORD i = 0; i < claims->AttributeCount; ++i) {
+            const CLAIM_SECURITY_ATTRIBUTE_V1 &claim = attributes[i];
+            string(claim.Name);
+            encoder.U32(claim.ValueType);
+            encoder.U32(claim.Flags);
+            encoder.U32(claim.ValueCount);
+            if (claim.ValueCount == 0) {
+                continue;
+            }
+            switch (claim.ValueType) {
+                case CLAIM_SECURITY_ATTRIBUTE_TYPE_INT64:
+                case CLAIM_SECURITY_ATTRIBUTE_TYPE_UINT64:
+                case CLAIM_SECURITY_ATTRIBUTE_TYPE_BOOLEAN: {
+                    const DWORD64 *values = array(claim.Values.pUint64, claim.ValueCount);
+                    for (DWORD v = 0; v < claim.ValueCount; ++v) {
+                        encoder.U64(values[v]);
+                    }
+                    break;
+                }
+                case CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING: {
+                    const PWSTR *values = array(claim.Values.ppString, claim.ValueCount);
+                    for (DWORD v = 0; v < claim.ValueCount; ++v) {
+                        string(values[v]);
+                    }
+                    break;
+                }
+                case CLAIM_SECURITY_ATTRIBUTE_TYPE_FQBN: {
+                    const CLAIM_SECURITY_ATTRIBUTE_FQBN_VALUE *values = array(claim.Values.pFqbn, claim.ValueCount);
+                    for (DWORD v = 0; v < claim.ValueCount; ++v) {
+                        encoder.U64(values[v].Version);
+                        string(values[v].Name);
+                    }
+                    break;
+                }
+                case CLAIM_SECURITY_ATTRIBUTE_TYPE_SID:
+                case CLAIM_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING: {
+                    const CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE *values =
+                        array(claim.Values.pOctetString, claim.ValueCount);
+                    for (DWORD v = 0; v < claim.ValueCount; ++v) {
+                        const DWORD length = values[v].ValueLength;
+                        const uint8_t *value =
+                            length == 0 ? nullptr : array(static_cast<const uint8_t *>(values[v].pValue), length);
+                        encoder.Blob({value, length});
+                    }
+                    break;
+                }
+                default:
+                    IdentityUnreadable("token claim of an unknown type");
+            }
+        }
+        return encoder.Take();
+    }
+
     namespace {
         // Everything but the token statistics: the full read, made only when
         // the thread's effective token is one this thread hasn't seen (or
@@ -159,7 +310,8 @@ namespace hkdfguard::aead {
             if (!GetTokenInformation(raw, TokenUser, user_buffer, sizeof(user_buffer), &got)) {
                 IdentityUnreadable("GetTokenInformation(TokenUser) failed");
             }
-            const PSID user = reinterpret_cast<TOKEN_USER *>(user_buffer)->User.Sid;
+            const SID_AND_ATTRIBUTES &user_entry = reinterpret_cast<TOKEN_USER *>(user_buffer)->User;
+            const PSID user = user_entry.Sid;
             const DWORD sid_len = GetLengthSid(user);
             if (!IsValidSid(user) || sid_len == 0 || sid_len > SECURITY_MAX_SID_SIZE) {
                 IdentityUnreadable("token user SID invalid");
@@ -180,7 +332,7 @@ namespace hkdfguard::aead {
                 IdentityUnreadable("GetTokenInformation(TokenIsAppContainer) failed");
             }
             uint8_t digest[CallerIdentity::kStateDigestLen] = {};
-            const bool restricted = DigestTokenState(raw, digest);
+            const bool restricted = DigestTokenState(raw, user_entry.Attributes, app_container != 0, digest);
             const bool can_act = CanAct(raw);
 
             size_t o = 0;
@@ -208,11 +360,11 @@ namespace hkdfguard::aead {
         // A TokenId names one token object and is never reused before the
         // next boot (it is a locally unique ID); the token's ModifiedId
         // changes whenever the token is changed (SetTokenInformation,
-        // AdjustTokenPrivileges, AdjustTokenGroups). The user SID,
-        // restricting SIDs and AppContainer flag are fixed when a token is
-        // made, as is the impersonation level; the integrity level, groups'
-        // attributes and enabled privileges change only through the calls
-        // above, which update ModifiedId. So the same (TokenId, ModifiedId)
+        // AdjustTokenPrivileges, AdjustTokenGroups). The user SID and its
+        // attributes, restricting SIDs and AppContainer state are fixed when
+        // a token is made, as is the impersonation level; the integrity
+        // level, groups' attributes, enabled privileges and claims change
+        // only through calls that update ModifiedId. So the same (TokenId, ModifiedId)
         // means the same identity. Not secret; per thread, so no lock.
         struct ThreadIdentityCache {
             bool valid = false;

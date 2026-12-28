@@ -40,6 +40,7 @@
 #include <windows.h>
 #include <wincrypt.h> // CryptBinaryToStringA
 #include <sddl.h>     // ConvertStringSidToSidW - the identity checks' marker SID
+#include <userenv.h>  // CreateAppContainerProfile - the narrower-token checks
 
 #include <algorithm>
 #include <array>
@@ -851,6 +852,232 @@ void IdentityCacheChecks() {
     CloseHandle(process);
 }
 
+// ---- The caller identity's narrower tokens (N-3; any privilege level) ----
+
+// Reads the identity of `token` (an impersonation token) into `out`.
+bool IdentityOf(HANDLE token, hkdfguard::aead::CallerIdentity& out) {
+    if (token == nullptr || !SetThreadToken(nullptr, token)) {
+        return false;
+    }
+    out = hkdfguard::aead::ReadCallerIdentity();
+    RevertToSelf();
+    return true;
+}
+
+HANDLE ImpersonationCopy(HANDLE primary) {
+    HANDLE copy = nullptr;
+    if (!DuplicateTokenEx(primary, TOKEN_QUERY | TOKEN_IMPERSONATE, nullptr, SecurityImpersonation, TokenImpersonation,
+                          &copy)) {
+        return nullptr;
+    }
+    return copy;
+}
+
+// The token of a new AppContainer process of `package` (created suspended,
+// and ended at once), less-privileged if `lpac`.
+HANDLE AppContainerToken(PSID package, bool lpac) {
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+    std::vector<uint8_t> buffer(size);
+    auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
+    if (list == nullptr || !InitializeProcThreadAttributeList(list, 2, 0, &size)) {
+        return nullptr;
+    }
+    SECURITY_CAPABILITIES capabilities{};
+    capabilities.AppContainerSid = package;
+    DWORD opt_out = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    bool ok = UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &capabilities,
+                                        sizeof(capabilities), nullptr, nullptr) != FALSE;
+    if (lpac) {
+        ok = ok && UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, &opt_out,
+                                             sizeof(opt_out), nullptr, nullptr) != FALSE;
+    }
+    wchar_t command[MAX_PATH + 32] = {};
+    const UINT n = GetSystemDirectoryW(command, MAX_PATH);
+    ok = ok && n != 0 && n < MAX_PATH && wcscat_s(command, L"\\cmd.exe /d /c exit") == 0;
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.lpAttributeList = list;
+    PROCESS_INFORMATION pi{};
+    HANDLE token = nullptr;
+    if (ok && CreateProcessW(nullptr, command, nullptr, nullptr, FALSE,
+                             CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                             &si.StartupInfo, &pi)) {
+        HANDLE primary = nullptr;
+        if (OpenProcessToken(pi.hProcess, TOKEN_QUERY | TOKEN_DUPLICATE, &primary)) {
+            token = ImpersonationCopy(primary);
+            CloseHandle(primary);
+        }
+        TerminateProcess(pi.hProcess, 0);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    DeleteProcThreadAttributeList(list);
+    return token;
+}
+
+// Tokens of one user and logon session, alike in everything but one
+// property that can cost them access: each must be its own identity.
+void NarrowerTokenChecks() {
+    using hkdfguard::aead::CallerIdentity;
+    HANDLE process = nullptr;
+    alignas(8) uint8_t user_buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
+    DWORD got = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &process) ||
+        !GetTokenInformation(process, TokenUser, user_buffer, sizeof(user_buffer), &got)) {
+        Check(false, "narrower tokens: test setup: the process token");
+        return;
+    }
+    const CallerIdentity self = hkdfguard::aead::ReadCallerIdentity();
+    SID_AND_ATTRIBUTES user{reinterpret_cast<TOKEN_USER*>(user_buffer)->User.Sid, 0};
+
+    // CreateRestrictedToken, then an impersonation copy.
+    const auto make = [&](DWORD flags, bool deny_user, bool restrict_to_user) -> HANDLE {
+        HANDLE primary = nullptr;
+        if (!CreateRestrictedToken(process, flags, deny_user ? 1 : 0, deny_user ? &user : nullptr, 0, nullptr,
+                                   restrict_to_user ? 1 : 0, restrict_to_user ? &user : nullptr, &primary)) {
+            return nullptr;
+        }
+        const HANDLE copy = ImpersonationCopy(primary);
+        CloseHandle(primary);
+        return copy;
+    };
+    const HANDLE plain = make(0, false, false);
+    const HANDLE deny_only = make(0, true, false);
+    const HANDLE restricted = make(0, false, true);
+    const HANDLE write_restricted = make(WRITE_RESTRICTED, false, true);
+    CallerIdentity plain_id;
+    CallerIdentity deny_only_id;
+    CallerIdentity restricted_id;
+    CallerIdentity write_restricted_id;
+    if (IdentityOf(plain, plain_id) && IdentityOf(deny_only, deny_only_id) && IdentityOf(restricted, restricted_id) &&
+        IdentityOf(write_restricted, write_restricted_id)) {
+        Check(SameIdentity(plain_id, self), "narrower tokens: a filtered copy with nothing taken away is the same identity");
+        Check(!SameIdentity(deny_only_id, self), "narrower tokens: a token whose user SID is deny-only is its own identity");
+        Check(!SameIdentity(write_restricted_id, restricted_id) && !SameIdentity(write_restricted_id, self),
+              "narrower tokens: a write-restricted token and a fully restricted one with the same SIDs are two identities");
+    } else {
+        Check(false, "narrower tokens: test setup: filtered tokens (" + std::to_string(GetLastError()) + ")");
+    }
+    for (const HANDLE token : {plain, deny_only, restricted, write_restricted}) {
+        if (token != nullptr) {
+            CloseHandle(token);
+        }
+    }
+    CloseHandle(process);
+
+    // An AppContainer process needs a profile: made for this check only.
+    const std::wstring name = L"hkdfguard.test.identity." + std::to_wstring(GetCurrentProcessId());
+    PSID package = nullptr;
+    const HRESULT made = CreateAppContainerProfile(name.c_str(), L"HkdfGuard identity test", L"Temporary; removed by the test",
+                                                   nullptr, 0, &package);
+    if (FAILED(made)) {
+        Skip("narrower tokens: a less-privileged AppContainer (no profile can be made here: " + Hex32(static_cast<uint32_t>(made)) + ")");
+        return;
+    }
+    const HANDLE container = AppContainerToken(package, false);
+    const HANDLE container_again = AppContainerToken(package, false);
+    const HANDLE lpac = AppContainerToken(package, true);
+    CallerIdentity container_id;
+    CallerIdentity container_again_id;
+    CallerIdentity lpac_id;
+    if (IdentityOf(container, container_id) && IdentityOf(container_again, container_again_id) && IdentityOf(lpac, lpac_id)) {
+        Check(SameIdentity(container_id, container_again_id),
+              "narrower tokens: two processes of one AppContainer are the same identity");
+        Check(!SameIdentity(container_id, lpac_id),
+              "narrower tokens: a less-privileged AppContainer is another identity than the AppContainer");
+    } else {
+        Check(false, "narrower tokens: test setup: AppContainer tokens (" + std::to_string(GetLastError()) + ")");
+    }
+    for (const HANDLE token : {container, container_again, lpac}) {
+        if (token != nullptr) {
+            CloseHandle(token);
+        }
+    }
+    FreeSid(package);
+    Check(SUCCEEDED(DeleteAppContainerProfile(name.c_str())), "narrower tokens: the temporary AppContainer profile is removed");
+}
+
+// Claims, which only a domain controller issues: buffers laid out as
+// GetTokenInformation lays them out, with the pointers into themselves.
+struct ClaimsBuffer {
+    CLAIM_SECURITY_ATTRIBUTES_INFORMATION info{};
+    CLAIM_SECURITY_ATTRIBUTE_V1 claims[5]{};
+    DWORD64 numbers[2]{7, 8};
+    PWSTR strings[2]{};
+    CLAIM_SECURITY_ATTRIBUTE_FQBN_VALUE fqbn{};
+    CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE octets{};
+    wchar_t name[8] = L"claim";
+    wchar_t text[2][8] = {L"red", L"blue"};
+    uint8_t raw[4] = {1, 2, 3, 4};
+
+    ClaimsBuffer() {
+        info.Version = CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1;
+        info.AttributeCount = 5;
+        info.Attribute.pAttributeV1 = claims;
+        strings[0] = text[0];
+        strings[1] = text[1];
+        fqbn = {3, text[0]};
+        octets = {raw, sizeof(raw)};
+        constexpr WORD types[] = {CLAIM_SECURITY_ATTRIBUTE_TYPE_UINT64, CLAIM_SECURITY_ATTRIBUTE_TYPE_STRING,
+                                  CLAIM_SECURITY_ATTRIBUTE_TYPE_FQBN, CLAIM_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING,
+                                  CLAIM_SECURITY_ATTRIBUTE_TYPE_BOOLEAN};
+        for (size_t i = 0; i < std::size(types); ++i) {
+            claims[i].Name = name;
+            claims[i].ValueType = types[i];
+            claims[i].ValueCount = i < 2 ? 2 : 1;
+        }
+        claims[0].Values.pUint64 = numbers;
+        claims[1].Values.ppString = strings;
+        claims[2].Values.pFqbn = &fqbn;
+        claims[3].Values.pOctetString = &octets;
+        claims[4].Values.pUint64 = numbers;
+    }
+    ClaimsBuffer(const ClaimsBuffer&) = delete;
+    ClaimsBuffer& operator=(const ClaimsBuffer&) = delete;
+
+    std::vector<uint8_t> Encode() const {
+        return hkdfguard::aead::EncodeClaims({reinterpret_cast<const uint8_t*>(this), sizeof(*this)});
+    }
+};
+
+void ClaimsChecks() {
+    const ClaimsBuffer base;
+    const std::vector<uint8_t> expected = base.Encode();
+    Check(ClaimsBuffer().Encode() == expected, "claims: the same claims at another address encode alike");
+
+    const auto differs = [&](const char* what, const std::function<void(ClaimsBuffer&)>& change) {
+        ClaimsBuffer changed;
+        change(changed);
+        Check(changed.Encode() != expected, std::string("claims: ") + what + " changes the encoding");
+    };
+    differs("a claim's name", [](ClaimsBuffer& b) { b.name[0] = L'k'; });
+    differs("a claim's flags (deny-only)", [](ClaimsBuffer& b) { b.claims[1].Flags = CLAIM_SECURITY_ATTRIBUTE_USE_FOR_DENY_ONLY; });
+    differs("an integer value", [](ClaimsBuffer& b) { b.numbers[1] = 9; });
+    differs("a string value", [](ClaimsBuffer& b) { b.text[1][0] = L'g'; });
+    differs("a binary name's version", [](ClaimsBuffer& b) { b.fqbn.Version = 4; });
+    differs("an octet string value", [](ClaimsBuffer& b) { b.raw[3] = 5; });
+    differs("one value fewer", [](ClaimsBuffer& b) { b.claims[0].ValueCount = 1; });
+    differs("one claim fewer", [](ClaimsBuffer& b) { b.info.AttributeCount = 4; });
+
+    const auto refused = [](const char* what, const std::function<void(ClaimsBuffer&)>& change) {
+        ClaimsBuffer changed;
+        change(changed);
+        int code = HKDFGUARD_OK;
+        try {
+            static_cast<void>(changed.Encode());
+        } catch (const hkdfguard::HkdfGuardError& e) {
+            code = e.code();
+        }
+        Check(code == HKDFGUARD_ERR_INTERNAL_ERROR, std::string("claims: ") + what + " is refused");
+    };
+    static DWORD64 outside[2] = {};
+    refused("an unknown version", [](ClaimsBuffer& b) { b.info.Version = 2; });
+    refused("an unknown value type", [](ClaimsBuffer& b) { b.claims[0].ValueType = 0x20; });
+    refused("a pointer out of the buffer", [](ClaimsBuffer& b) { b.claims[0].Values.pUint64 = outside; });
+    refused("a count running past the buffer", [](ClaimsBuffer& b) { b.claims[0].ValueCount = 0xFFFFFFFF; });
+}
+
 void ElevatedRevealChecks() {
     using namespace hkdfguard;
     // KeyStoragePolicy: 2 SoftwareOnly, 1 RequireTpm.
@@ -1048,6 +1275,8 @@ int main() try {
     Guarded("base64", Base64Checks);
     Guarded("session policy", SessionPolicyChecks);
     Guarded("identity cache", IdentityCacheChecks);
+    Guarded("narrower tokens", NarrowerTokenChecks);
+    Guarded("claims", ClaimsChecks);
     if (IsElevated()) {
         Guarded("reveal with a KEK", ElevatedRevealChecks);
         Guarded("sessions", ElevatedSessionChecks);

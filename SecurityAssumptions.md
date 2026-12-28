@@ -1408,6 +1408,29 @@ without the checks being run for it. The identity now also holds:
   and its AppContainer SID and capabilities. Two restricted tokens with different
   restricting SIDs, a token with a group disabled or set to deny-only, two AppContainers,
   and a token with a privilege enabled are each their own identity.
+- **More of that state, in the same digest (N-3 in the 27 December 2026 review).** On
+  build 26300, tokens that differed only in one of the first three below read as one
+  identity while Windows let one open a file and denied it to the other:
+  - whether the user's own SID is deny-only (`TOKEN_USER`'s attributes);
+  - whether the restricting SIDs apply to writes only (`WRITE_RESTRICTED`). This is bit
+    0x8 of `TOKEN_ACCESS_INFORMATION.Flags`, **a field Microsoft documents only as
+    reserved**;
+  - whether an AppContainer is a less-privileged one, which grants to ALL APPLICATION
+    PACKAGES don't reach: the attribute `WIN://NOALLAPPPKG` in `TokenSecurityAttributes`,
+    **also documented only as reserved**, so it is looked for by name and the buffer's
+    layout is not relied on (`TokenIsLessPrivilegedAppContainer`, in the SDK's header, fails
+    with `ERROR_INVALID_PARAMETER` on this build);
+  - its process trust level, user claims, device claims and device groups. **Not
+    verified on real tokens:** only a domain controller issues claims, and no token here
+    had any. Claims are encoded by content (`EncodeClaims`), tested on buffers built as
+    documented; one it can't interpret fails the call with `HKDFGUARD_ERR_INTERNAL_ERROR`.
+
+  `test_aead`'s "narrower tokens" checks create the first three and fail if a Windows
+  build stops reporting them. If one did, those two tokens would share a session again;
+  nothing else would change. Still outside the identity: restricted claims (reserved) and
+  restricted device groups (`TokenRestrictedDeviceGroups` fails with
+  `ERROR_INVALID_PARAMETER` here), and other token attributes a conditional ACE could name,
+  such as a package identity (`WIN://SYSAPPID`).
 
 `TokenId` and `ModifiedId` stay out of the identity: a service impersonating its clients
 gets a new token object per call or connection, and keying sessions by it would make
@@ -1439,7 +1462,8 @@ already passed every check, so it gains no access it lacked.
 2026-12-16).** Every call queries `TokenStatistics`, which carries the token's
 `AuthenticationId`, `TokenId` and `ModifiedId`. The other queries (user, integrity
 level, AppContainer, groups, restricting SIDs, privileges, AppContainer SID and
-capabilities, token type and impersonation level) are made only when the thread's
+capabilities, access information, claims, device groups, token type and impersonation
+level) are made only when the thread's
 (`TokenId`, `ModifiedId`) differs from the one its last call saw
 (`src/aead_identity.cpp`, `ReadCallerIdentity`). This is sound because:
 
@@ -1451,10 +1475,11 @@ capabilities, token type and impersonation level) are made only when the thread'
   Verified on build 26300: lowering an impersonation token's integrity with
   `SetTokenInformation(TokenIntegrityLevel)` changed its `ModifiedId` and left its
   `TokenId` alone.
-- **The rest can't change without one of the two changing.** The user SID, the
-  restricting SIDs, the AppContainer SID and capabilities, the token type and the
-  impersonation level are fixed when a token is created; the integrity level, the
-  groups' attributes and the enabled privileges change only through
+- **The rest can't change without one of the two changing.** The user SID and its
+  attributes, the restricting SIDs, the AppContainer SID, capabilities and
+  less-privileged state, the token type and the impersonation level are fixed when a
+  token is created; the integrity level, the groups' attributes, the enabled privileges
+  and the claims change only through
   `SetTokenInformation`, `AdjustTokenGroups` and `AdjustTokenPrivileges`, which update
   `ModifiedId`.
 
