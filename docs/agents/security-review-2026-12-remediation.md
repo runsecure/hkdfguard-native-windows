@@ -348,6 +348,10 @@ The Windows details are in `docs/specs/aead-sessions-v1-windows.md`.
   - 2026-12-19: updated for the durable fix. The pinned row is now
     `SetCreateHkdfGuardDeliveryDirs|51|CreateHkdfGuardDeliveryDirs|"[#HkdfGuardCliFile]" setup-delivery-dirs`.
     Rerun `Build-Msi.ps1` to confirm.
+  - 2026-12-28: the gate now pins every row of every table but `_Validation`, not only
+    the custom actions (R-2 in the 27 December review: added `Registry` rows and a
+    redirected component passed). `scripts/Test-MsiGate.ps1` checks that it refuses
+    tampered copies, and runs in `ci.yml`.
 
 ### INST-3 · Info · Reported: a repair does not fully reset the Delivery ACLs
 

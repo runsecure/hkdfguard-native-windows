@@ -1585,10 +1585,12 @@ scripts\build-msi.bat -Arch x64 -Version 0.9.1 -Sign
 won't replace the installed copy. Omitting `-Sign` produces an unsigned MSI, which is for
 local testing only.
 
-Before it signs the MSI, the script reads the built MSI's own tables back. It also checks
-that the files in the MSI's cabinet are byte for byte the staged binaries. If the package
-doesn't install exactly what's described below, the script fails and nothing is signed.
+Before it signs the MSI, the script reads the built MSI back and checks that every table
+holds exactly the rows it expects, so a changed `.wxs` or WiX version also needs the lists in
+the script updated. It also checks that the files in the MSI's cabinet are byte for byte the
+staged binaries. If anything differs, the script fails and nothing is signed.
 `-CheckExisting` runs only these checks on an MSI already in `dist`.
+`scripts\Test-MsiGate.ps1` tampers with copies of that MSI and checks that each is refused.
 
 The WiX toolset 5.0.2 and its Util extension are downloaded from nuget.org on first use.
 They are pinned by version and SHA-256, cached in `%LOCALAPPDATA%\HkdfGuard\wix`, and

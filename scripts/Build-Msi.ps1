@@ -16,9 +16,8 @@
        %LOCALAPPDATA%\HkdfGuard\wix and re-hashed on every run), then builds
        installer\hkdfguard-native-windows.wxs into
        dist\hkdfguard-native-windows-<version>-win-<arch>.msi.
-    4. Reads the built MSI's own tables back (File, Directory, Registry,
-       CustomAction) and checks they contain exactly what the installer is
-       supposed to install, and that the files in its embedded cabinet are
+    4. Reads the built MSI back and checks that every table holds exactly the
+       expected rows, and that the files in its embedded cabinet are
        byte for byte the staged binaries. A packaging mistake fails here
        rather than on a target machine, and an MSI that fails is never signed.
     5. With -Sign, signs the MSI itself, after it has passed step 4.
@@ -344,75 +343,172 @@ function Expect($cond, $what) {
     if ($cond) { Write-Ok $what } else { Write-Host "[FAIL] $what" -ForegroundColor Red; $script:failures++ }
 }
 
-# File.FileName is "SHORTNAME|LongName"; the long name is what lands on disk.
-$files = (Get-Rows "SELECT ``FileName`` FROM ``File``" 1) | ForEach-Object { ($_[0] -split '\|')[-1] }
-Expect ((($files | Sort-Object) -join ',') -eq (($Binaries | Sort-Object) -join ',')) "installs exactly: $($Binaries -join ', ')"
-
-$dirs = Get-Rows "SELECT ``Directory``, ``Directory_Parent``, ``DefaultDir`` FROM ``Directory``" 3
-$installDir = $dirs | Where-Object { $_[0] -eq 'HkdfGuardInstallDir' }
-$rootDir = $dirs | Where-Object { $_[0] -eq 'HkdfGuardRootDir' }
-# DefaultDir is either "LongName" or "SHORT~1|LongName"; match the long name.
-Expect ($installDir -and $installDir[1] -eq 'HkdfGuardRootDir' -and $installDir[2] -match '(^|\|)v1$') "install folder is ...\HkdfGuard\v1"
-Expect ($rootDir -and $rootDir[1] -eq 'ProgramFiles64Folder' -and $rootDir[2] -match '(^|\|)HkdfGuard$') "under the native Program Files folder, in HkdfGuard"
-# A public (all-uppercase) directory id could be redirected from the
-# msiexec command line into a user-writable folder, undoing the ACL
-# protection the install location exists for.
-Expect (-not ($dirs | Where-Object { $_[0] -like 'HkdfGuard*' -and $_[0] -ceq $_[0].ToUpperInvariant() })) "install location is not overridable from the msiexec command line"
-
-$reg = Get-Rows "SELECT ``Root``, ``Key``, ``Name``, ``Value`` FROM ``Registry``" 4
-$installPathRow = $reg | Where-Object { $_[0] -eq '2' -and $_[1] -eq 'Software\hkdfguard-native-windows' -and $_[2] -eq 'InstallPath' -and $_[3] -eq '[HkdfGuardInstallDir]' }
-Expect ($null -ne $installPathRow) "writes HKLM\Software\hkdfguard-native-windows\InstallPath"
-$eventSourceKey = 'SYSTEM\CurrentControlSet\Services\EventLog\Application\hkdfguard-native-windows'
-# Registry.Value encodes the type in a prefix: "#%" = REG_EXPAND_SZ, "#" = REG_DWORD.
-$msgFileRow = $reg | Where-Object { $_[0] -eq '2' -and $_[1] -eq $eventSourceKey -and $_[2] -eq 'EventMessageFile' -and $_[3] -eq '#%[#HkdfGuardDllFile]' }
-$typesRow = $reg | Where-Object { $_[0] -eq '2' -and $_[1] -eq $eventSourceKey -and $_[2] -eq 'TypesSupported' -and $_[3] -eq '#7' }
-Expect ($null -ne $msgFileRow -and $null -ne $typesRow) "registers the hkdfguard-native-windows event source with the DLL as its message file"
-
-# msidbCustomActionTypeInScript (0x400) + NoImpersonate (0x800) = deferred,
-# as LocalSystem; ContinueOnReturn (0x40) must be clear so a failure fails
-# the install.
-foreach ($action in 'CreateHkdfGuardUsersGroup', 'CreateHkdfGuardDeployersGroup', 'CreateHkdfGuardDeliveryDirs') {
-    $ca = Get-Rows "SELECT ``Action``, ``Type`` FROM ``CustomAction`` WHERE ``Action``='$action'" 2
-    $caType = if ($ca.Count -eq 1) { [int]$ca[0][1] } else { 0 }
-    Expect ($ca.Count -eq 1 -and ($caType -band 0xC00) -eq 0xC00 -and ($caType -band 0x40) -eq 0) "runs $action as a deferred, non-impersonated, checked custom action"
-}
-
-# Nothing else runs at install time. WiX and its Util extension come from
-# NuGet pinned by version only, so a poisoned package could add an action,
-# change the commands above, or swap the helper DLL they run in - which runs
-# as LocalSystem on every machine the signed MSI reaches. So the MSI must
-# hold exactly these tables, exactly these six custom actions (commands
-# included), and one embedded binary: WiX's own helper, signed by the WiX
-# Toolset. A new WiX version or a change to the .wxs updates these lists.
+# ---- Every row of every table ----
+# WiX and its Util extension run in a job without signing access, but what
+# they write is signed here: a tampered MSI could add a Run key, weaken the
+# policy under HKLM\Software\Policies, or install hkdfguard.exe where users
+# can write - which CreateHkdfGuardDeliveryDirs then runs as LocalSystem. So
+# the MSI must hold exactly these tables, columns and rows, for every table
+# but _Validation (used only by authoring tools). Rows WiX generates from the
+# .wxs (hashed ids and short names, component GUIDs) are the same in every
+# build; only ProductCode and the package code are new each time.
 #
-# The delivery command runs as LocalSystem on a folder (Delivery\state)
+# A new WiX version or a change to the .wxs updates these lists. Review each
+# row that changes; don't paste in what the MSI holds. In particular, the
+# delivery command runs as LocalSystem on a folder (Delivery\state)
 # HkdfGuardDeployers write into. It must be the installed hkdfguard.exe's
 # argument-free setup-delivery-dirs, which works by handle and refuses a
 # junction, never a command that acts by path (INST-1 in
-# docs/agents/security-review-2026-12-remediation.md). Review any change to it
-# against that finding.
-$expectedTables = 'AdminExecuteSequence', 'AdminUISequence', 'AdvtExecuteSequence', 'Binary', 'Component', 'CustomAction',
-    'Directory', 'Feature', 'FeatureComponents', 'File', 'InstallExecuteSequence', 'InstallUISequence', 'LaunchCondition',
-    'Media', 'Property', 'Registry', 'Upgrade', '_Validation'
-$actualTables = (Get-Rows "SELECT ``Name`` FROM ``_Tables``" 1) | ForEach-Object { $_[0] }
-Expect ((($actualTables | Sort-Object) -join ',') -eq (($expectedTables | Sort-Object) -join ',')) "holds exactly the expected tables (no services, files removed, self-registration or anything else)"
+# docs/agents/security-review-2026-12-remediation.md).
+
+# Rows are compared ordinally: -eq and -ceq follow the culture's rules, which
+# ignore some characters (a zero-width space, say). The separator is a control
+# character, since values hold '|' and spaces; one inside a value is spelled
+# out, so it can't pass for a separator.
+$FieldSeparator = [string][char]0x1F
+function Join-Row([string[]]$fields) {
+    return ($fields | ForEach-Object { "$_".Replace($FieldSeparator, '<0x1F>') }) -join $FieldSeparator
+}
+function Expect-Rows($expected, $actual, [string]$what) {
+    $want = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    $have = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($row in $expected) { [void]$want.Add((Join-Row $row)) }
+    foreach ($row in $actual) { [void]$have.Add((Join-Row $row)) }
+    $same = $want.SetEquals($have) -and @($actual).Count -eq $want.Count
+    Expect $same $what
+    if (-not $same) {
+        foreach ($row in $have) { if (-not $want.Contains($row)) { Write-Host "  unexpected: $($row.Replace($FieldSeparator, ' | '))" } }
+        foreach ($row in $want) { if (-not $have.Contains($row)) { Write-Host "  missing:    $($row.Replace($FieldSeparator, ' | '))" } }
+    }
+}
 
 $caBinary = if ($WixArch -eq "arm64") { "Wix4UtilCA_A64" } else { "Wix4UtilCA_X64" }
-$expectedActions = foreach ($group in 'HkdfGuardUsers', 'HkdfGuardDeployers') {
-    "SetCreate${group}Group|51|Create${group}Group|`"[System64Folder]cmd.exe`" /d /c `"`"[System64Folder]net.exe`" localgroup $group >nul 2>&1 || `"[System64Folder]net.exe`" localgroup $group /add`""
-    "Create${group}Group|3073|$caBinary|WixQuietExec"
-}
-$expectedActions += 'SetCreateHkdfGuardDeliveryDirs|51|CreateHkdfGuardDeliveryDirs|"[#HkdfGuardCliFile]" setup-delivery-dirs'
-$expectedActions += "CreateHkdfGuardDeliveryDirs|3073|$caBinary|WixQuietExec"
-$actualActions = (Get-Rows "SELECT ``Action``, ``Type``, ``Source``, ``Target`` FROM ``CustomAction``" 4) | ForEach-Object { $_ -join '|' }
-$actionsMatch = (($actualActions | Sort-Object) -join "`n") -ceq (($expectedActions | Sort-Object) -join "`n")
-Expect $actionsMatch "runs exactly the six expected custom actions, with the expected commands"
-if (-not $actionsMatch) {
-    $actualActions | Where-Object { $expectedActions -cnotcontains $_ } | ForEach-Object { Write-Host "  unexpected: $_" }
-    $expectedActions | Where-Object { $actualActions -cnotcontains $_ } | ForEach-Object { Write-Host "  missing:    $_" }
+$upgradeCode = '{77210BC5-3A24-48F2-8266-5642DA27ACC6}'
+$eventSourceKey = 'SYSTEM\CurrentControlSet\Services\EventLog\Application\hkdfguard-native-windows'
+$guidPattern = '^\{[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}\}\z'
+$dllSize = (Get-Item -LiteralPath (Join-Path $StageDir "HkdfGuard.dll")).Length
+$cliSize = (Get-Item -LiteralPath (Join-Path $StageDir "hkdfguard.exe")).Length
+
+# ProductCode is random per build: any GUID is accepted, and nothing else.
+$productCode = @((Get-Rows "SELECT ``Value`` FROM ``Property`` WHERE ``Property``='ProductCode'" 1) | ForEach-Object { $_[0] })
+$productCode = if ($productCode.Count -eq 1 -and $productCode[0] -cmatch $guidPattern) { $productCode[0] } else { '<a GUID>' }
+
+# Table -> its columns, then its rows.
+$expectedTables = [ordered]@{
+    AdminExecuteSequence = @(('Action', 'Condition', 'Sequence'),
+        ('CostInitialize', '', '800'), ('FileCost', '', '900'), ('CostFinalize', '', '1000'), ('InstallValidate', '', '1400'),
+        ('InstallInitialize', '', '1500'), ('InstallAdminPackage', '', '3900'), ('InstallFiles', '', '4000'),
+        ('InstallFinalize', '', '6600'))
+    AdminUISequence = @(('Action', 'Condition', 'Sequence'),
+        ('CostInitialize', '', '800'), ('FileCost', '', '900'), ('CostFinalize', '', '1000'), ('ExecuteAction', '', '1300'))
+    AdvtExecuteSequence = @(('Action', 'Condition', 'Sequence'),
+        ('CostInitialize', '', '800'), ('CostFinalize', '', '1000'), ('InstallValidate', '', '1400'),
+        ('InstallInitialize', '', '1500'), ('PublishFeatures', '', '6300'), ('PublishProduct', '', '6400'),
+        ('InstallFinalize', '', '6600'))
+    # WiX's own helper only; its signature is checked below. Data is a stream.
+    Binary = @(('Name', 'Data'), ($caBinary, '<stream>'))
+    # Every component installs into HkdfGuardInstallDir. 256 = 64-bit; 4 = the
+    # key path is a registry value.
+    Component = @(('Component', 'ComponentId', 'Directory_', 'Attributes', 'Condition', 'KeyPath'),
+        ('HkdfGuardDll', '{AD942F91-F951-54C3-AEB0-02122DE9C882}', 'HkdfGuardInstallDir', '256', '', 'HkdfGuardDllFile'),
+        ('HkdfGuardCli', '{ED73418D-8D82-53FB-9D32-7AE549405248}', 'HkdfGuardInstallDir', '256', '', 'HkdfGuardCliFile'),
+        ('HkdfGuardInstallPathValue', '{3F8C13A4-BFF2-50CA-9A63-4B515A6EA0BD}', 'HkdfGuardInstallDir', '260', '', 'regDNo8S9Ruh6.Fctf5dh1JW.P9uUc'),
+        ('HkdfGuardEventSource', '{54CC4E47-94B3-54C9-8568-15B81948061E}', 'HkdfGuardInstallDir', '260', '', 'regSEiEzgdAq0zWVeBc4agG0tB_CHU'))
+    # 3073 = a DLL entry point, deferred, as LocalSystem, whose failure fails
+    # the install; 51 = sets a property.
+    CustomAction = @(('Action', 'Type', 'Source', 'Target', 'ExtendedType'),
+        ('SetCreateHkdfGuardUsersGroup', '51', 'CreateHkdfGuardUsersGroup', '"[System64Folder]cmd.exe" /d /c ""[System64Folder]net.exe" localgroup HkdfGuardUsers >nul 2>&1 || "[System64Folder]net.exe" localgroup HkdfGuardUsers /add"', ''),
+        ('CreateHkdfGuardUsersGroup', '3073', $caBinary, 'WixQuietExec', ''),
+        ('SetCreateHkdfGuardDeployersGroup', '51', 'CreateHkdfGuardDeployersGroup', '"[System64Folder]cmd.exe" /d /c ""[System64Folder]net.exe" localgroup HkdfGuardDeployers >nul 2>&1 || "[System64Folder]net.exe" localgroup HkdfGuardDeployers /add"', ''),
+        ('CreateHkdfGuardDeployersGroup', '3073', $caBinary, 'WixQuietExec', ''),
+        ('SetCreateHkdfGuardDeliveryDirs', '51', 'CreateHkdfGuardDeliveryDirs', '"[#HkdfGuardCliFile]" setup-delivery-dirs', ''),
+        ('CreateHkdfGuardDeliveryDirs', '3073', $caBinary, 'WixQuietExec', ''))
+    # ...\Program Files\HkdfGuard\v1. The HkdfGuard* ids are not all uppercase:
+    # a public id could be redirected from the msiexec command line into a
+    # user-writable folder, undoing the ACL the install location exists for.
+    Directory = @(('Directory', 'Directory_Parent', 'DefaultDir'),
+        ('TARGETDIR', '', 'SourceDir'), ('ProgramFiles64Folder', 'TARGETDIR', 'PFiles64'),
+        ('HkdfGuardRootDir', 'ProgramFiles64Folder', '_rxi8nid|HkdfGuard'), ('HkdfGuardInstallDir', 'HkdfGuardRootDir', 'v1'))
+    Feature = @(('Feature', 'Feature_Parent', 'Title', 'Description', 'Display', 'Level', 'Directory_', 'Attributes'),
+        ('Main', '', 'hkdfguard-native-windows', '', '2', '1', '', '0'))
+    FeatureComponents = @(('Feature_', 'Component_'),
+        ('Main', 'HkdfGuardDll'), ('Main', 'HkdfGuardCli'), ('Main', 'HkdfGuardInstallPathValue'), ('Main', 'HkdfGuardEventSource'))
+    File = @(('File', 'Component_', 'FileName', 'FileSize', 'Version', 'Language', 'Attributes', 'Sequence'),
+        ('HkdfGuardDllFile', 'HkdfGuardDll', 'ngkcgk9x.dll|HkdfGuard.dll', "$dllSize", "$Version.0", '1033', '512', '1'),
+        ('HkdfGuardCliFile', 'HkdfGuardCli', '2yz_uqku.exe|hkdfguard.exe', "$cliSize", "$Version.0", '1033', '512', '2'))
+    # Upgrades remove the previous version (1501) before installing files.
+    InstallExecuteSequence = @(('Action', 'Condition', 'Sequence'),
+        ('FindRelatedProducts', '', '25'), ('LaunchConditions', '', '100'), ('ValidateProductID', '', '700'),
+        ('CostInitialize', '', '800'), ('FileCost', '', '900'), ('CostFinalize', '', '1000'), ('MigrateFeatureStates', '', '1200'),
+        ('InstallValidate', '', '1400'), ('InstallInitialize', '', '1500'), ('RemoveExistingProducts', '', '1501'),
+        ('ProcessComponents', '', '1600'), ('UnpublishFeatures', '', '1800'), ('RemoveRegistryValues', '', '2600'),
+        ('RemoveFiles', '', '3500'), ('RemoveFolders', '', '3600'), ('CreateFolders', '', '3700'), ('InstallFiles', '', '4000'),
+        ('SetCreateHkdfGuardUsersGroup', 'NOT REMOVE', '4001'), ('CreateHkdfGuardUsersGroup', 'NOT REMOVE', '4002'),
+        ('SetCreateHkdfGuardDeployersGroup', 'NOT REMOVE', '4003'), ('CreateHkdfGuardDeployersGroup', 'NOT REMOVE', '4004'),
+        ('SetCreateHkdfGuardDeliveryDirs', 'NOT REMOVE', '4005'), ('CreateHkdfGuardDeliveryDirs', 'NOT REMOVE', '4006'),
+        ('WriteRegistryValues', '', '5000'), ('RegisterUser', '', '6000'), ('RegisterProduct', '', '6100'),
+        ('PublishFeatures', '', '6300'), ('PublishProduct', '', '6400'), ('InstallFinalize', '', '6600'))
+    InstallUISequence = @(('Action', 'Condition', 'Sequence'),
+        ('FindRelatedProducts', '', '25'), ('LaunchConditions', '', '100'), ('ValidateProductID', '', '700'),
+        ('CostInitialize', '', '800'), ('FileCost', '', '900'), ('CostFinalize', '', '1000'), ('MigrateFeatureStates', '', '1200'),
+        ('ExecuteAction', '', '1300'))
+    LaunchCondition = @(('Condition', 'Description'),
+        ('NOT WIX_DOWNGRADE_DETECTED', 'A newer version of [ProductName] is already installed.'))
+    # One cabinet, embedded ('#').
+    Media = @(('DiskId', 'LastSequence', 'DiskPrompt', 'Cabinet', 'VolumeLabel', 'Source'),
+        ('1', '2', '', '#cab1.cab', '', ''))
+    Property = @(('Property', 'Value'),
+        ('ALLUSERS', '1'), ('Manufacturer', $Manufacturer), ('ProductCode', $productCode), ('ProductLanguage', '1033'),
+        ('ProductName', 'HkdfGuard for Windows'), ('ProductVersion', $Version),
+        ('SecureCustomProperties', 'WIX_DOWNGRADE_DETECTED;WIX_UPGRADE_DETECTED'), ('UpgradeCode', $upgradeCode))
+    # Root 2 = HKLM. Value's prefix is its type: "#%" = REG_EXPAND_SZ, "#" = REG_DWORD.
+    Registry = @(('Registry', 'Root', 'Key', 'Name', 'Value', 'Component_'),
+        ('regDNo8S9Ruh6.Fctf5dh1JW.P9uUc', '2', 'Software\hkdfguard-native-windows', 'InstallPath', '[HkdfGuardInstallDir]', 'HkdfGuardInstallPathValue'),
+        ('regSEiEzgdAq0zWVeBc4agG0tB_CHU', '2', $eventSourceKey, 'EventMessageFile', '#%[#HkdfGuardDllFile]', 'HkdfGuardEventSource'),
+        ('reg4l.wbCZK.sReoCCthT66B_EHHkM', '2', $eventSourceKey, 'TypesSupported', '#7', 'HkdfGuardEventSource'))
+    Upgrade = @(('UpgradeCode', 'VersionMin', 'VersionMax', 'Language', 'Attributes', 'Remove', 'ActionProperty'),
+        ($upgradeCode, '', $Version, '', '1', '', 'WIX_UPGRADE_DETECTED'),
+        ($upgradeCode, $Version, '', '', '2', '', 'WIX_DOWNGRADE_DETECTED'))
 }
 
-$binaries = (Get-Rows "SELECT ``Name`` FROM ``Binary``" 1) | ForEach-Object { $_[0] }
+Expect-Rows (@($expectedTables.Keys) + '_Validation' | ForEach-Object { , @($_) }) (Get-Rows "SELECT ``Name`` FROM ``_Tables``" 1) `
+    "holds exactly the expected tables (no services, permissions, files removed, self-registration or anything else)"
+foreach ($table in $expectedTables.Keys) {
+    $columns = $expectedTables[$table][0]
+    $rows = @($expectedTables[$table] | Select-Object -Skip 1)
+    # The columns first: one this didn't name would otherwise go unread.
+    $actualColumns = (Get-Rows "SELECT ``Number``, ``Name`` FROM ``_Columns`` WHERE ``Table``='$table'" 2) |
+        Sort-Object { [int]$_[0] } | ForEach-Object { $_[1] }
+    if (-not [string]::Equals((Join-Row $columns), (Join-Row $actualColumns), [StringComparison]::Ordinal)) {
+        Expect $false "$table has the columns $($columns -join ', ') (found: $($actualColumns -join ', '))"
+        continue
+    }
+    if ($table -eq 'Binary') {
+        $actual = @((Get-Rows "SELECT ``Name`` FROM ``Binary``" 1) | ForEach-Object { , @($_[0], '<stream>') })
+    } else {
+        $columnList = '`' + ($columns -join '`, `') + '`'
+        $actual = Get-Rows "SELECT $columnList FROM ``$table``" $columns.Count
+    }
+    Expect-Rows $rows $actual "$table holds exactly the $($rows.Count) expected row(s)"
+}
+
+# Data outside the tables: only the cabinet and the helper DLL (and, on an
+# MSI that is already signed, its signature), and no embedded transform.
+$streams = @((Get-Rows "SELECT ``Name`` FROM ``_Streams``" 1) |
+    Where-Object { $_[0] -notin "$([char]5)DigitalSignature", "$([char]5)MsiDigitalSignatureEx" })
+Expect-Rows (@('cab1.cab'), @("Binary.$caBinary"), @("$([char]5)SummaryInformation")) $streams "embeds only its cabinet and $caBinary"
+Expect ((Get-Rows "SELECT ``Name`` FROM ``_Storages``" 1).Count -eq 0) "embeds no transform or other storage"
+
+# The summary properties Windows Installer acts on: 7 = platform and language,
+# 9 = package code (random per build), 14 = minimum installer version, 15 =
+# source type (2: compressed, long file names, needs elevation).
+$summary = [__ComObject].InvokeMember('SummaryInformation', 'GetProperty', $null, $db, @(0))
+$summaryRow = foreach ($id in 7, 9, 14, 15) { "$([__ComObject].InvokeMember('Property', 'GetProperty', $null, $summary, @($id)))" }
+$platform = if ($WixArch -eq "arm64") { "Arm64;1033" } else { "x64;1033" }
+if ($summaryRow[1] -cmatch $guidPattern) { $summaryRow[1] = '<a GUID>' }
+Expect-Rows (, @($platform, '<a GUID>', '500', '2')) (, $summaryRow) "is a compressed $WixArch package that installs elevated"
+[void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary) # or it could keep the MSI open
+
 $caPath = Join-Path ([IO.Path]::GetTempPath()) "hkdfguard-msi-$([guid]::NewGuid())-$caBinary.dll"
 try {
     Export-MsiStream -MsiPath $MsiPath -Table Binary -Name $caBinary -OutPath $caPath
@@ -424,14 +520,7 @@ try {
 } finally {
     Remove-Item -Force -ErrorAction SilentlyContinue $caPath
 }
-Expect (@($binaries).Count -eq 1 -and $binaries -eq $caBinary -and $caSigned) "embeds only $caBinary, validly signed by the WiX Toolset (.NET Foundation)"
-
-$seq = @{}
-foreach ($row in (Get-Rows "SELECT ``Action``, ``Sequence`` FROM ``InstallExecuteSequence``" 2)) { $seq[$row[0]] = [int]$row[1] }
-Expect ($seq['RemoveExistingProducts'] -gt $seq['InstallInitialize'] -and $seq['RemoveExistingProducts'] -lt $seq['InstallFiles']) "upgrades remove the previous version before installing files"
-
-$tables = (Get-Rows "SELECT ``Name`` FROM ``_Tables``" 1) | ForEach-Object { $_[0] }
-Expect (-not ($tables -contains 'LockPermissions') -and -not ($tables -contains 'MsiLockPermissionsEx')) "sets no custom permissions (install folder keeps the Program Files ACL)"
+Expect $caSigned "$caBinary is validly signed by the WiX Toolset (.NET Foundation)"
 
 # The files the MSI installs are the staged binaries, byte for byte: one
 # cabinet, embedded, holding exactly one file per File row, each named by
