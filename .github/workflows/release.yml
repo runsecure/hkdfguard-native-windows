@@ -386,7 +386,18 @@ jobs:
           $version = $env:VERSION
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           foreach ($dist in "win-x64", "win-arm64") {
-            Compress-Archive -Path "dist\$dist\*" -DestinationPath "release-assets\hkdfguard-native-windows-$tag-$dist.zip" -Force
+            # The two binaries whose signatures were checked above, and
+            # nothing else: any other file here would ship in the zip, and
+            # be attested, without anyone having signed or checked it.
+            $binaries = "dist\$dist\HkdfGuard.dll", "dist\$dist\hkdfguard.exe"
+            foreach ($file in $binaries) {
+              if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "$file is missing" }
+            }
+            $found = @(Get-ChildItem -LiteralPath "dist\$dist" -Recurse -Force)
+            if ($found.Count -ne $binaries.Count) {
+              throw "dist\$dist must hold only HkdfGuard.dll and hkdfguard.exe; found: $($found.FullName -join ', ')"
+            }
+            Compress-Archive -LiteralPath $binaries -DestinationPath "release-assets\hkdfguard-native-windows-$tag-$dist.zip" -Force
             Copy-Item "dist\hkdfguard-native-windows-$version-$dist.msi" release-assets\
           }
           foreach ($file in Get-ChildItem release-assets -File) {
