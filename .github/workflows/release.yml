@@ -116,5 +116,5 @@ jobs:
             $extra += "--prerelease"
             Write-Host "Publishing as a pre-release (0.x version)"
           }
-          gh release create $env:TAG $files --title $env:TAG --generate-notes @extra --repo $env:REPOSITORY
+          gh release create $env:TAG $files --verify-tag --title $env:TAG --generate-notes @extra --repo $env:REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }
