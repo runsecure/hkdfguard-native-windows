@@ -1602,13 +1602,23 @@ indistinguishable from one. The design is
 `docs/specs/dek-delivery-v1.md`, and the Windows specifics are
 `docs/specs/dek-delivery-v1-windows.md`.
 
+**Secrets.** `hkdfguard.exe protect --secret-envelope-*` holds a sealed secret to the same
+conditions, in the same order, and to one more: it was sealed under the secret name given
+(`docs/adr/0008-sealed-secrets.md`, `docs/specs/secret-delivery-v1.md`). Its magic, signing
+label and key-derivation label differ from an envelope's, so nothing made for one format is
+valid for the other. Its replay state is its own. The secret is wrapped under a label holding
+its name, so its payload opens under no other name and never as a DEK.
+
 **Verified** (`tests/test_delivery.cpp`, `tests/test_cli_delivery.ps1`,
 `fuzz_delivery_formats`):
 
 - **Vectors.** Every vector of `dek-delivery-v1-vectors.json` is reproduced byte for
   byte through CNG: key derivation from seeds, encapsulation, `K`, sealing, `M`, `mu`
   and signatures. `attach-signature` rebuilds the vector envelope from its unsigned form
-  and signature. Each invalid vector is refused with its own reason.
+  and signature. Each invalid vector is refused with its own reason. The vectors of
+  `secret-delivery-v1-vectors.json` are opened and refused the same way; Windows makes none.
+- **Time.** One rule for both formats, at each of its three boundaries: not from the
+  future, not past the sender's expiry, not as old as `DeliveryMaxEnvelopeLifetimeSeconds`.
 - **Order.** The order of checks holds with a counting fake KEK. An envelope refused
   at any of steps 1 to 7 makes no `LabeledKey` call. Each refusal writes exactly one
   2012 record with the right severity and leaves the replay state unchanged.
@@ -1619,10 +1629,10 @@ indistinguishable from one. The design is
   `FILE_MALFORMED`.
 - **Step 8 mapping.** The mapping is read-write while in use and no longer mapped
   afterwards (test seam `TestLastMapping`).
-- **Plaintext refusal.** `RequireSignedDelivery` refuses a plaintext DEK before it is
-  read, with event 2013. The policy rules of spec §6 hold, including that a requirement
+- **Plaintext refusal.** `RequireSignedDelivery` refuses a plaintext DEK, and
+  `DeliveryRequireSignedSecrets` a plaintext secret, before it is read, with event 2013. The policy rules of spec §6 hold, including that a requirement
   without pins is invalid.
-- **Exports.** `HkdfGuard.dll` exports nothing new. The delivery sources are linked into
+- **Exports.** `HkdfGuard.dll` exports no delivery function. The delivery sources are linked into
   `hkdfguard.exe` and the tests only.
 - **File replacement.** Delivery files are replaced by renaming through the file's own
   handle relative to its folder handle (`NtSetInformationFile`, `RootDirectory`). A
@@ -1642,10 +1652,11 @@ indistinguishable from one. The design is
 
 **Residual risk.**
 
-- **`RequireSignedDelivery` binds the CLI only** (R6). An account allowed to call
-  `hkdfguard_wrap_dek` can still wrap a DEK of its choosing.
+- **`RequireSignedDelivery` and `DeliveryRequireSignedSecrets` bind the CLI only** (R6). An
+  account allowed to call `hkdfguard_wrap_dek` or `hkdfguard_wrap_secret` can still wrap a
+  DEK or secret of its choosing.
 - **A deployer can delete a service's replay state** (it must be able to write it).
-  Replay is then bounded by the envelope lifetime (`DeliveryMaxEnvelopeLifetimeSeconds`),
+  Replay is then bounded by the envelope's age (`DeliveryMaxEnvelopeLifetimeSeconds`),
   the pinned signature and the binding to this host's delivery key.
 - **A signer key must have no other use.** A KMS signing `mu` signs blind.
 - **The delivery folder must persist.** Losing it loses the delivery keys, and the
@@ -1699,7 +1710,7 @@ current KEK without it leaving protected memory and without changing its age. Th
 - **A re-wrap across key stores is visible** (spec 17.7, Linux F7).
   - Event 1016 names `old_provider` and is a warning when it differs from `provider`.
   - Under `PreferTpm`, the first Software KSP payload a process opens for a service that
-    also has a TPM KEK writes event 1017, once. Each service is probed at most once per
+    also has a TPM KEK writes event 1018, once. Each service is probed at most once per
     process, after the unwrap's transient secrets are wiped.
   - No policy blocks such payloads: `PreferTpm` hosts keep working while they migrate.
   - Tests: `test_aead_sessions` (lower provider, with a TPM) and `test_cli.ps1` 13c and

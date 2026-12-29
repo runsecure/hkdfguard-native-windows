@@ -1,7 +1,8 @@
 # Specification: signed, ML-KEM-encrypted DEK delivery, version 1 (Windows)
 
 **Status:** Implemented in hkdfguard-native-windows 0.9.4
-**Companion to:** [dek-delivery-v1.md](dek-delivery-v1.md) (the Linux specification, whose
+**Companion to:** [dek-delivery-v1.md](dek-delivery-v1.md) and, for §10,
+[secret-delivery-v1.md](secret-delivery-v1.md) (the Linux specification, whose
 §4 envelope format, §5.2 and §5.3 file formats, §7.1 check order, §10 reason codes and
 §11 audit IDs this library reproduces exactly), and
 [ADR-0004](../adr/0004-signed-ml-kem-dek-delivery.md).
@@ -49,9 +50,10 @@ Linux's `[delivery]` table becomes values under `HKLM\Software\Policies\HkdfGuar
 | Value | Type | Meaning | Default |
 |---|---|---|---|
 | `DeliveryKeyDir` | `REG_SZ` | the delivery directory: an absolute drive-letter path, no trailing separator, no `.` or `..` | `%ProgramFiles%\HkdfGuard\Delivery` |
-| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | T: the longest `expires_at − created_at` accepted, 60 to 86400 | 3600 |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | T: the greatest age accepted, counted from `created_at`, 60 to 86400 | 3600 |
 | `DeliveryClockSkewSeconds` | `REG_DWORD` | S: the clock skew tolerated, 0 to 3600 | 300 |
 | `RequireSignedDelivery` | `REG_DWORD` 0 or 1, or `REG_MULTI_SZ` of service names | refuse plaintext `wrap` for every service (1) or for the services listed | none |
+| `DeliveryRequireSignedSecrets` | as `RequireSignedDelivery` | refuse a plaintext `protect` for those services (§10) | none |
 | `PinnedSigners\<service>` | `REG_MULTI_SZ` | 1 to 16 signer fingerprints (64 hex characters) | none |
 
 - The policy is read once per command, fresh each time, by `hkdfguard.exe` only. No C
@@ -267,5 +269,32 @@ under the source `hkdfguard-native-windows`, with the usual caller fields. Their
 | `cli_delivery` (`tests/test_cli_delivery.ps1`) | usage errors, the pipeline commands against the vectors (reproducing the vector envelope with `attach-signature`), output ACLs, and wrap refusals; `setup-delivery-dirs` refusing an argument; elevated, `setup-delivery-dirs` end to end (a junction `state` refused, its target untouched) and the whole host flow with a scratch `DeliveryKeyDir` |
 | `fuzz_delivery_formats` | the envelope, unsigned-envelope, `.dk`, state and signer-key parsers (with `HKDFGUARD_BUILD_FUZZERS=ON`) |
 
-The test seams are compiled in only with `HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE`, which
+The rows cover sealed secrets (§10) too. The test seams are compiled in only with `HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE`, which
 `hkdfguard.exe` and `HkdfGuard.dll` never define.
+
+## 10. Sealed secrets
+
+[secret-delivery-v1.md](secret-delivery-v1.md) applies with the Windows forms above. Below,
+"secret spec" means that document.
+
+- **Receiving only.** Windows opens a sealed secret (`protect --secret-envelope-stdin` or
+  `--secret-envelope-file`) and never makes one: it has no `seal-secret`, and
+  `attach-signature` takes DEK envelopes only.
+- **Policy.** `DeliveryRequireSignedSecrets` is the secret spec's `require_signed_secrets`
+  (§6.2). It takes the forms of `RequireSignedDelivery` and follows its rules (§3),
+  including that every service it covers has pinned signers.
+- **Reading.** A sealed-secret file is read under an envelope file's rules (§6), up to 9,339
+  bytes. A plaintext `--secret-file` is read under `--dek-file`'s.
+- **Payload.** A wrapped secret has a wrapped DEK's fields, with the 258-byte block's
+  ciphertext in place of the DEK's 32 bytes: always 366 bytes
+  (`HKDFGUARD_SECRET_WRAPPED_MAX_LEN`). It is made and opened under payload versions 1 and 2.
+  In both, the label `hkdfguard-secret-v1/<name>` replaces `hkdfguard-wrap-v1`.
+- **Files.** The lengths alone tell the two kinds of key file apart: a DEK's file is
+  `FILE_TOO_SHORT` to `hkdfguard_open_secret_file`, and a secret's is `FILE_TOO_LONG` to
+  `hkdfguard_open_file`.
+- **Replay state.** `state\<service>@<secret name>.state`, one per secret. `retire` lists
+  `state\` through its own handle and removes the files of exactly that service.
+- **Memory.** The block is decrypted, checked and wrapped where it lies, in the mapping that
+  holds the seed and K (§4).
+- **Events.** 1017 for a secret wrapped from a sealed secret; 2012 and 2013 name the secret as
+  `secret=`. The Windows-only lower-provider warning, 1017 before, is now 1018.

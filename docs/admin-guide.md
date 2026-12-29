@@ -501,7 +501,7 @@ DEK are unaffected, and the DEK keeps its age: the new file carries the original
 
 **Moving to the TPM.** Under `PreferTpm`, a host that has a TPM KEK for a service still
 accepts that service's key files wrapped under its older software KEK, so applications keep
-working during the move. The first such file a process opens writes event **1017** (a
+working during the move. The first such file a process opens writes event **1018** (a
 warning, once per process). To finish the move:
 
 1. Re-wrap each remaining key file.
@@ -625,23 +625,44 @@ blind, so keep that key for this one purpose.
 service's envelopes in the order they were sealed: an envelope that is already used, or
 older than one already used, is refused as replayed.
 
+### Receiving a sealed secret (as a deployer)
+
+A password, such as a certificate's, can be delivered the same way, in a file sealed for one
+service, one secret name and this host. It uses the service's delivery key and pinned
+signers, so there is nothing more to set up. The file is made on Linux, by
+`hkdfguard-pipeline seal-secret`; Windows only receives it.
+
+```powershell
+& $exe protect -sn myapp -sid ssl.certificate --secret-envelope-file ssl.certificate.sealed `
+    -kf C:\HkdfGuardKeys\myapp\ssl.certificate.key --group App_1234
+```
+
+`protect` runs the checks `wrap` runs, writes a key file under `wrap`'s rules, and writes
+event 1017. The application reads the file with `hkdfguard_open_secret_file` and
+`hkdfguard_unwrap_secret`, giving the same secret name. Different secrets, and the DEK, can
+arrive in any order; two versions of one secret must arrive in the order they were sealed.
+
+`protect --secret-stdin` or `--secret-file` wraps a plaintext secret instead, unless
+`DeliveryRequireSignedSecrets` covers the service.
+
 ### Delivery settings
 
 | Value | Type | Default | Meaning |
 |---|---|---|---|
 | `DeliveryKeyDir` | `REG_SZ` | `%ProgramFiles%\HkdfGuard\Delivery` | Where delivery keys and replay state are kept. Prepare another folder as the installer prepares the default (below). |
-| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | 3600 | 60 to 86400. Envelopes valid for longer are refused. |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | 3600 | 60 to 86400. The age, counted from when it was sealed, from which an envelope or a sealed secret is refused, whatever its own expiry. |
 | `DeliveryClockSkewSeconds` | `REG_DWORD` | 300 | 0 to 3600. Clock difference tolerated between pipeline and host. |
 | `RequireSignedDelivery` | `REG_DWORD` or `REG_MULTI_SZ` | none | `1`: refuse plaintext `wrap` for every service. A list of service names: for those services only. Every service it covers must have pinned signers. |
+| `DeliveryRequireSignedSecrets` | `REG_DWORD` or `REG_MULTI_SZ` | none | The same, for `protect` and plaintext secrets. |
 | `PinnedSigners\<service>` | `REG_MULTI_SZ` | none | 1 to 16 signer fingerprints accepted for the service. |
 
-- Any invalid value makes **every** `wrap` and delivery-key command fail with
+- Any invalid value makes **every** `wrap`, `protect` and delivery-key command fail with
   `POLICY_INVALID` (event 2004), plaintext included, until it is fixed. The message
   names the value.
-- `RequireSignedDelivery` is a deployment control, not a security boundary.
-  `hkdfguard.exe` enforces it; an application calling `hkdfguard_wrap_dek` is not
-  bound by it.
-- Upgrade HkdfGuard before setting it: older versions ignore it.
+- `RequireSignedDelivery` and `DeliveryRequireSignedSecrets` are deployment controls, not
+  security boundaries. `hkdfguard.exe` enforces them; an application calling
+  `hkdfguard_wrap_dek` or `hkdfguard_wrap_secret` is not bound by them.
+- Upgrade HkdfGuard before setting either: older versions ignore them.
 
 ### The delivery folder
 
@@ -652,6 +673,7 @@ Delivery\<service>.dk-prev  the previous key, after a rotation
 Delivery\state\             SYSTEM, Administrators: full; HkdfGuardDeployers: add files,
                             and modify the files they add
 Delivery\state\<service>.state, .lock   replay state and lock
+Delivery\state\<service>@<secret>.state  replay state of one secret
 Delivery\state\.sentinel   keeps state from ever being empty; only an administrator
                             can delete it, and setup-delivery-dirs puts it back
 ```
@@ -1097,10 +1119,11 @@ User field is the calling account.
 | 1013 | Information | A service's delivery key was created. |
 | 1014 | Warning | A delivery key was rotated or retired. |
 | 1015 | Information | A DEK was wrapped from a signed envelope: names the envelope, signer and delivery key. Written instead of 1002. |
-| 2012 | Error or Warning | `wrap` refused an envelope; `reason` says why. Error (investigate) for an unpinned signer, a bad signature, a replay or a failed decryption; warning for expiry, wrong service and the like. |
-| 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK. |
+| 1017 | Information | A secret was wrapped from a sealed secret: names the secret, the sealed secret, its signer and the delivery key. Written instead of 1002. |
+| 2012 | Error or Warning | `wrap` refused an envelope, or `protect` a sealed secret; `reason` says why. Error (investigate) for an unpinned signer, a bad signature, a replay or a failed decryption; warning for expiry, wrong service and the like. |
+| 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK, or `DeliveryRequireSignedSecrets` a plaintext secret. |
 | 1016 | Information or Warning | A DEK was re-wrapped under the service's current KEK (`hkdfguard.exe rewrap` or `hkdfguard_rewrap_dek`): old and new payload SHA-256 and KEK fingerprints, old and new key store, `dek_created_at`, and the key file when the CLI did it. A warning when the key store changed: check that the file was one meant to move. The CLI writes it only once the key file holds the new payload. |
-| 1017 | Warning | Under `PreferTpm`, a payload wrapped under the software key store was used for a service that also has a TPM KEK. Re-wrap the remaining key files, then retire the software KEK. Once per process. |
+| 1018 | Warning | Under `PreferTpm`, a payload wrapped under the software key store was used for a service that also has a TPM KEK. Re-wrap the remaining key files, then retire the software KEK. Once per process. |
 | 2014 | Warning | A DEK was refused or its session ended by a [payload age limit](#payload-age-limits): `limit=encrypt` or `limit=max`, `dek_created_at`, the key file or `payload_sha256`, and `future=true` for a payload dated ahead. Once per payload and limit per process. |
 
 Wrap and unwrap events include a SHA-256 of the wrapped payload, so each unwrap can be
@@ -1190,11 +1213,12 @@ was attempted) and `1` for an operational failure. On failure it prints an `erro
 | `DELIVERY_UNSUPPORTED` | This Windows has no CNG ML-KEM / ML-DSA, or `ClassicalMode` is `1`. | Use Windows 11 24H2 or Server 2025 with current updates, or keep plaintext `wrap`. |
 | `DELIVERY_KEY_NOT_FOUND` | The service has no delivery key on this machine. | Run `delivery-key create` elevated and give the pipeline the new key. |
 | `ENVELOPE_WRONG_SERVICE` / `ENVELOPE_WRONG_DELIVERY_KEY` | The envelope was sealed for another service, or to another machine's (or a retired) delivery key. | Seal again with this service and this machine's current `.ek` file. |
+| `ENVELOPE_WRONG_SECRET` | The secret was sealed under a name other than `--secret-name`. | Give the name it was sealed under, or seal again. |
 | `ENVELOPE_SIGNER_UNTRUSTED` | The signer isn't in `PinnedSigners\<service>`. | Pin it (`delivery-signer fingerprint ... -sn`) if it should be trusted; otherwise investigate (event 2012). |
 | `ENVELOPE_SIGNATURE_INVALID` / `ENVELOPE_AUTH_FAILED` | The envelope was altered, or signed or sealed wrongly. | Investigate (event 2012), then seal again. |
-| `ENVELOPE_EXPIRED` | Expired, not yet valid, or a lifetime over `DeliveryMaxEnvelopeLifetimeSeconds`; or the clocks differ by more than `DeliveryClockSkewSeconds`. | Check both clocks, then seal again with a shorter `--expires-in`. |
+| `ENVELOPE_EXPIRED` | Past the sender's `--expires-in`, or `DeliveryMaxEnvelopeLifetimeSeconds` old or older; or made more than `DeliveryClockSkewSeconds` ahead of this host's clock. The message says which. | Check both clocks, then seal again and deliver it sooner. |
 | `ENVELOPE_REPLAYED` | This envelope, or a newer one for the service, was already used. | Seal a new envelope. Deliver envelopes in the order they were sealed. If the message says envelopes are accepted again once the clock reaches a time, the newer envelope was sealed by a clock running ahead of this host's: retry after that time, at most `DeliveryClockSkewSeconds` away. |
-| `SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so plaintext `--dek-stdin`/`--dek-file` is refused. | Use `--dek-envelope-file` or `--dek-envelope-stdin`. |
+| `SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so plaintext `--dek-stdin`/`--dek-file` is refused; or `DeliveryRequireSignedSecrets` does, so `--secret-stdin`/`--secret-file` is. | Use `--dek-envelope-file` or `--dek-envelope-stdin`; for a secret, `--secret-envelope-file` or `--secret-envelope-stdin`. |
 | `is a junction, symbolic link or other reparse point` from `setup-delivery-dirs`, or an install, upgrade or repair that fails at the delivery folders (in the `/l*v` log) | The delivery directory or its `state` folder was replaced by a link, which a deployer could do under earlier versions. Nothing was changed through it. | Treat it as a possible attack, and clean up as in [Upgrade](#upgrade): `fsutil reparsepoint query` to see the target, `rmdir` (without `/s`) to remove the link, then run it again. |
 | `.sentinel is present but is not the file setup makes` | Someone other than SYSTEM or an administrator created, or changed, `state\.sentinel`. Nothing was changed. | Look at it, delete it as an administrator, and run `setup-delivery-dirs` (or repair) again. |
 | `not the payload version this host uses` | The key file was wrapped while `ClassicalMode` had the other value. | Set `ClassicalMode` back to what it was when the file was wrapped, or provision this version's KEK and wrap the DEK again. |

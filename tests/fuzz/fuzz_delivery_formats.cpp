@@ -205,6 +205,7 @@ namespace {
         if (IsStateFileOf(service, file)) {
             for (size_t cut = 0; cut <= file.size(); ++cut) {
                 const std::string_view other = std::string_view(file).substr(0, cut);
+                if (other.find('@') != std::string_view::npos) break; // no service's name
                 FUZZ_REQUIRE(other == service || !IsStateFileOf(other, file), "a state file is one service's");
             }
         }
