@@ -1,7 +1,7 @@
 # ADR-0008: Seal each secret on its own, and expire deliveries at the earlier of two limits
 
 **Status:** Proposed (revision 2), implemented on Linux and Windows after 0.9.5, unreleased
-**On Windows:** the receiving half only. Windows opens and wraps sealed secrets; sealing them (decision 2) stays with the Linux pipeline package. ADR-0006 and ADR-0007, cited below, are in hkdfguard-native-linux. See [dek-delivery-v1-windows](../specs/dek-delivery-v1-windows.md) section 10.
+**On Windows:** the receiving half only. Windows opens and wraps sealed secrets; sealing them (decision 2) stays with the Linux pipeline package. ADR-0006, cited below, is in hkdfguard-native-linux. See [dek-delivery-v1-windows](../specs/dek-delivery-v1-windows.md) section 10.
 **Date:** 2026-12-23, revised 2026-12-24 (each secret is sealed on its own; the earlier draft
 put the DEK and its secrets in one bundle)
 **Deciders:** HKDFGuard maintainers

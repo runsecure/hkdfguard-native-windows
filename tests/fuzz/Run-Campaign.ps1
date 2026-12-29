@@ -124,6 +124,9 @@ if (Test-Path -LiteralPath $abiSeeds) {
 } elseif (Test-Path -LiteralPath $checkedInSeeds) {
     $folders += $checkedInSeeds
 }
+# A sealed secret is up to 9338 bytes, after the byte that picks the parser
+# (as in tests/CMakeLists.txt): any shorter and no whole one is ever run.
+if ($Target -eq "fuzz_delivery_formats") { $maxLen = 9400 }
 $options = $FuzzerOptions + @("-max_total_time=$Seconds", "-timeout=60", "-max_len=$maxLen", "-print_final_stats=1",
     "-artifact_prefix=$($artifacts.Replace('\', '/'))/")
 $arguments = ($options + $folders | ForEach-Object { "`"$_`"" }) -join " "

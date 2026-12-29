@@ -100,7 +100,7 @@ to persist under production for any account but a deployer or an elevated
 administrator, and `status` shows the model.
 
 The library exposes a small, stable C ABI (`include/hkdfguard.h`) with twenty functions:
-the eleven below; `hkdfguard_encrypt` and `hkdfguard_decrypt` (see "Encrypt and
+the fourteen below; `hkdfguard_encrypt` and `hkdfguard_decrypt` (see "Encrypt and
 decrypt"); `hkdfguard_encrypt_wrapped`, `hkdfguard_decrypt_wrapped` and
 `hkdfguard_wrapped_key_release` (see "Wrapped DEKs held by the application"); and
 `hkdfguard_rewrap_dek` (see "Re-wrapping a DEK").
