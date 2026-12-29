@@ -1,6 +1,7 @@
 // Checks on the CLI's own code that running hkdfguard.exe can't reach: a key
-// file held by an oplock that is never given up (review finding W-2), and a
-// TPM that is turned off (R-13). The CLI's source is compiled into this test,
+// file held by an oplock that is never given up (review finding W-2), a key
+// folder's lock file that others can open (W-3), and a TPM that is turned off
+// (R-13). The CLI's source is compiled into this test,
 // so what runs is its code and not a copy. Only the section that needs a
 // software KEK needs elevation; no retirement is carried out.
 
@@ -120,6 +121,22 @@ namespace {
         return count;
     }
 
+    // Gives `path` the access list in `sddl`, inheriting nothing.
+    bool SetDacl(const std::wstring &path, const std::wstring &sddl) {
+        PSECURITY_DESCRIPTOR sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+            return false;
+        }
+        HANDLE h = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0,
+                               nullptr);
+        const bool ok = h != INVALID_HANDLE_VALUE &&
+                        SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        LocalFree(sd);
+        return ok;
+    }
+
     void OplockChecks() {
         std::printf("1. A key file held by an oplock\n");
         wchar_t temp[MAX_PATH + 1] = {};
@@ -182,6 +199,20 @@ namespace {
             const std::optional<std::string> free = ErrorOf([&] { ReplaceWrappedKeyFile(path, after, security); });
             Check(!free && FirstByte(wide) == "B",
                   "once the holder lets go, the file is replaced" + (free ? " (" + *free + ")" : std::string()));
+
+            // W-3: an account that can open the lock file can hold it, and so
+            // stop every replacement.
+            const std::wstring lock = dir + L"\\.hkdfguard.lock";
+            const std::wstring writers = KeyFolderLockSddl();
+            Check(SetDacl(lock, writers + L"(A;;FR;;;BU)"), "test setup: let every user read the lock file");
+            const std::optional<std::string> open = ErrorOf([&] { ReplaceWrappedKeyFile(path, before, security); });
+            Check(Contains(open, "can be opened by") && FirstByte(wide) == "B" && StagedFiles(dir) == 0,
+                  "a lock file every user can open is refused, and nothing is changed (" +
+                      open.value_or("it succeeded") + ")");
+            Check(SetDacl(lock, writers), "test setup: close the lock file again");
+            const std::optional<std::string> closed = ErrorOf([&] { ReplaceWrappedKeyFile(path, before, security); });
+            Check(!closed && FirstByte(wide) == "A",
+                  "a lock file only its writers can open is used" + (closed ? " (" + *closed + ")" : std::string()));
         }
         hkdfguard::SetTestKeyFileRootsOverride(std::nullopt);
         DeleteFileW(wide.c_str());
@@ -199,6 +230,9 @@ namespace {
     void TpmTurnedOffChecks() {
         std::printf("2. A TPM that is turned off\n");
         const std::string service = "hkdfguardwin.test.cliunit";
+        // Whatever this machine has: on one without a TPM, as CI's are, these
+        // statuses would mean that it is absent, not turned off.
+        hkdfguard::g_test_tpm_device_present = true;
         struct Case {
             const char *name;
             SECURITY_STATUS status;
@@ -206,10 +240,6 @@ namespace {
         for (const Case &c : {Case{"TBS_E_SERVICE_DISABLED", TBS_E_SERVICE_DISABLED},
                               Case{"TPM_E_DISABLED", TPM_E_DISABLED}, Case{"TPM_E_DEACTIVATED", TPM_E_DEACTIVATED}}) {
             SetTpmOpenStatus(c.status);
-            if (hkdfguard::MeansNoTpmDevice(c.status)) {
-                std::printf("  skip  %s: this machine has no TPM device, so its TPM is simply absent\n", c.name);
-                continue;
-            }
             const std::string name = c.name;
             std::optional<std::string> v1;
             std::optional<std::string> v2;
@@ -238,17 +268,21 @@ namespace {
 
         // Not a lasting state: a KEK may be there in a moment.
         SetTpmOpenStatus(NTE_DEVICE_NOT_READY);
-        if (!hkdfguard::MeansNoTpmDevice(NTE_DEVICE_NOT_READY)) {
-            std::optional<std::string> off;
-            Check(ErrorOf([&] { FindKeks(service, std::nullopt, &off); }) &&
-                      ErrorOf([&] { FindV2Keks(service, std::nullopt, &off); }) && !off,
-                  "NTE_DEVICE_NOT_READY: both searches still fail");
-        }
+        std::optional<std::string> off;
+        Check(ErrorOf([&] { FindKeks(service, std::nullopt, &off); }) &&
+                  ErrorOf([&] { FindV2Keks(service, std::nullopt, &off); }) && !off,
+              "NTE_DEVICE_NOT_READY: both searches still fail");
+        // The same status where there is no TPM device: nothing to find there.
+        hkdfguard::g_test_tpm_device_present = false;
+        Check(!ErrorOf([&] { FindKeks(service, std::nullopt, &off); }) &&
+                  !ErrorOf([&] { FindV2Keks(service, std::nullopt, &off); }) && !off,
+              "NTE_DEVICE_NOT_READY with no TPM device: both searches go on, with nothing to say");
+        hkdfguard::g_test_tpm_device_present = true;
 
         SetTpmOpenStatus(TBS_E_SERVICE_DISABLED);
         if (!IsElevated()) {
             std::printf("  skip  retiring a software KEK: needs elevation\n");
-        } else if (!hkdfguard::MeansNoTpmDevice(TBS_E_SERVICE_DISABLED)) {
+        } else {
             const std::wstring wide = Utf8ToWide(service);
             hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::SoftwareOnly);
             const std::optional<std::string> created = ErrorOf([&] { hkdfguard::CreateV2Kek(wide); });
@@ -267,6 +301,7 @@ namespace {
             hkdfguard::SetTestPolicyOverride(std::nullopt);
         }
         SetTpmOpenStatus(0);
+        hkdfguard::g_test_tpm_device_present = std::nullopt;
     }
 } // namespace
 
