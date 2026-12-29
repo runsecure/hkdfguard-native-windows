@@ -2,10 +2,12 @@
 
 #include "handle_traits.h" // NCRYPT_KEY_HANDLE etc. (via bcrypt.h/ncrypt.h) and Scoped* RAII types
 #include "secure_buffer.h" // SecureBuffer<N>
+#include "sp800_108.h"     // kWrapLabel
 #include "wire_format.h"   // kSaltLen, kPublicPointLen, kFingerprintLen
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hkdfguard {
@@ -24,6 +26,11 @@ namespace hkdfguard {
     //   info = "hkdfguard-wrap-v1:" || u16le(len(service)) || service
     //          || authenticated
     //   wrapping key = HKDF-SHA512(salt, Z big-endian, info), first 32 bytes
+    //
+    // The info begins with `label` and a ':'. A wrapped secret's label is
+    // version 2's, "hkdfguard-secret-v1/<name>" (sp800_108.h's
+    // SecretWrapLabel), so in version 1 too a secret's key is never a DEK's
+    // or another secret's.
     //
     // `authenticated` is the payload's header || KEK fingerprint
     // (BuildWrappedDekAuthenticated in wire_format.h) - every non-ciphertext
@@ -55,14 +62,16 @@ namespace hkdfguard {
         const std::string &service,
         const std::vector<uint8_t> &authenticated,
         Staging &staging,
-        std::span<uint8_t, 32> wrapping_key_out);
+        std::span<uint8_t, 32> wrapping_key_out,
+        std::string_view label = kWrapLabel);
 
     void DeriveWrappingKey(
         NCRYPT_PROV_HANDLE provider,
         NCRYPT_KEY_HANDLE kek_key,
         const std::string &service,
         const std::vector<uint8_t> &authenticated,
-        SecureBuffer<32> &wrapping_key_out);
+        SecureBuffer<32> &wrapping_key_out,
+        std::string_view label = kWrapLabel);
 
     // Whether `pub` (raw X||Y, 64 bytes) is a genuine point on P-256, judged
     // by importing it through the Microsoft software provider

@@ -81,6 +81,32 @@ namespace hkdfguard {
         return name;
     }
 
+    bool IsValidSecretName(std::string_view name) noexcept {
+        if (name.empty() || name.size() > kMaxSecretNameLen) {
+            return false;
+        }
+        for (const char c : name) {
+            const bool valid = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            if (!valid) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::string_view RequireSecretName(const char *secret_name) {
+        if (secret_name == nullptr) {
+            throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT, "secret_name is null");
+        }
+        // Bounded, as NormalizeServiceInto's read is.
+        const std::string_view name(secret_name, strnlen(secret_name, kMaxSecretNameLen + 1));
+        if (!IsValidSecretName(name)) {
+            throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT,
+                                 "secret_name must be 1 to 64 characters, each a-z, 0-9, '.', '_' or '-'");
+        }
+        return name;
+    }
+
     // Converts an already-NormalizeService()-validated ASCII string into the
     // wide string used as part of the persisted KEK's name. Every byte in
     // `normalized` is ASCII alphanumeric or '.', so this conversion cannot

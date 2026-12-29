@@ -25,6 +25,20 @@ namespace hkdfguard {
     // and returned as a view of it. Same checks, same exception.
     std::string_view NormalizeServiceInto(const char *service, std::span<char, kMaxServiceLen> buffer);
 
+    // The longest secret name, in bytes (HKDFGUARD_SECRET_NAME_MAX_LEN).
+    constexpr size_t kMaxSecretNameLen = 64;
+
+    // Whether `name` is a valid name for a wrapped secret: 1 to 64 bytes,
+    // each an ASCII lower-case letter, digit, '.', '_' or '-'. Not
+    // normalized: a name with a capital letter is refused, never folded.
+    bool IsValidSecretName(std::string_view name) noexcept;
+
+    // `secret_name` as a C function's caller passed it, checked: a view of
+    // it. Throws HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT) if it is null
+    // or IsValidSecretName refuses it. Reads at most kMaxSecretNameLen + 1
+    // bytes.
+    std::string_view RequireSecretName(const char *secret_name);
+
     // The wide form of an already-normalized name, as NCrypt key names use.
     std::wstring ServiceToWide(const std::string &normalized);
 } // namespace hkdfguard

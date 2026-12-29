@@ -107,6 +107,12 @@ Language=English
 .
 
 MessageId=1017
+SymbolicName=HKDFGUARD_EVT_SECRET_WRAPPED_FROM_SEALED
+Language=English
+%1
+.
+
+MessageId=1018
 SymbolicName=HKDFGUARD_EVT_LOWER_PROVIDER_PAYLOAD
 Language=English
 %1

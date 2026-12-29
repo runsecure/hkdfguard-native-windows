@@ -302,8 +302,8 @@ namespace hkdfguard {
 
         // A version 2 TPM KEK: NCryptSignHash with the PCP's HMAC key is
         // HMAC-SHA-256 of its input, computed in the TPM. The input is at
-        // most 196 bytes (a 128-byte service name), well under the 1,024 the
-        // PCP accepts.
+        // most 271 bytes (a secret's: a 64-byte secret name in the label and a
+        // 128-byte service name), well under the 1,024 the PCP accepts.
         class TpmV2Kek : public V2Kek {
         public:
             explicit TpmV2Kek(const std::wstring &service) : V2Kek(kProviderTypeTpm, kCurrentKeyId) {

@@ -7,11 +7,17 @@
 //
 //   DeliveryKeyDir                     REG_SZ     the delivery directory;
 //                                                 default %ProgramFiles%\HkdfGuard\Delivery
-//   DeliveryMaxEnvelopeLifetimeSeconds REG_DWORD  60..86400, default 3600 (T)
+//   DeliveryMaxEnvelopeLifetimeSeconds REG_DWORD  60..86400, default 3600 (T):
+//                                                 the age from which an envelope or
+//                                                 a sealed secret is refused,
+//                                                 whatever its own expiry
 //   DeliveryClockSkewSeconds           REG_DWORD  0..3600, default 300 (S)
 //   RequireSignedDelivery              REG_DWORD 0 or 1 (1: every service),
 //                                      or REG_MULTI_SZ of service names;
 //                                      default: none
+//   DeliveryRequireSignedSecrets       the same two forms, for `protect`:
+//                                      services that take no plaintext
+//                                      secret; default: none
 //   PinnedSigners\<service>            REG_MULTI_SZ, 1 to 16 signer
 //                                      fingerprints (64 hex characters)
 //
@@ -23,7 +29,7 @@
 // Every rule of spec section 6 makes the whole delivery policy invalid
 // (HKDFGUARD_ERR_POLICY_INVALID, event 2004) with a message naming the
 // value and the service; on Windows that fails every delivery-key command
-// and every `wrap`, plaintext included, until it is fixed. Values the
+// and every `wrap` and `protect`, plaintext included, until it is fixed. Values the
 // rules do not cover (KeyStoragePolicy, Session*) keep their own handling.
 
 #include "delivery_format.h" // kFingerprintLen
@@ -48,10 +54,14 @@ namespace hkdfguard::delivery {
     // The validated policy.
     struct DeliveryPolicy {
         std::wstring key_dir; // absolute, on a local drive
+        // The age limit (delivery_format.h's TimeProblem), not a limit on the
+        // lifetime an envelope claims.
         uint32_t max_envelope_lifetime_seconds = kDefaultMaxEnvelopeLifetimeSeconds;
         uint32_t clock_skew_seconds = kDefaultClockSkewSeconds;
         bool require_all = false;                  // RequireSignedDelivery = 1
         std::vector<std::string> require_services; // the REG_MULTI_SZ form, normalized
+        bool require_all_secrets = false;                 // DeliveryRequireSignedSecrets = 1
+        std::vector<std::string> require_secret_services; // its REG_MULTI_SZ form, normalized
         std::map<std::string, std::vector<Fingerprint>> pinned_signers; // by normalized service
 
         DeliveryPolicy() = default;
@@ -65,6 +75,8 @@ namespace hkdfguard::delivery {
 
         // Whether `service` (normalized) may not be given a plaintext DEK.
         [[nodiscard]] bool RequiresSignedDelivery(const std::string &service) const;
+        // Whether `service` (normalized) may not be given a plaintext secret.
+        [[nodiscard]] bool RequiresSignedSecrets(const std::string &service) const;
         // The signers pinned for `service` (normalized); empty if none.
         [[nodiscard]] const std::vector<Fingerprint> &PinnedSigners(const std::string &service) const;
     };
@@ -87,6 +99,7 @@ namespace hkdfguard::delivery {
         std::optional<RegistryValue> max_envelope_lifetime_seconds;
         std::optional<RegistryValue> clock_skew_seconds;
         std::optional<RegistryValue> require_signed_delivery;
+        std::optional<RegistryValue> require_signed_secrets;
         bool pinned_signers_unreadable = false; // the PinnedSigners subkey exists but could not be read
         std::vector<std::pair<std::wstring, RegistryValue>> pinned_signers; // value name, value
     };

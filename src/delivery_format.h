@@ -3,7 +3,10 @@
 // Envelope delivery's formats (docs/specs/dek-delivery-v1.md): the
 // delivery envelope, version 1, suite 1 (section 4), and the two files a
 // host keeps per service, the delivery key file (section 5.2) and the
-// replay state file (section 5.3), with the replay rule itself.
+// replay state file (section 5.3), with the replay rule and the time rule
+// themselves. And the sealed secret (docs/specs/secret-delivery-v1.md
+// section 4), which carries a named secret as an envelope carries a DEK:
+// every field after its names is laid out alike, so one view reads both.
 //
 // Pure: no file, policy, clock, key or provider - the fuzz targets
 // fuzz_delivery_envelope and fuzz_delivery_files feed these parsers
@@ -11,8 +14,10 @@
 // and until its signature has been verified (section 7.1 step 5) all of it
 // is untrusted.
 //
-// The envelope is the shared contract: byte for byte the Linux library's
-// (src/delivery/format.rs), pinned by docs/specs/dek-delivery-v1-vectors.json.
+// The envelope and the sealed secret are the shared contract: byte for byte
+// the Linux library's (src/delivery/format.rs, sealed_secret.rs), pinned by
+// docs/specs/dek-delivery-v1-vectors.json and
+// docs/specs/secret-delivery-v1-vectors.json.
 // The two host files have the Linux layouts; only what the delivery key
 // file's wrapped seed holds is Windows' own (see kWrappedSeedLen).
 
@@ -69,13 +74,58 @@ namespace hkdfguard::delivery {
     // The SP 800-108 label of K, the key that encrypts the DEK (section 4.2).
     inline constexpr std::string_view kEnvelopeKdfLabel = "hkdfguard-delivery-v1";
 
-    // A parsed envelope, signed or not: a view of the bytes it was parsed
-    // from, which passed every rule of section 4.4. Every accessor returns
-    // a view into those bytes; they must outlive the Envelope.
+    // ---- The sealed secret (secret-delivery-v1.md section 4) -------------
+
+    inline constexpr std::array<uint8_t, 4> kSealedSecretMagic = {'H', 'K', 'S', 'E'};
+    // Its version and suite are the envelope's: 1 and 1.
+    inline constexpr size_t kMaxSecretNameLen = 64;
+    inline constexpr size_t kSecretMaxLen = 256;
+    // What is encrypted: u16 length, the secret, zeros to 256 bytes. So a
+    // sealed secret's length says nothing of the secret's.
+    inline constexpr size_t kSecretBlockLen = 2 + kSecretMaxLen;
+    inline constexpr size_t kEncryptedSecretLen = kSecretBlockLen + kGcmTagLen;
+    // An unsigned sealed secret apart from its two names (`name_len` included).
+    inline constexpr size_t kSecretUnsignedFixedLen = kUnsignedFixedLen - kEncryptedDekLen + kEncryptedSecretLen + 1;
+    inline constexpr size_t kSecretFixedLen = kSecretUnsignedFixedLen + kSignatureLen;
+    inline constexpr size_t kMinSealedSecretLen = kSecretFixedLen + 2;
+    inline constexpr size_t kMaxSealedSecretLen = kSecretFixedLen + kMaxServiceLen + kMaxSecretNameLen;
+    static_assert(kSecretUnsignedFixedLen == 4519 && kSecretFixedLen == 9146, "secret spec section 4.1");
+    static_assert(kMinSealedSecretLen == 9148 && kMaxSealedSecretLen == 9338, "secret spec section 4.1");
+    // So the length alone tells a signed one from any DEK envelope.
+    static_assert(kMaxEnvelopeLen < kMinSealedSecretLen);
+
+    // Its signature's label and a zero byte, and K's SP 800-108 label
+    // (sections 4.4 and 4.3): neither is the envelope's, so a signature or a
+    // key of one format is never one of the other's.
+    inline constexpr std::string_view kSecretSignLabel{"hkdfguard-secret-delivery-v1\0", 29};
+    inline constexpr std::string_view kSecretKdfLabel = "hkdfguard-sealed-secret-v1";
+
+    // ---- Both -----------------------------------------------------------
+
+    // What a delivery carries: a DEK, in an envelope ("HKDE"), or a named
+    // secret, in a sealed secret ("HKSE").
+    enum class Kind { Dek, Secret };
+
+    // The kind whose magic `bytes` starts with (Dek when neither's).
+    // Everything signed or derived over starts with its format's magic, so
+    // the label is always that format's.
+    Kind KindOf(std::span<const uint8_t> bytes);
+    // What messages call it ("envelope", "sealed secret") and what is in it
+    // ("DEK", "secret").
+    const char *Noun(Kind kind);
+    const char *Content(Kind kind);
+
+    // A parsed envelope or sealed secret, signed or not: a view of the bytes
+    // it was parsed from, which passed every rule of section 4.4 (4.5 of the
+    // secret's spec). Every accessor returns a view into those bytes; they
+    // must outlive the Envelope.
     class Envelope {
     public:
+        [[nodiscard]] Kind kind() const { return kind_; }
         // The normalized service name the envelope was sealed for.
         [[nodiscard]] std::string_view service() const;
+        // The name a sealed secret was sealed under; empty for a DEK's.
+        [[nodiscard]] std::string_view secret_name() const;
         // SHA-256(ek) of the delivery key it was sealed to.
         [[nodiscard]] std::span<const uint8_t, kFingerprintLen> delivery_key_id() const;
         [[nodiscard]] std::span<const uint8_t, kSignerPubkeyLen> signer_pubkey() const;
@@ -88,10 +138,12 @@ namespace hkdfguard::delivery {
         [[nodiscard]] std::span<const uint8_t, kEnvelopeNonceLen> nonce() const;
         // Every byte from magic through nonce: the AES-GCM AAD.
         [[nodiscard]] std::span<const uint8_t> aad() const;
-        // The AES-256-GCM ciphertext of the DEK, then the tag.
-        [[nodiscard]] std::span<const uint8_t, kEncryptedDekLen> encrypted_dek() const;
-        // Every byte from magic through encrypted_dek: the unsigned
-        // envelope, which M is the label followed by.
+        // The AES-256-GCM ciphertext of the DEK or of the secret's block, and
+        // its tag.
+        [[nodiscard]] std::span<const uint8_t> ciphertext() const;
+        [[nodiscard]] std::span<const uint8_t, kGcmTagLen> tag() const;
+        // Every byte from magic through the tag: the unsigned envelope,
+        // which M is the label followed by.
         [[nodiscard]] std::span<const uint8_t> unsigned_bytes() const;
         // The signature; empty for an unsigned envelope.
         [[nodiscard]] std::span<const uint8_t> signature() const;
@@ -99,13 +151,24 @@ namespace hkdfguard::delivery {
 
     private:
         friend std::optional<Envelope> ParseEnvelopeAs(std::span<const uint8_t>, bool, std::string &);
-        Envelope(std::span<const uint8_t> bytes, size_t service_len, bool is_signed)
-            : bytes_(bytes), service_len_(service_len), signed_(is_signed) {}
-        [[nodiscard]] size_t after_service(size_t offset) const { return kEnvelopePrefixLen + service_len_ + offset; }
+        friend std::optional<Envelope> ParseSealedSecretAs(std::span<const uint8_t>, bool, std::string &);
+        Envelope(Kind kind, std::span<const uint8_t> bytes, size_t service_len, size_t name_len, bool is_signed)
+            : bytes_(bytes), service_len_(service_len), name_len_(name_len), kind_(kind), signed_(is_signed) {}
+        // A sealed secret has name_len and its name between the service
+        // name and the fields both formats share.
+        [[nodiscard]] size_t after_names(size_t offset) const {
+            return kEnvelopePrefixLen + service_len_ + (kind_ == Kind::Secret ? 1 + name_len_ : 0) + offset;
+        }
         [[nodiscard]] size_t header_len() const;
+        [[nodiscard]] size_t content_len() const { return kind_ == Kind::Secret ? kSecretBlockLen : kDekLen; }
+        [[nodiscard]] size_t unsigned_len() const {
+            return header_len() + kEnvelopeNonceLen + content_len() + kGcmTagLen;
+        }
 
         std::span<const uint8_t> bytes_;
         size_t service_len_;
+        size_t name_len_;
+        Kind kind_;
         bool signed_;
     };
 
@@ -114,13 +177,39 @@ namespace hkdfguard::delivery {
     // already in normalized form; the two times (each at most INT64_MAX,
     // expires_at > created_at). Reads no field it has not bounded. Empty
     // on refusal, with `why` set to the sentence of the ENVELOPE_MALFORMED
-    // message - lengths and numbers, never the envelope's bytes.
+    // message - lengths and numbers, never the envelope's bytes. A sealed
+    // secret's bytes are refused too, naming the command that takes them.
     std::optional<Envelope> ParseEnvelope(std::span<const uint8_t> bytes, std::string &why);
     // The same for an unsigned envelope: the bytes without `signature`.
     std::optional<Envelope> ParseUnsignedEnvelope(std::span<const uint8_t> bytes, std::string &why);
     std::optional<Envelope> ParseEnvelopeAs(std::span<const uint8_t> bytes, bool is_signed, std::string &why);
 
-    // M (section 4.3): the label, then the unsigned envelope. Public bytes.
+    // The same for a sealed secret, by the secret spec's section 4.5: the
+    // length (9148 to 9338 bytes); magic, version, suite; the service name;
+    // the secret's name (service_name.h's IsValidSecretName); the two times;
+    // and the exact total the two names imply.
+    std::optional<Envelope> ParseSealedSecret(std::span<const uint8_t> bytes, std::string &why);
+    std::optional<Envelope> ParseUnsignedSealedSecret(std::span<const uint8_t> bytes, std::string &why);
+    std::optional<Envelope> ParseSealedSecretAs(std::span<const uint8_t> bytes, bool is_signed, std::string &why);
+
+    // The time rule (secret-delivery-v1.md section 6.1), the one both
+    // formats are held to, in its order:
+    //
+    //   created_at <= now + skew     not from the future
+    //   now < expires_at             not past the sender's --expires-in
+    //   now < created_at + max_age   not of the age this host stops at
+    //
+    // The additions saturate. A lifetime longer than max_age is no reason to
+    // refuse by itself. Empty when all three hold; otherwise the sentence of
+    // the ENVELOPE_EXPIRED message, naming the condition that failed.
+    std::optional<std::string> TimeProblem(Kind kind, uint64_t created_at, uint64_t expires_at, uint64_t now,
+                                           uint64_t clock_skew_seconds, uint64_t max_age_seconds);
+
+    // a + b, or UINT64_MAX when that would wrap.
+    constexpr uint64_t SaturatingAdd(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+
+    // M (section 4.3): the label of the format `unsigned_envelope` starts
+    // as, then its bytes. Public.
     std::vector<uint8_t> BuildMessage(std::span<const uint8_t> unsigned_envelope);
 
     // The fields of a header, for WriteHeader.
@@ -140,8 +229,9 @@ namespace hkdfguard::delivery {
 
     // The SP 800-108 block K is the HMAC-SHA-256 of under the shared
     // secret (section 4.2): [1]_32 || "hkdfguard-delivery-v1" || 0x00 ||
-    // header_hash || [256]_32. `header_hash` is SHA-256(header).
-    std::vector<uint8_t> EnvelopeKdfInput(std::span<const uint8_t, 32> header_hash);
+    // header_hash || [256]_32, with kSecretKdfLabel for a sealed secret.
+    // `header_hash` is SHA-256(header).
+    std::vector<uint8_t> EnvelopeKdfInput(Kind kind, std::span<const uint8_t, 32> header_hash);
 
     // ---- Signer public keys (section 8.5) -------------------------------
 
@@ -225,6 +315,14 @@ namespace hkdfguard::delivery {
         std::array<uint8_t, kEnvelopeIdLen> envelope_id{};
         bool operator==(const StateEntry &) const = default;
     };
+
+    // Whose replay state a file is: a service's DEK's ("svc"), or one of its
+    // secrets' ("svc@name"). '@' can be in neither name, so no two share one.
+    std::string StateItem(std::string_view service, std::string_view secret_name = {});
+    // Whether `file_name` is a replay state file of `service`: its DEK's
+    // "<service>.state", or one of its secrets' "<service>@<name>.state".
+    // Nothing else is - not another service's whose name starts alike.
+    bool IsStateFileOf(std::string_view service, std::string_view file_name);
 
     // What a host remembers of the envelopes it accepted for one service.
     // `floor`: no envelope created before it is accepted any more - the

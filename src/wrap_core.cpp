@@ -12,11 +12,19 @@
 #include <bcrypt.h> // BCryptGenRandom
 
 #include <memory>
+#include <array>
 #include <optional>
 
 namespace hkdfguard {
-    WrapResult WrapPayload(uint8_t version, const std::string &normalized_service, std::span<const uint8_t, 32> dek,
-                           uint64_t dek_created_at, std::span<uint8_t, kTotalLen> out) {
+    namespace {
+    // What the two public wraps share: `plaintext` - a DEK, or a secret's
+    // block - under a wrapping key derived with `label`. The ciphertext goes
+    // to `ciphertext`, as long as the plaintext; `serialize` puts the payload
+    // together.
+    template <typename Serialize>
+    WrapResult WrapUnderLabel(uint8_t version, const std::string &normalized_service, std::string_view label,
+                              std::span<const uint8_t> plaintext, uint64_t dek_created_at,
+                              std::span<uint8_t> ciphertext, Serialize &&serialize) {
         if (version != kFormatVersion1 && version != kFormatVersion2) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "unknown payload version");
         }
@@ -73,7 +81,6 @@ namespace hkdfguard {
         SerializeWrappedDekHeader(version, result.provider_type, key_id, salt, dek_created_at, header);
         const std::vector<uint8_t> authenticated = BuildWrappedDekAuthenticated(header, result.fingerprint);
         uint8_t nonce[kNonceLen];
-        uint8_t ciphertext[kCiphertextLen];
         uint8_t tag[kTagLen];
         {
             // Scoped to this block so the wrapping key is wiped (SecureBuffer,
@@ -90,26 +97,52 @@ namespace hkdfguard {
             // the case-insensitive service name and wrap/unwrap agree
             // regardless of casing (see NormalizeService).
             if (version == kFormatVersion2) {
-                v2_kek->WrappingKey(normalized_service, header, wrapping_key.span());
+                v2_kek->LabeledKey(label, normalized_service, header, wrapping_key.span());
             } else {
                 if (!v1_kek.has_value()) {
                     throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "no version 1 KEK is open");
                 }
                 DeriveWrappingKey(v1_kek->provider.get(), v1_kek->key.get(), normalized_service, authenticated,
-                                  wrapping_key);
+                                  wrapping_key, label);
             }
 
-            // AES-256-GCM directly from the caller's DEK - no intermediate
+            // AES-256-GCM directly from the caller's plaintext - no intermediate
             // plaintext copy. The AAD is the authenticated bytes: the
             // fingerprint binds the ciphertext to the specific KEK, and the
             // header the routing fields (provider type, KeyId) and the
             // version, so neither the service (through the key) nor the
             // routing nor the format can be swapped undetected.
-            AesGcmEncrypt(wrapping_key.span(), dek, authenticated, nonce, ciphertext, tag);
+            AesGcmEncrypt(wrapping_key.span(), plaintext, authenticated, nonce, ciphertext, tag);
         } // wrapping_key is zeroed here.
 
-        SerializeWrappedDek(version, result.provider_type, key_id, salt, dek_created_at, nonce, ciphertext, tag,
-                            result.fingerprint, out.data());
+        serialize(result.provider_type, key_id, salt, nonce, tag, result.fingerprint);
         return result;
+    }
+    } // namespace
+
+    WrapResult WrapPayload(uint8_t version, const std::string &normalized_service, std::span<const uint8_t, 32> dek,
+                           uint64_t dek_created_at, std::span<uint8_t, kTotalLen> out) {
+        std::array<uint8_t, kCiphertextLen> ciphertext{};
+        return WrapUnderLabel(
+            version, normalized_service, kWrapLabel, dek, dek_created_at, ciphertext,
+            [&](uint8_t provider_type, uint32_t key_id, const uint8_t *salt, const uint8_t *nonce, const uint8_t *tag,
+                const uint8_t *fingerprint) {
+                SerializeWrappedDek(version, provider_type, key_id, salt, dek_created_at, nonce, ciphertext.data(),
+                                    tag, fingerprint, out.data());
+            });
+    }
+
+    WrapResult WrapSecretBlock(uint8_t version, const std::string &normalized_service, std::string_view secret_name,
+                               std::span<const uint8_t, kSecretBlockLen> block, uint64_t created_at,
+                               std::span<uint8_t, kSecretTotalLen> out) {
+        const std::string label = SecretWrapLabel(secret_name);
+        std::array<uint8_t, kSecretBlockLen> ciphertext{};
+        return WrapUnderLabel(
+            version, normalized_service, label, block, created_at, ciphertext,
+            [&](uint8_t provider_type, uint32_t key_id, const uint8_t *salt, const uint8_t *nonce, const uint8_t *tag,
+                const uint8_t *fingerprint) {
+                SerializeWrappedSecret(version, provider_type, key_id, salt, created_at, nonce, ciphertext.data(), tag,
+                                       fingerprint, out.data());
+            });
     }
 } // namespace hkdfguard

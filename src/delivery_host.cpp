@@ -92,9 +92,11 @@ namespace hkdfguard::delivery {
             static constexpr size_t kKeyOffset = kSharedSecretOffset + kSharedSecretLen;
             static constexpr size_t kDekOffset = kKeyOffset + 32;
             static constexpr size_t kSignerSeedOffset = kDekOffset + kDekLen;
-            static constexpr size_t kStagingOffset = 256;
+            // A sealed secret's block, where a DEK's delivery has the DEK.
+            static constexpr size_t kBlockOffset = kSignerSeedOffset + kSignerSeedLen;
+            static constexpr size_t kStagingOffset = 512;
             static constexpr size_t kStagingLen = 3 * kRevealStagingBytes;
-            static_assert(kSignerSeedOffset + kSignerSeedLen <= kStagingOffset);
+            static_assert(kBlockOffset + kSecretBlockLen <= kStagingOffset);
 
             SecretMapping()
                 : pages_(SecurePages::Allocate(kStagingOffset + kStagingLen, true)),
@@ -113,6 +115,7 @@ namespace hkdfguard::delivery {
             std::span<uint8_t, kSharedSecretLen> shared_secret() { return Fixed<kSharedSecretLen>(kSharedSecretOffset); }
             std::span<uint8_t, 32> key() { return Fixed<32>(kKeyOffset); }
             std::span<uint8_t, kDekLen> dek() { return Fixed<kDekLen>(kDekOffset); }
+            std::span<uint8_t, kSecretBlockLen> block() { return Fixed<kSecretBlockLen>(kBlockOffset); }
             Staging &staging() { return staging_; }
 
             static void Wipe(std::span<uint8_t> bytes) { SecureZeroMemory(bytes.data(), bytes.size()); }
@@ -215,8 +218,18 @@ namespace hkdfguard::delivery {
         void CheckService(const Envelope &envelope, const std::string &service) {
             if (envelope.service() != service) {
                 Refuse(HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE,
-                       "the envelope was sealed for service \"" + std::string(envelope.service()) + "\", not \"" +
-                           service + "\"");
+                       "the " + std::string(Noun(envelope.kind())) + " was sealed for service \"" +
+                           std::string(envelope.service()) + "\", not \"" + service + "\"");
+            }
+        }
+
+        // Step 2 for a sealed secret, after CheckService. The name is
+        // public, but not checked by signature yet.
+        void CheckSecretName(const Envelope &sealed, const std::string &secret_name) {
+            if (sealed.secret_name() != secret_name) {
+                Refuse(HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET, "the sealed secret was sealed under the name \"" +
+                                                                std::string(sealed.secret_name()) + "\", not \"" +
+                                                                secret_name + "\"");
             }
         }
 
@@ -224,7 +237,7 @@ namespace hkdfguard::delivery {
             std::vector<Fingerprint> delivery_key_ids;
             const std::vector<Fingerprint> *pinned_signers = nullptr;
             uint64_t now = 0;
-            uint64_t max_lifetime_seconds = 0;
+            uint64_t max_age_seconds = 0;
             uint64_t clock_skew_seconds = 0;
         };
 
@@ -234,49 +247,35 @@ namespace hkdfguard::delivery {
 
         // Steps 3 (the ID half), 4, 5 and 6, in that order.
         void CheckPublic(const Envelope &envelope, const Acceptance &a) {
+            const std::string noun = Noun(envelope.kind());
             if (!Contains(a.delivery_key_ids, envelope.delivery_key_id())) {
                 std::string known;
                 for (const Fingerprint &id : a.delivery_key_ids) {
                     known += (known.empty() ? "" : ", ") + HexOf(id);
                 }
                 Refuse(HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY,
-                       "the envelope was sealed to delivery key " + HexOf(envelope.delivery_key_id()) +
+                       "the " + noun + " was sealed to delivery key " + HexOf(envelope.delivery_key_id()) +
                            ", which is not this service's current or previous delivery key (" + known + ")");
             }
             const Fingerprint signer = Sha256(envelope.signer_pubkey());
             if (!Contains(*a.pinned_signers, signer)) {
                 Refuse(HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED,
                        a.pinned_signers->empty()
-                           ? "the policy pins no signer for this service under PinnedSigners, so no envelope is "
-                             "accepted for it (this one was signed by " + HexOf(signer) + ")"
-                           : "the envelope's signer, " + HexOf(signer) +
+                           ? "the policy pins no signer for this service under PinnedSigners, so no " + noun +
+                                 " is accepted for it (this one was signed by " + HexOf(signer) + ")"
+                           : "the " + noun + "'s signer, " + HexOf(signer) +
                                  ", is not pinned for this service under PinnedSigners");
             }
             if (!envelope.is_signed() ||
                 !VerifySignature(envelope.signer_pubkey(), BuildMessage(envelope.unsigned_bytes()),
                                  envelope.signature())) {
                 Refuse(HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID,
-                       "the envelope's signature does not verify under its signer's key (" + HexOf(signer) + ")");
+                       "the " + noun + "'s signature does not verify under its signer's key (" + HexOf(signer) + ")");
             }
-            const uint64_t created_at = envelope.created_at();
-            const uint64_t expires_at = envelope.expires_at();
-            if (created_at > a.now + a.clock_skew_seconds) {
-                Refuse(HKDFGUARD_ERR_ENVELOPE_EXPIRED,
-                       "the envelope is not yet valid: it was created at " + std::to_string(created_at) +
-                           ", more than " + std::to_string(a.clock_skew_seconds) +
-                           " seconds after this host's clock (" + std::to_string(a.now) + ")");
-            }
-            if (a.now >= expires_at) {
-                Refuse(HKDFGUARD_ERR_ENVELOPE_EXPIRED, "the envelope has expired: it expired at " +
-                                                           std::to_string(expires_at) + ", and this host's clock is " +
-                                                           std::to_string(a.now));
-            }
-            if (expires_at - created_at > a.max_lifetime_seconds) {
-                Refuse(HKDFGUARD_ERR_ENVELOPE_EXPIRED,
-                       "the envelope's lifetime is " + std::to_string(expires_at - created_at) +
-                           " seconds, longer than the " + std::to_string(a.max_lifetime_seconds) +
-                           " the policy allows (DeliveryMaxEnvelopeLifetimeSeconds); seal it with a shorter "
-                           "--expires-in");
+            if (const std::optional<std::string> problem =
+                    TimeProblem(envelope.kind(), envelope.created_at(), envelope.expires_at(), a.now,
+                                a.clock_skew_seconds, a.max_age_seconds)) {
+                Refuse(HKDFGUARD_ERR_ENVELOPE_EXPIRED, *problem);
             }
         }
 
@@ -285,13 +284,19 @@ namespace hkdfguard::delivery {
         // (FILE_MALFORMED), never obeyed and never ignored.
         ReplayState CheckReplay(const Envelope &envelope, const std::optional<ReplayState> &state, uint64_t now,
                                 uint64_t clock_skew_seconds) {
-            if (state.has_value() && state->floor > now + clock_skew_seconds) {
+            const std::string noun = Noun(envelope.kind());
+            // Whose state it is: a secret's is its own.
+            const std::string whose =
+                envelope.kind() == Kind::Secret
+                    ? "this service's secret \"" + std::string(envelope.secret_name()) + "\""
+                    : "this service";
+            if (state.has_value() && state->floor > SaturatingAdd(now, clock_skew_seconds)) {
                 Refuse(HKDFGUARD_ERR_FILE_MALFORMED,
-                       "this service's replay state says no envelope created before " + std::to_string(state->floor) +
+                       whose + "'s replay state says no " + noun + " created before " + std::to_string(state->floor) +
                            " may be accepted, and this host's clock is " + std::to_string(now) +
                            ": the state was not written by a delivery on this host, or the clock has been set back. "
                            "Nothing was accepted. Check the clock; if it is right, have an administrator delete the "
-                           "state file - envelopes that have not yet expired can then be delivered again, once");
+                           "state file - " + noun + "s that have not yet expired can then be delivered again, once");
             }
             ReplayState next;
             std::array<uint8_t, kEnvelopeIdLen> id{};
@@ -300,34 +305,32 @@ namespace hkdfguard::delivery {
                 case ReplayRefusal::None:
                     return next;
                 case ReplayRefusal::AlreadyAccepted:
-                    Refuse(HKDFGUARD_ERR_ENVELOPE_REPLAYED, "envelope " + HexOf(id) +
+                    Refuse(HKDFGUARD_ERR_ENVELOPE_REPLAYED, noun + " " + HexOf(id) +
                                                                 " was refused as a replay: it has already been "
                                                                 "accepted");
                 case ReplayRefusal::BeforeTheFloor:
                     Refuse(HKDFGUARD_ERR_ENVELOPE_REPLAYED,
-                           "envelope " + HexOf(id) + " was refused as a replay: it was created at " +
-                               std::to_string(envelope.created_at()) +
-                               ", before an envelope already accepted for this service (no envelope created before " +
-                               std::to_string(state.has_value() ? state->floor : 0) +
-                               " is accepted any more); envelopes are delivered in the order they were sealed");
+                           noun + " " + HexOf(id) + " was refused as a replay: it was created at " +
+                               std::to_string(envelope.created_at()) + ", before one already accepted for " + whose +
+                               " (none created before " + std::to_string(state.has_value() ? state->floor : 0) +
+                               " is accepted any more); " + noun + "s are delivered in the order they were sealed");
                 case ReplayRefusal::BeforeANewerOne: {
                     uint64_t newest = 0;
                     for (const StateEntry &e : state->entries) newest = (std::max)(newest, e.created_at);
                     Refuse(HKDFGUARD_ERR_ENVELOPE_REPLAYED,
-                           "envelope " + HexOf(id) + " was refused as a replay: it was created at " +
-                               std::to_string(envelope.created_at()) +
-                               ", before an envelope already accepted for this service, created at " +
-                               std::to_string(newest) +
-                               "; accepting it would replace that envelope's DEK with an older one. Envelopes are "
-                               "delivered in the order they were sealed. If the newer envelope was sealed by a clock "
-                               "running ahead, envelopes are accepted again once this host's clock reaches " +
-                               std::to_string(newest));
+                           noun + " " + HexOf(id) + " was refused as a replay: it was created at " +
+                               std::to_string(envelope.created_at()) + ", before one already accepted for " + whose +
+                               ", created at " + std::to_string(newest) + "; accepting it would replace that " +
+                               Content(envelope.kind()) +
+                               " with an older one. They are delivered in the order they were sealed. If the newer " +
+                               noun + " was sealed by a clock running ahead, " + noun +
+                               "s are accepted again once this host's clock reaches " + std::to_string(newest));
                 }
                 case ReplayRefusal::Full:
                     Refuse(HKDFGUARD_ERR_ENVELOPE_REPLAYED,
-                           "envelope " + HexOf(id) + " was refused as a replay: " + std::to_string(kMaxStateEntries) +
-                               " envelopes created at or after that time are already remembered for this service, "
-                               "the most a host keeps");
+                           noun + " " + HexOf(id) + " was refused as a replay: " + std::to_string(kMaxStateEntries) +
+                               " " + noun + "s created at or after that time are already remembered for " + whose +
+                               ", the most a host keeps");
             }
             Refuse(HKDFGUARD_ERR_INTERNAL_ERROR, "unknown replay verdict");
         }
@@ -335,6 +338,7 @@ namespace hkdfguard::delivery {
         EnvelopeAuditFields FieldsOf(const Envelope &envelope) {
             EnvelopeAuditFields fields;
             fields.envelope_service = std::string(envelope.service());
+            fields.envelope_secret = std::string(envelope.secret_name());
             std::ranges::copy(envelope.envelope_id(), fields.envelope_id);
             const Fingerprint signer = Sha256(envelope.signer_pubkey());
             std::ranges::copy(signer, fields.signer);
@@ -547,27 +551,47 @@ namespace hkdfguard::delivery {
         return false;
     }
 
+    bool PlaintextSecretAllowed(const std::string &service, const std::string &secret_name) {
+        const DeliveryPolicy policy = LoadDeliveryPolicy();
+        if (!policy.RequiresSignedSecrets(service)) {
+            return true;
+        }
+        LogPlaintextSecretRefused(service, secret_name);
+        return false;
+    }
+
     void PendingDelivery::Commit() {
         if (committed_) {
             Refuse(HKDFGUARD_ERR_INTERNAL_ERROR, "the delivery was already committed");
         }
         try {
-            state_dir_->WriteState(service_, next_state_);
+            state_dir_->WriteState(StateItem(service_, secret_name_), next_state_);
         } catch (const HkdfGuardError &e) {
-            LogOperationFailure(AuditOp::WrapEnvelope, service_, e.code());
+            LogOperationFailure(secret_name_.empty() ? AuditOp::WrapEnvelope : AuditOp::ProtectEnvelope, service_,
+                                e.code());
             throw;
         }
         committed_ = true;
-        LogEnvelopeWrapped(service_, record_, provider_type_, kFormatVersion2, kek_fingerprint_, payload_.data(),
-                           payload_.size());
+        if (secret_name_.empty()) {
+            LogEnvelopeWrapped(service_, record_, provider_type_, kFormatVersion2, kek_fingerprint_, payload_.data(),
+                               payload_.size());
+        } else {
+            LogSealedSecretWrapped(service_, secret_name_, record_, provider_type_, kFormatVersion2, kek_fingerprint_,
+                                   payload_.data(), payload_.size());
+        }
         lock_ = FileLock(); // released
     }
 
-    PendingDelivery WrapFromEnvelope(const std::string &service, std::span<const uint8_t> envelope,
-                                     std::span<uint8_t, hkdfguard::kTotalLen> payload_out) {
-        std::optional<EnvelopeAuditFields> parsed;
-        // A lambda, so it has this friend's access to PendingDelivery.
-        const auto inner = [&](std::span<const uint8_t> bytes) {
+    // PendingDelivery's friend: steps 0 to 9 for both formats.
+    struct DeliveryAccess {
+        // A DEK's envelope, with an empty `secret_name` and a `payload_out` of
+        // kTotalLen bytes, or a sealed secret, with its name and
+        // kSecretTotalLen bytes. `parsed` is set once `bytes` has parsed.
+        static PendingDelivery Wrap(const std::string &service, const std::string &secret_name,
+                                    std::span<const uint8_t> bytes, std::span<uint8_t> payload_out,
+                                    std::optional<EnvelopeAuditFields> &parsed) {
+            const Kind kind = secret_name.empty() ? Kind::Dek : Kind::Secret;
+            const std::string noun = Noun(kind);
             PendingDelivery pending;
 
             // 0. The capability and the policy.
@@ -576,14 +600,20 @@ namespace hkdfguard::delivery {
 
             // 1. Structure.
             std::string why;
-            const std::optional<Envelope> envelope = ParseEnvelope(bytes, why);
+            const std::optional<Envelope> envelope =
+                kind == Kind::Secret ? ParseSealedSecret(bytes, why) : ParseEnvelope(bytes, why);
             if (!envelope.has_value()) {
-                Refuse(HKDFGUARD_ERR_ENVELOPE_MALFORMED, "this is not a delivery envelope: " + why);
+                Refuse(HKDFGUARD_ERR_ENVELOPE_MALFORMED,
+                       (kind == Kind::Secret ? "this is not a sealed secret: " : "this is not a delivery envelope: ") +
+                           why);
             }
             parsed = FieldsOf(*envelope);
 
-            // 2. Service.
+            // 2. Service, and secret name.
             CheckService(*envelope, service);
+            if (kind == Kind::Secret) {
+                CheckSecretName(*envelope, secret_name);
+            }
 
             // 3. Delivery key: the service's delivery lock, then its key
             // files. Read without the key-management lock, which a delivery
@@ -617,13 +647,13 @@ namespace hkdfguard::delivery {
             if (keys.empty()) {
                 Refuse(HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND, "service \"" + service +
                                                                  "\" has no delivery key on this host; " +
-                                                                 Hint(service) + " and seal the envelope to it");
+                                                                 Hint(service) + " and seal the " + noun + " to it");
             }
             Acceptance acceptance;
             acceptance.delivery_key_ids = ids_of(keys);
             acceptance.pinned_signers = &policy.PinnedSigners(service);
             acceptance.now = Now();
-            acceptance.max_lifetime_seconds = policy.max_envelope_lifetime_seconds;
+            acceptance.max_age_seconds = policy.max_envelope_lifetime_seconds;
             acceptance.clock_skew_seconds = policy.clock_skew_seconds;
             CheckPublic(*envelope, acceptance);
             const auto found = std::ranges::find_if(acceptance.delivery_key_ids, [&](const Fingerprint &id) {
@@ -633,10 +663,10 @@ namespace hkdfguard::delivery {
                 keys[static_cast<size_t>(std::distance(acceptance.delivery_key_ids.begin(), found))];
 
             // 7. Replay.
-            const std::optional<ReplayState> state = state_dir.ReadState(service);
+            const std::optional<ReplayState> state = state_dir.ReadState(StateItem(service, secret_name));
             ReplayState next_state = CheckReplay(*envelope, state, acceptance.now, acceptance.clock_skew_seconds);
 
-            // 8. Only now: the seed, the shared secret, K and the DEK, each
+            // 8. Only now: the seed, the shared secret, K and the content, each
             // in the protected mapping and each wiped as soon as it has been
             // used.
             WrapResult wrapped;
@@ -646,10 +676,12 @@ namespace hkdfguard::delivery {
                 const auto seed = secrets.seed();
                 const auto shared_secret = secrets.shared_secret();
                 const auto key = secrets.key();
-                const auto dek = secrets.dek();
+                const std::span<uint8_t> content =
+                    kind == Kind::Secret ? std::span<uint8_t>(secrets.block()) : std::span<uint8_t>(secrets.dek());
                 HKDFGUARD_REVEAL_PROBE(shared_secret.data(), shared_secret.size(), "shared secret");
                 HKDFGUARD_REVEAL_PROBE(key.data(), key.size(), "K");
-                HKDFGUARD_REVEAL_PROBE(dek.data(), dek.size(), "DEK");
+                HKDFGUARD_REVEAL_PROBE(content.data(), content.size(),
+                                       kind == Kind::Secret ? "secret block" : "DEK");
                 UnsealSeed(service, key_file.wrapped_seed, staging, seed);
                 const bool matches =
                     DecapsulateWithSeed(seed, key_file.ek, envelope->kem_ciphertext(), staging, shared_secret);
@@ -662,39 +694,57 @@ namespace hkdfguard::delivery {
                 }
                 DeriveEnvelopeKey(shared_secret, envelope->header(), staging, key);
                 SecretMapping::Wipe(shared_secret);
-                const auto encrypted = envelope->encrypted_dek();
                 try {
-                    AesGcmDecrypt(key, envelope->nonce(), encrypted.first<kDekLen>(), envelope->aad(),
-                                  encrypted.last<kGcmTagLen>(), dek, staging);
+                    AesGcmDecrypt(key, envelope->nonce(), envelope->ciphertext(), envelope->aad(), envelope->tag(),
+                                  content, staging);
                 } catch (const HkdfGuardError &e) {
                     if (e.code() != HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED) {
                         throw;
                     }
                     Refuse(HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED,
-                           "the envelope's DEK failed authentication after decapsulation: its ciphertext is damaged, "
+                           "the " + noun + "'s " + Content(kind) +
+                               " failed authentication after decapsulation: its ciphertext is damaged, "
                            "or it was sealed with another key than the one it names");
                 }
                 SecretMapping::Wipe(key);
 
-                // 9. Wrap, exactly as a plaintext DEK is wrapped.
+                // 9. Wrap, exactly as a plaintext DEK or secret is wrapped.
                 // A first wrap: stamped now, never with the envelope's
                 // created_at (spec section 17.1).
-                wrapped = WrapPayload(kFormatVersion2, service, dek, FirstWrapTime(), payload_out);
-                SecretMapping::Wipe(dek);
+                if (kind == Kind::Secret) {
+                    // The block is encrypted where it lies, never copied.
+                    if (!SecretLengthOfBlock(secrets.block()).has_value()) {
+                        Refuse(HKDFGUARD_ERR_ENVELOPE_MALFORMED,
+                               "what the sealed secret holds is not a padded secret, so whatever sealed it is not a "
+                               "version of this tool");
+                    }
+                    wrapped = WrapSecretBlock(kFormatVersion2, service, secret_name, secrets.block(), FirstWrapTime(),
+                                              payload_out.first<hkdfguard::kSecretTotalLen>());
+                } else {
+                    wrapped = WrapPayload(kFormatVersion2, service, secrets.dek(), FirstWrapTime(),
+                                          payload_out.first<hkdfguard::kTotalLen>());
+                }
+                SecretMapping::Wipe(content);
             }); // the mapping is wiped and released, then the stack scrubbed, whatever happened
 
             pending.lock_ = std::move(lock);
             pending.service_ = service;
+            pending.secret_name_ = secret_name;
             pending.state_dir_ = std::make_unique<StateDir>(std::move(state_dir));
             pending.next_state_ = std::move(next_state);
             pending.record_ = *parsed;
             pending.provider_type_ = wrapped.provider_type;
             std::memcpy(pending.kek_fingerprint_, wrapped.fingerprint, sizeof(pending.kek_fingerprint_));
-            std::ranges::copy(payload_out, pending.payload_.begin());
+            pending.payload_.assign(payload_out.begin(), payload_out.end());
             return pending;
-        };
+        }
+    };
+
+    PendingDelivery WrapFromEnvelope(const std::string &service, std::span<const uint8_t> envelope,
+                                     std::span<uint8_t, hkdfguard::kTotalLen> payload_out) {
+        std::optional<EnvelopeAuditFields> parsed;
         try {
-            return inner(envelope);
+            return DeliveryAccess::Wrap(service, {}, envelope, payload_out, parsed);
         } catch (const HkdfGuardError &e) {
             SecureZeroMemory(payload_out.data(), payload_out.size());
             if (IsEnvelopeReason(e.code())) {
@@ -706,6 +756,30 @@ namespace hkdfguard::delivery {
         } catch (...) {
             SecureZeroMemory(payload_out.data(), payload_out.size());
             LogOperationFailure(AuditOp::WrapEnvelope, service, HKDFGUARD_ERR_INTERNAL_ERROR);
+            throw;
+        }
+    }
+
+    PendingDelivery WrapFromSealedSecret(const std::string &service, const std::string &secret_name,
+                                         std::span<const uint8_t> sealed,
+                                         std::span<uint8_t, hkdfguard::kSecretTotalLen> payload_out) {
+        std::optional<EnvelopeAuditFields> parsed;
+        try {
+            // An empty name would mean a DEK (DeliveryAccess); the caller has
+            // checked it.
+            RequireSecretName(secret_name.c_str());
+            return DeliveryAccess::Wrap(service, secret_name, sealed, payload_out, parsed);
+        } catch (const HkdfGuardError &e) {
+            SecureZeroMemory(payload_out.data(), payload_out.size());
+            if (IsEnvelopeReason(e.code())) {
+                LogSealedSecretRefused(service, secret_name, e.code(), parsed.has_value() ? &*parsed : nullptr);
+            } else {
+                LogOperationFailure(AuditOp::ProtectEnvelope, service, e.code());
+            }
+            throw;
+        } catch (...) {
+            SecureZeroMemory(payload_out.data(), payload_out.size());
+            LogOperationFailure(AuditOp::ProtectEnvelope, service, HKDFGUARD_ERR_INTERNAL_ERROR);
             throw;
         }
     }

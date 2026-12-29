@@ -1030,7 +1030,7 @@ void KeyFileRootsChecks() {
               Contains(events[0].text, L"KeyRootPaths"),
           "audit: 2003 for a session key file outside every root, op and path");
     // hkdfguard_open_file's own record names the roots in force too.
-    hkdfguard::LogKeyFileOutsideRoots(outside + L"\\a.key", keys);
+    hkdfguard::LogKeyFileOutsideRoots(hkdfguard::AuditOp::OpenFile, outside + L"\\a.key", keys);
     events = WithId(TakeEvents(), 2003);
     Check(events.size() == 1 && events[0].type == EVENTLOG_WARNING_TYPE &&
               Contains(events[0].text, L"hkdfguard_open_file refused key file \"" + outside + L"\\a.key\": "
@@ -2889,7 +2889,7 @@ void RewrapChecks(const Fixture& f) {
 // windows.md section 7) and 1016 across providers. A Software KSP payload
 // under SoftwareOnly is never checked against the TPM. Under PreferTpm,
 // with a TPM KEK beside the software one, the first such payload opened
-// writes 1017 once per process, and re-wrapping it moves it to the TPM
+// writes 1018 once per process, and re-wrapping it moves it to the TPM
 // with a 1016 that is a warning. Needs a TPM that can hold a version 2 KEK;
 // skipped otherwise.
 void LowerProviderChecks(const Fixture& f) {
@@ -2927,8 +2927,8 @@ void LowerProviderChecks(const Fixture& f) {
 
     hkdfguard::TestResetLowerProviderWarning();
     (void)TakeEvents();
-    Check(unwrap(payload) == HKDFGUARD_OK && WithId(TakeEvents(), 1017).empty(),
-          "lower provider: under SoftwareOnly a Software KSP payload writes no 1017");
+    Check(unwrap(payload) == HKDFGUARD_OK && WithId(TakeEvents(), 1018).empty(),
+          "lower provider: under SoftwareOnly a Software KSP payload writes no 1018");
 
     struct RestorePolicy {
         RestorePolicy() = default;
@@ -2947,21 +2947,21 @@ void LowerProviderChecks(const Fixture& f) {
         std::printf("       lower provider: no TPM KEK (%d: %s)\n", e.code(), e.what());
     }
     if (!tpm) {
-        Skip("lower provider: event 1017 and a 1016 across providers (no TPM that can hold a version 2 KEK)");
+        Skip("lower provider: event 1018 and a 1016 across providers (no TPM that can hold a version 2 KEK)");
         return;
     }
     (void)TakeEvents();
     hkdfguard::TestResetLowerProviderWarning();
     const int first = unwrap(payload);
     const int second = unwrap(payload);
-    const std::vector<CapturedEvent> warned = WithId(TakeEvents(), 1017);
+    const std::vector<CapturedEvent> warned = WithId(TakeEvents(), 1018);
     Check(first == HKDFGUARD_OK && second == HKDFGUARD_OK,
           "lower provider: PreferTpm still opens a Software KSP payload beside a TPM KEK" + Code(first));
     Check(warned.size() == 1 && warned[0].type == EVENTLOG_WARNING_TYPE &&
               Contains(warned[0].text, L"for service '" + Wide(kService) + L"', which also has a KEK in Microsoft "
                                        L"Platform Crypto Provider") &&
               Contains(warned[0].text, L"Logged once per process"),
-          "lower provider: the first such payload writes one 1017 (warning), the second none");
+          "lower provider: the first such payload writes one 1018 (warning), the second none");
 
     std::vector<uint8_t> moved;
     const int rc = rewrap(payload, moved);
@@ -2974,7 +2974,7 @@ void LowerProviderChecks(const Fixture& f) {
               Contains(across[0].text, L" provider='Microsoft Platform Crypto Provider (TPM, provider_type 1)'") &&
               Contains(across[0].text, L"moved to another provider"),
           "lower provider: a re-wrap across providers is a 1016 warning naming both (spec 17.7)");
-    Check(WithId(events, 1017).empty(), "lower provider: 1017 is not written again for the re-wrap");
+    Check(WithId(events, 1018).empty(), "lower provider: 1018 is not written again for the re-wrap");
     Check(unwrap(moved) == HKDFGUARD_OK, "lower provider: the moved payload opens under the TPM KEK");
 
     try {

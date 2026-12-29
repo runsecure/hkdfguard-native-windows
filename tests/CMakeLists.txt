@@ -167,10 +167,11 @@ set_tests_properties(aead_sessions PROPERTIES
     TIMEOUT 900
 )
 
-# test_delivery: envelope delivery of DEKs (docs/specs/dek-delivery-v1.md,
+# test_delivery: envelope delivery of DEKs and of secrets
+# (docs/specs/dek-delivery-v1.md, docs/specs/secret-delivery-v1.md,
 # docs/adr/0004-signed-ml-kem-dek-delivery.md) - the vectors (through
-# tests/delivery_vectors.h, which tests/gen_delivery_vectors.py writes from
-# the spec's JSON), the policy and replay rules, the host procedure, the
+# tests/delivery_vectors.h and tests/secret_vectors.h, which
+# tests/gen_delivery_vectors.py writes from the specs' JSON), the policy and replay rules, the host procedure, the
 # delivery key's lifecycle and the plaintext refusal. It compiles the
 # delivery sources with the test seams, as hkdfguard.exe compiles them
 # without, and runs the host side against a fake version 2 KEK under
@@ -193,7 +194,7 @@ target_include_directories(test_delivery PRIVATE
 target_compile_definitions(test_delivery PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
 target_link_libraries(test_delivery PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib
     wer.lib crypt32.lib shell32.lib ole32.lib)
-# delivery_vectors.h is a megabyte of string literals.
+# The two vectors headers are megabytes of string literals.
 target_compile_options(test_delivery PRIVATE /bigobj)
 hkdfguard_apply_warnings(test_delivery)
 add_test(NAME delivery COMMAND test_delivery)
@@ -297,11 +298,12 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
     # The SP 800-108 framing's injectivity.
     hkdfguard_add_fuzzer(fuzz_v2_kdf 100000 1025
         SOURCES sp800_108.cpp)
-    # Envelope delivery's parsers - the envelope, the delivery key file, the
+    # Envelope delivery's parsers - the envelope, the sealed secret (9338 bytes
+    # at most, after the byte that picks the parser), the delivery key file, the
     # replay state, a signer's public key - and replay acceptance: the bytes
-    # wrap reads before any signature is checked.
-    hkdfguard_add_fuzzer(fuzz_delivery_formats 50000 9100
-        SOURCES delivery_format.cpp service_name.cpp)
+    # wrap and protect read before any signature is checked.
+    hkdfguard_add_fuzzer(fuzz_delivery_formats 50000 9400
+        SOURCES delivery_format.cpp service_name.cpp wire_format.cpp)
 
     # ---- The C ABI under attack (fuzz/fuzz_abi.h) ----
     #

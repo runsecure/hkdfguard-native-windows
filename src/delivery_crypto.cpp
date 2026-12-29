@@ -328,7 +328,7 @@ namespace hkdfguard::delivery {
                            Staging &staging, std::span<uint8_t, 32> out) {
         HKDFGUARD_REVEAL_PROBE(out.data(), out.size(), "K");
         const std::array<uint8_t, 32> header_hash = Sha256(header);
-        HmacSha256(shared_secret, EnvelopeKdfInput(header_hash), staging, out);
+        HmacSha256(shared_secret, EnvelopeKdfInput(KindOf(header), header_hash), staging, out);
     }
 
     bool EncapsulationKeyIsValid(std::span<const uint8_t, kEkLen> ek) {

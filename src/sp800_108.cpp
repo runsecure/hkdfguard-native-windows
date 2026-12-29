@@ -11,6 +11,12 @@ namespace hkdfguard {
         }
     } // namespace
 
+    std::string SecretWrapLabel(std::string_view secret_name) {
+        std::string label(kSecretLabelPrefix);
+        label += secret_name;
+        return label;
+    }
+
     std::vector<uint8_t> Sp800108Block(uint32_t counter, std::string_view label, const uint8_t *context, size_t context_len) {
         std::vector<uint8_t> block;
         block.reserve(4 + label.size() + 1 + context_len + 4);

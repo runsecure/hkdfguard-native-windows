@@ -20,6 +20,7 @@ namespace hkdfguard::delivery {
         constexpr wchar_t kMaxLifetimeValue[] = L"DeliveryMaxEnvelopeLifetimeSeconds";
         constexpr wchar_t kClockSkewValue[] = L"DeliveryClockSkewSeconds";
         constexpr wchar_t kRequireValue[] = L"RequireSignedDelivery";
+        constexpr wchar_t kRequireSecretsValue[] = L"DeliveryRequireSignedSecrets";
 
         // Bigger than any value this policy has a use for, so a huge value
         // is refused rather than read.
@@ -160,6 +161,54 @@ namespace hkdfguard::delivery {
                                         static_cast<int>(path.size()), TRUE) == CSTR_EQUAL;
         }
 
+        // RequireSignedDelivery or DeliveryRequireSignedSecrets, as `name`: a
+        // REG_DWORD 0 or 1, or a REG_MULTI_SZ of service names (rules 1, 2, 4,
+        // 5 and 6), into `all` or `services`. `item` is what such a service
+        // could receive none of ("DEK", "secret").
+        void ApplyRequireValue(const std::optional<RegistryValue> &value, const std::string &name, const char *item,
+                               const DeliveryCapability &capability,
+                               const std::map<std::string, std::vector<Fingerprint>> &pinned_signers, bool &all,
+                               std::vector<std::string> &services) {
+            if (!value.has_value()) {
+                return;
+            }
+            if (value->type == REG_DWORD) {
+                const std::optional<uint32_t> v = AsDword(*value);
+                if (!v.has_value() || *v > 1) {
+                    Invalid(name + " must be a REG_DWORD 0 or 1, or a REG_MULTI_SZ of service names");
+                }
+                all = *v == 1;
+            } else if (value->type == REG_MULTI_SZ) {
+                const std::optional<std::vector<std::wstring>> entries = AsMultiString(*value);
+                if (!entries.has_value()) {
+                    Invalid(name + " is a malformed REG_MULTI_SZ (an empty entry inside the list)");
+                }
+                for (const std::wstring &entry : *entries) {
+                    const std::string service = PolicyService(entry, name);
+                    if (std::ranges::find(services, service) != services.end()) {
+                        Invalid(name + " names service \"" + service + "\" twice");
+                    }
+                    if (!pinned_signers.contains(service)) {
+                        Invalid(name + " names service \"" + service +
+                                "\", which has no PinnedSigners entry: it could receive no " + item +
+                                " at all. Pin its signers first");
+                    }
+                    services.push_back(service);
+                }
+            } else {
+                Invalid(name + " must be a REG_DWORD 0 or 1, or a REG_MULTI_SZ of service names");
+            }
+            if (all && pinned_signers.empty()) {
+                Invalid(name + " is 1 (every service), but PinnedSigners pins no signer for any service: no service "
+                               "could receive a " + item + " at all");
+            }
+            // Rule 6: requiring envelopes where they can't be delivered.
+            if ((all || !services.empty()) && !capability.possible) {
+                Invalid(name + " is set, but this host can't do envelope delivery (" + capability.why +
+                        "), so the services it covers could receive no " + item + " at all");
+            }
+        }
+
         // Reads one value of `key`. Missing: std::nullopt. Present but
         // unreadable (too large, or a read failure): `unreadable` set.
         std::optional<RegistryValue> ReadValue(HKEY key, const wchar_t *name, bool &unreadable) {
@@ -217,6 +266,11 @@ namespace hkdfguard::delivery {
 
     bool DeliveryPolicy::RequiresSignedDelivery(const std::string &service) const {
         return require_all || std::ranges::find(require_services, service) != require_services.end();
+    }
+
+    bool DeliveryPolicy::RequiresSignedSecrets(const std::string &service) const {
+        return require_all_secrets ||
+               std::ranges::find(require_secret_services, service) != require_secret_services.end();
     }
 
     const std::vector<Fingerprint> &DeliveryPolicy::PinnedSigners(const std::string &service) const {
@@ -301,47 +355,10 @@ namespace hkdfguard::delivery {
             policy.pinned_signers.emplace(service, std::move(fingerprints));
         }
 
-        // RequireSignedDelivery: REG_DWORD 0 or 1, or REG_MULTI_SZ of
-        // service names (rules 1, 2, 4, 5).
-        if (values.require_signed_delivery.has_value()) {
-            const RegistryValue &value = *values.require_signed_delivery;
-            if (value.type == REG_DWORD) {
-                const std::optional<uint32_t> v = AsDword(value);
-                if (!v.has_value() || *v > 1) {
-                    Invalid("RequireSignedDelivery must be a REG_DWORD 0 or 1, or a REG_MULTI_SZ of service names");
-                }
-                policy.require_all = *v == 1;
-            } else if (value.type == REG_MULTI_SZ) {
-                const std::optional<std::vector<std::wstring>> entries = AsMultiString(value);
-                if (!entries.has_value()) {
-                    Invalid("RequireSignedDelivery is a malformed REG_MULTI_SZ (an empty entry inside the list)");
-                }
-                for (const std::wstring &entry : *entries) {
-                    const std::string service = PolicyService(entry, "RequireSignedDelivery");
-                    if (std::ranges::find(policy.require_services, service) != policy.require_services.end()) {
-                        Invalid("RequireSignedDelivery names service \"" + service + "\" twice");
-                    }
-                    if (!policy.pinned_signers.contains(service)) {
-                        Invalid("RequireSignedDelivery names service \"" + service +
-                                "\", which has no PinnedSigners entry: it could receive no DEK at all. Pin its "
-                                "signers first");
-                    }
-                    policy.require_services.push_back(service);
-                }
-            } else {
-                Invalid("RequireSignedDelivery must be a REG_DWORD 0 or 1, or a REG_MULTI_SZ of service names");
-            }
-        }
-        if (policy.require_all && policy.pinned_signers.empty()) {
-            Invalid("RequireSignedDelivery is 1 (every service), but PinnedSigners pins no signer for any service: "
-                    "no service could receive a DEK at all");
-        }
-
-        // Rule 6: requiring envelopes where they can't be delivered.
-        if ((policy.require_all || !policy.require_services.empty()) && !capability.possible) {
-            Invalid("RequireSignedDelivery is set, but this host can't do envelope delivery (" + capability.why +
-                    "), so the services it covers could receive no DEK at all");
-        }
+        ApplyRequireValue(values.require_signed_delivery, "RequireSignedDelivery", "DEK", capability,
+                          policy.pinned_signers, policy.require_all, policy.require_services);
+        ApplyRequireValue(values.require_signed_secrets, "DeliveryRequireSignedSecrets", "secret", capability,
+                          policy.pinned_signers, policy.require_all_secrets, policy.require_secret_services);
         return policy;
     }
 
@@ -368,6 +385,7 @@ namespace hkdfguard::delivery {
         values.max_envelope_lifetime_seconds = ReadValue(key, kMaxLifetimeValue, unreadable);
         values.clock_skew_seconds = ReadValue(key, kClockSkewValue, unreadable);
         values.require_signed_delivery = ReadValue(key, kRequireValue, unreadable);
+        values.require_signed_secrets = ReadValue(key, kRequireSecretsValue, unreadable);
         RegCloseKey(key);
         values.policy_key_unreadable = unreadable;
 

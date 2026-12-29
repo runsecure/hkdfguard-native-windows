@@ -213,6 +213,33 @@ namespace hkdfguard::delivery {
             return sddl;
         }
 
+        // The names in the folder open as `folder`, which must have been
+        // opened with FILE_LIST_DIRECTORY. Read through the handle: nothing
+        // is looked up by path. Returns the Win32 error.
+        DWORD ListFolder(HANDLE folder, std::vector<std::wstring> &names) {
+            // Aligned for the FILE_ID_BOTH_DIR_INFO records it receives.
+            std::vector<uint64_t> buffer(64 * 1024 / sizeof(uint64_t));
+            const auto *const bytes = reinterpret_cast<const uint8_t *>(buffer.data());
+            FILE_INFO_BY_HANDLE_CLASS from = FileIdBothDirectoryRestartInfo;
+            while (GetFileInformationByHandleEx(folder, from, buffer.data(),
+                                                static_cast<DWORD>(buffer.size() * sizeof(uint64_t)))) {
+                from = FileIdBothDirectoryInfo;
+                size_t offset = 0;
+                while (true) {
+                    const auto *entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO *>(bytes + offset);
+                    if ((entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                        names.emplace_back(entry->FileName, entry->FileNameLength / sizeof(wchar_t));
+                    }
+                    if (entry->NextEntryOffset == 0) {
+                        break;
+                    }
+                    offset += entry->NextEntryOffset;
+                }
+            }
+            const DWORD error = GetLastError();
+            return error == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : error;
+        }
+
         std::wstring KeyFileName(const std::string &service, bool previous) {
             return Wide(service) + (previous ? L".dk-prev" : L".dk");
         }
@@ -394,13 +421,14 @@ namespace hkdfguard::delivery {
         return Acquire(std::move(file), path, "the delivery directory's key-management lock");
     }
 
-    std::optional<StateDir> DeliveryDir::OpenStateIfPresent() const {
+    std::optional<StateDir> DeliveryDir::OpenStateIfPresent(bool to_list) const {
         StateDir state;
         state.path_ = path_ + L"\\" + kStateDirName;
         const std::string shown = Utf8(state.path_);
         DWORD error = 0;
-        if (!OpenRelative(chain_.parent(), kStateDirName, READ_CONTROL, kShareAll, FILE_OPEN, FILE_DIRECTORY_FILE,
-                          nullptr, state.handle_, error)) {
+        const ACCESS_MASK access = to_list ? READ_CONTROL | FILE_LIST_DIRECTORY : READ_CONTROL;
+        if (!OpenRelative(chain_.parent(), kStateDirName, access, kShareAll, FILE_OPEN, FILE_DIRECTORY_FILE, nullptr,
+                          state.handle_, error)) {
             if (NotFound(error)) {
                 return std::nullopt;
             }
@@ -438,8 +466,8 @@ namespace hkdfguard::delivery {
         return std::move(*state);
     }
 
-    std::optional<ReplayState> StateDir::ReadState(const std::string &service) const {
-        const std::wstring name = Wide(service) + L".state";
+    std::optional<ReplayState> StateDir::ReadState(const std::string &item) const {
+        const std::wstring name = Wide(item) + L".state";
         const std::string what = "replay state file " + Utf8(path_ + L"\\" + name);
         Handle file;
         DWORD error = 0;
@@ -464,13 +492,13 @@ namespace hkdfguard::delivery {
         return parsed;
     }
 
-    void StateDir::WriteState(const std::string &service, const ReplayState &state) const {
-        const std::wstring name = Wide(service) + L".state";
+    void StateDir::WriteState(const std::string &item, const ReplayState &state) const {
+        const std::wstring name = Wide(item) + L".state";
         const std::vector<uint8_t> bytes = SerializeState(state);
         std::string why;
         if (WriteReplacing(handle_.get(), name, bytes, true, why) != ERROR_SUCCESS) {
             Fail(HKDFGUARD_ERR_PROVIDER_ERROR,
-                 "the envelope could not be recorded in " + Utf8(path_ + L"\\" + name) + ": " + why);
+                 "the delivery could not be recorded in " + Utf8(path_ + L"\\" + name) + ": " + why);
         }
     }
 
@@ -496,7 +524,28 @@ namespace hkdfguard::delivery {
 
     std::vector<std::string> StateDir::RemoveServiceFiles(const std::string &service) const {
         std::vector<std::string> problems;
-        for (const std::wstring &name : {Wide(service) + L".state", Wide(service) + L".lock"}) {
+        std::vector<std::wstring> mine = {Wide(service) + L".state", Wide(service) + L".lock"};
+        // The secrets' states, by the names that are there: the secrets'
+        // names are not recorded anywhere else.
+        std::vector<std::wstring> names;
+        const DWORD error = ListFolder(handle_.get(), names);
+        if (error != ERROR_SUCCESS) {
+            problems.push_back(Utf8(path_) + " could not be listed: " + Win32Text(error) + ". Delete " + service +
+                               "@*.state there by hand");
+        }
+        for (const std::wstring &name : names) {
+            std::string narrow;
+            for (const wchar_t ch : name) {
+                // Outside ASCII, '?', which is in no name this library writes.
+                narrow.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+            }
+            // Names on NTFS keep their case but don't differ by it; only the
+            // lower-case spelling this library writes is taken as its own.
+            if (IsStateFileOf(service, narrow) && name != mine.front()) {
+                mine.push_back(name);
+            }
+        }
+        for (const std::wstring &name : mine) {
             std::string why;
             try {
                 RemoveChild(handle_.get(), name, why);
@@ -525,7 +574,7 @@ namespace hkdfguard::delivery {
                     problems.push_back(std::string(e.what()) + ". Delete it by hand");
                 }
             }
-            const std::optional<StateDir> state = dir->OpenStateIfPresent();
+            const std::optional<StateDir> state = dir->OpenStateIfPresent(/*to_list=*/true);
             if (state.has_value()) {
                 for (std::string &problem : state->RemoveServiceFiles(service)) {
                     problems.push_back(std::move(problem));
