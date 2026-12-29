@@ -499,7 +499,8 @@ set_tests_properties(cli_v2 PROPERTIES
 )
 
 # test_cli_delivery.ps1: hkdfguard.exe's envelope delivery commands
-# (docs/specs/dek-delivery-v1.md section 8). The pipeline commands, against
+# (docs/specs/dek-delivery-v1.md section 8), and protect
+# (docs/specs/secret-delivery-v1.md section 8.2). The pipeline commands, against
 # the spec's vectors, and wrap's envelope refusals at any privilege level;
 # elevated, the whole host flow on the software key store, with every policy
 # value it sets restored.
@@ -509,6 +510,7 @@ add_test(
             -File "${CMAKE_CURRENT_SOURCE_DIR}/test_cli_delivery.ps1"
             -CliExePath "$<TARGET_FILE:hkdfguard-cli>"
             -VectorsPath "${CMAKE_CURRENT_SOURCE_DIR}/../docs/specs/dek-delivery-v1-vectors.json"
+            -SecretVectorsPath "${CMAKE_CURRENT_SOURCE_DIR}/../docs/specs/secret-delivery-v1-vectors.json"
 )
 set_tests_properties(cli_delivery PROPERTIES
     ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
