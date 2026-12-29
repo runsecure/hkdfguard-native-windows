@@ -94,12 +94,13 @@ namespace hkdfguard {
         return true;
     }
 
-    std::string_view RequireSecretName(const char *secret_name) {
+    std::string RequireSecretName(const char *secret_name) {
         if (secret_name == nullptr) {
             throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT, "secret_name is null");
         }
-        // Bounded, as NormalizeServiceInto's read is.
-        const std::string_view name(secret_name, strnlen(secret_name, kMaxSecretNameLen + 1));
+        // Bounded, as NormalizeServiceInto's read is. Copied before it is
+        // checked: the buffer is the caller's, who may change it.
+        std::string name(secret_name, strnlen(secret_name, kMaxSecretNameLen + 1));
         if (!IsValidSecretName(name)) {
             throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT,
                                  "secret_name must be 1 to 64 characters, each a-z, 0-9, '.', '_' or '-'");

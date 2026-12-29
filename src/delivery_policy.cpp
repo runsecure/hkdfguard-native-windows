@@ -3,7 +3,7 @@
 #include "../include/hkdfguard.h"
 #include "delivery_crypto.h" // DeliverySupported
 #include "hkdf_errors.h"
-#include "policy.h"          // LoadPayloadVersionPolicy
+#include "policy.h"          // LoadPayloadVersionPolicy, IsPolicyValueName
 #include "service_name.h"    // NormalizeService
 
 #include <windows.h>
@@ -16,6 +16,7 @@ namespace hkdfguard::delivery {
     namespace {
         constexpr wchar_t kPolicyKey[] = L"Software\\Policies\\HkdfGuard";
         constexpr wchar_t kPinnedSignersKey[] = L"Software\\Policies\\HkdfGuard\\PinnedSigners";
+        constexpr wchar_t kPinnedSignersName[] = L"PinnedSigners";
         constexpr wchar_t kKeyDirValue[] = L"DeliveryKeyDir";
         constexpr wchar_t kMaxLifetimeValue[] = L"DeliveryMaxEnvelopeLifetimeSeconds";
         constexpr wchar_t kClockSkewValue[] = L"DeliveryClockSkewSeconds";
@@ -232,6 +233,30 @@ namespace hkdfguard::delivery {
             }
             return value;
         }
+
+        // The names of `key`'s values, or of its subkeys, into `names`.
+        // False if they can't all be listed.
+        bool ListNames(HKEY key, bool subkeys, std::vector<std::wstring> &names) {
+            std::wstring name(16384, L'\0'); // the registry's own limit on a value name; a key's is shorter
+            for (DWORD index = 0;; ++index) {
+                DWORD len = static_cast<DWORD>(name.size());
+                const LONG status =
+                    subkeys ? RegEnumKeyExW(key, index, name.data(), &len, nullptr, nullptr, nullptr, nullptr)
+                            : RegEnumValueW(key, index, name.data(), &len, nullptr, nullptr, nullptr, nullptr);
+                if (status == ERROR_NO_MORE_ITEMS) {
+                    return true;
+                }
+                if (status != ERROR_SUCCESS) {
+                    return false;
+                }
+                names.emplace_back(name.data(), len);
+            }
+        }
+
+        // Whether two registry names are the same name.
+        bool SameName(const std::wstring &a, const wchar_t *b) {
+            return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b, -1, TRUE) == CSTR_EQUAL;
+        }
     } // namespace
 
     RegistryValue RegistryValue::Dword(uint32_t value) {
@@ -279,6 +304,27 @@ namespace hkdfguard::delivery {
         return it == pinned_signers.end() ? kNone : it->second;
     }
 
+    std::vector<std::wstring> UnknownPolicyNames(const std::vector<std::wstring> &value_names,
+                                                 const std::vector<std::wstring> &subkey_names) {
+        static constexpr const wchar_t *kDeliveryValues[] = {kKeyDirValue, kMaxLifetimeValue, kClockSkewValue,
+                                                             kRequireValue, kRequireSecretsValue};
+        std::vector<std::wstring> unknown;
+        for (const std::wstring &name : value_names) {
+            const bool known = std::ranges::any_of(
+                                   kDeliveryValues, [&](const wchar_t *value) { return SameName(name, value); }) ||
+                               IsPolicyValueName(name);
+            if (!known) {
+                unknown.push_back(name.empty() ? L"(Default)" : name);
+            }
+        }
+        for (const std::wstring &name : subkey_names) {
+            if (!SameName(name, kPinnedSignersName)) {
+                unknown.push_back(name + L"\\");
+            }
+        }
+        return unknown;
+    }
+
     DeliveryPolicy ValidateDeliveryPolicy(const DeliveryPolicyValues &values, const DeliveryCapability &capability,
                                           const std::wstring &default_key_dir) {
         if (values.policy_key_unreadable) {
@@ -286,7 +332,13 @@ namespace hkdfguard::delivery {
         }
         DeliveryPolicy policy;
 
-        // Rule 1: types and ranges.
+        // Rule 1: unknown names, types and ranges.
+        if (!values.unknown_names.empty()) {
+            Invalid("\"" + Narrow(values.unknown_names.front()) +
+                    "\" is not a setting this version of HkdfGuard has. Correct its spelling or remove it "
+                    "(RequireSignedDelivery requires signed DEKs, DeliveryRequireSignedSecrets signed secrets, and "
+                    "each service's signers are a value of the PinnedSigners key)");
+        }
         if (values.key_dir.has_value()) {
             const std::optional<std::wstring> dir = AsString(*values.key_dir);
             if (!dir.has_value()) {
@@ -372,7 +424,8 @@ namespace hkdfguard::delivery {
 #endif
         DeliveryPolicyValues values;
         HKEY key = nullptr;
-        LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPolicyKey, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key);
+        constexpr REGSAM kAccess = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY;
+        LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPolicyKey, 0, kAccess, &key);
         if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
             return values; // no policy at all: every default
         }
@@ -386,11 +439,17 @@ namespace hkdfguard::delivery {
         values.clock_skew_seconds = ReadValue(key, kClockSkewValue, unreadable);
         values.require_signed_delivery = ReadValue(key, kRequireValue, unreadable);
         values.require_signed_secrets = ReadValue(key, kRequireSecretsValue, unreadable);
+        std::vector<std::wstring> value_names;
+        std::vector<std::wstring> subkey_names;
+        if (!ListNames(key, false, value_names) || !ListNames(key, true, subkey_names)) {
+            unreadable = true;
+        }
         RegCloseKey(key);
+        values.unknown_names = UnknownPolicyNames(value_names, subkey_names);
         values.policy_key_unreadable = unreadable;
 
         HKEY pins = nullptr;
-        status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPinnedSignersKey, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &pins);
+        status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPinnedSignersKey, 0, kAccess, &pins);
         if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
             return values;
         }
@@ -398,25 +457,23 @@ namespace hkdfguard::delivery {
             values.pinned_signers_unreadable = true;
             return values;
         }
-        for (DWORD index = 0;; ++index) {
-            std::wstring name(16384, L'\0'); // the registry's own limit on a value name
-            DWORD name_len = static_cast<DWORD>(name.size());
-            status = RegEnumValueW(pins, index, name.data(), &name_len, nullptr, nullptr, nullptr, nullptr);
-            if (status == ERROR_NO_MORE_ITEMS) {
-                break;
-            }
-            if (status != ERROR_SUCCESS) {
-                values.pinned_signers_unreadable = true;
-                break;
-            }
-            const std::wstring value_name(name.data(), name_len);
+        std::vector<std::wstring> pin_names;
+        std::vector<std::wstring> pin_subkeys;
+        if (!ListNames(pins, false, pin_names) || !ListNames(pins, true, pin_subkeys)) {
+            values.pinned_signers_unreadable = true;
+        }
+        // Pins are values. A key made for a service here pins nobody.
+        for (const std::wstring &name : pin_subkeys) {
+            values.unknown_names.push_back(std::wstring(kPinnedSignersName) + L"\\" + name + L"\\");
+        }
+        for (const std::wstring &name : pin_names) {
             bool value_unreadable = false;
-            std::optional<RegistryValue> value = ReadValue(pins, value_name.c_str(), value_unreadable);
+            std::optional<RegistryValue> value = ReadValue(pins, name.c_str(), value_unreadable);
             if (value_unreadable || !value.has_value()) {
                 values.pinned_signers_unreadable = true;
                 break;
             }
-            values.pinned_signers.emplace_back(value_name, std::move(*value));
+            values.pinned_signers.emplace_back(name, std::move(*value));
         }
         RegCloseKey(pins);
         return values;

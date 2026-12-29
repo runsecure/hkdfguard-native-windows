@@ -35,14 +35,16 @@
 //       Read-only: never creates or deletes a key.
 //
 //   wrap --key-file-path|-kf <path> --service-name|-sn <name> \
-//        (--dek-stdin | --dek-file <path>) [--group|-g <name>] [--force|-f]
+//        (--dek-stdin | --dek-file <path>) [--group|-g <name>] [--force|-f] \
+//        [--fingerprint|-fp <hex>]
 //       Calls hkdfguard_wrap_dek against the service's *existing* KEK and
 //       writes the wrapped payload to <path>. Never provisions a KEK - if
 //       none exists yet for this service, this fails with KEK_NOT_FOUND and
 //       a hint to run "provision" first. The DEK (32 raw bytes,
 //       base64-encoded) is read from stdin or a file, never from argv, so it
 //       is not visible to other processes via a command-line/process listing
-//       (e.g. a WMI query).
+//       (e.g. a WMI query). Prints the fingerprint of the KEK used; with
+//       --fingerprint, writes nothing unless it is that one.
 //
 //   protect --service-name|-sn <name> --secret-name|-sid <name> \
 //           (--secret-stdin | --secret-file <path>) [--base64] |
@@ -289,6 +291,9 @@ namespace {
         std::string serviceName;
     };
 
+    constexpr size_t kFingerprintLen = HKDFGUARD_KEK_FINGERPRINT_LEN;
+    using Fingerprint = std::array<uint8_t, kFingerprintLen>;
+
     struct WrapArgs {
         std::string keyFilePath;
         std::string serviceName;
@@ -300,12 +305,10 @@ namespace {
         // signed, ML-KEM-encrypted envelope (docs/specs/dek-delivery-v1.md).
         bool dekEnvelopeStdin = false;
         std::optional<std::string> dekEnvelopeFile;
+        std::optional<Fingerprint> fingerprint; // the KEK the DEK must be wrapped under
 
         [[nodiscard]] bool envelope() const { return dekEnvelopeStdin || dekEnvelopeFile.has_value(); }
     };
-
-    constexpr size_t kFingerprintLen = HKDFGUARD_KEK_FINGERPRINT_LEN;
-    using Fingerprint = std::array<uint8_t, kFingerprintLen>;
 
     // `protect`: wrap, for a secret (a password) bound to a secret name.
     struct ProtectArgs {
@@ -391,7 +394,7 @@ namespace {
             L"  %ls provision --service-name|-sn <name>\n"
             L"  %ls wrap --key-file-path|-kf <path> --service-name|-sn <name>\n"
             L"       (--dek-stdin | --dek-file <path> | --dek-envelope-stdin | --dek-envelope-file <path>)\n"
-            L"       [--group|-g <name>] [--force|-f]\n"
+            L"       [--group|-g <name>] [--force|-f] [--fingerprint|-fp <hex>]\n"
             L"  %ls protect --service-name|-sn <name> --secret-name|-sid <name>\n"
             L"       (--secret-stdin | --secret-file <path>) [--base64]\n"
             L"        | --secret-envelope-stdin | --secret-envelope-file <path>\n"
@@ -423,7 +426,8 @@ namespace {
             L"           version: 2 (post-quantum) unless ClassicalMode is 1.\n"
             L"wrap       wraps a DEK under the service's existing KEK and writes the payload to\n"
             L"           --key-file-path, readable by its owner only, or also by --group's\n"
-            L"           members (read-only). Fails if the KEK has not been provisioned.\n"
+            L"           members (read-only). Fails if the KEK has not been provisioned. With\n"
+            L"           --fingerprint, writes nothing unless that is the KEK used.\n"
             L"protect    wraps a secret (a password, 1 to 256 bytes) under the service's existing\n"
             L"           KEK, bound to --secret-name (lowercase letters, digits, '.', '_', '-'),\n"
             L"           which must be given again to unwrap it. Writes it to --key-file-path as\n"
@@ -595,6 +599,33 @@ namespace {
         return ParseOutcome::Run;
     }
 
+    // Exactly 64 hex digits, either case. No separators or prefixes: the
+    // value is meant to be pasted from provision's output, and a strict
+    // format keeps a truncated paste from ever looking valid.
+    Fingerprint ParseFingerprintHex(const std::string &text) {
+        if (text.size() != kFingerprintLen * 2) {
+            throw CliError(
+                "--fingerprint must be exactly " + std::to_string(kFingerprintLen * 2) + " hex characters, got " +
+                std::to_string(text.size()));
+        }
+        auto nibble = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        Fingerprint bytes{};
+        for (size_t i = 0; i < kFingerprintLen; ++i) {
+            int hi = nibble(text[2 * i]);
+            int lo = nibble(text[2 * i + 1]);
+            if (hi < 0 || lo < 0) {
+                throw CliError("--fingerprint must contain only hex characters (0-9, a-f, A-F)");
+            }
+            bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+        }
+        return bytes;
+    }
+
     // Same argv[2]-onward convention as ParseProvisionArgs above.
     ParseOutcome ParseWrapArgs(int argc, char *argv[], WrapArgs &out) {
         std::optional<std::string> keyFilePath;
@@ -605,6 +636,7 @@ namespace {
         std::optional<std::string> dekFile;
         bool dekEnvelopeStdin = false;
         std::optional<std::string> dekEnvelopeFile;
+        std::optional<std::string> fingerprintText;
         // Rejects a second DEK source rather than letting the last one win:
         // silently ignoring one of two explicitly requested inputs is exactly
         // the kind of ambiguity that leads to wrapping the wrong key.
@@ -678,6 +710,11 @@ namespace {
                     throw CliError("--group must not be empty");
                 }
                 SetOnce(groupName, "--group", value);
+            } else if (arg == "--fingerprint" || arg == "-fp") {
+                if (i + 1 >= argc) {
+                    throw CliError(arg + " requires a value");
+                }
+                SetOnce(fingerprintText, "--fingerprint", std::string(argv[++i]));
             } else {
                 throw CliError("unrecognized argument for `wrap`: " + ShownArgument(arg));
             }
@@ -699,34 +736,8 @@ namespace {
         out.dekFile = dekFile;
         out.dekEnvelopeStdin = dekEnvelopeStdin;
         out.dekEnvelopeFile = dekEnvelopeFile;
+        if (fingerprintText) out.fingerprint = ParseFingerprintHex(*fingerprintText);
         return ParseOutcome::Run;
-    }
-
-    // Exactly 64 hex digits, either case. No separators or prefixes: the
-    // value is meant to be pasted from provision's output, and a strict
-    // format keeps a truncated paste from ever looking valid.
-    Fingerprint ParseFingerprintHex(const std::string &text) {
-        if (text.size() != kFingerprintLen * 2) {
-            throw CliError(
-                "--fingerprint must be exactly " + std::to_string(kFingerprintLen * 2) + " hex characters, got " +
-                std::to_string(text.size()));
-        }
-        auto nibble = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-            return -1;
-        };
-        Fingerprint bytes{};
-        for (size_t i = 0; i < kFingerprintLen; ++i) {
-            int hi = nibble(text[2 * i]);
-            int lo = nibble(text[2 * i + 1]);
-            if (hi < 0 || lo < 0) {
-                throw CliError("--fingerprint must contain only hex characters (0-9, a-f, A-F)");
-            }
-            bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
-        }
-        return bytes;
     }
 
     // Reads a flag's value (argv[i + 1]), refusing a missing or empty one.
@@ -4142,6 +4153,27 @@ namespace {
                                 : std::string("owner read/write");
     }
 
+    // Checks that `wrapped` was made under the KEK --fingerprint names, if it
+    // was given, and returns the line that reports the KEK used. Called before
+    // the payload is written anywhere: under PreferTpm the KEK can be the
+    // software one a TPM failure fell back to, and this is what tells the
+    // operator, or stops it. `what` is "the DEK" or "the secret".
+    std::string ConfirmFingerprint(const std::vector<uint8_t> &wrapped, const std::optional<Fingerprint> &expected,
+                                   const std::string &service, const std::string &what) {
+        // Every payload ends in its KEK's fingerprint, inside what its tag
+        // authenticates.
+        Fingerprint used{};
+        std::copy(wrapped.end() - static_cast<ptrdiff_t>(kFingerprintLen), wrapped.end(), used.begin());
+        if (expected && used != *expected) {
+            throw CliError("fingerprint mismatch for service \"" + service + "\": the service's KEK is " +
+                           HexString(used) + ", not " + HexString(*expected) + "; nothing was written -- " + what +
+                           " was NOT committed to that key");
+        }
+        return "fingerprint: " + HexString(used) +
+               (expected ? " (confirmed)"
+                         : " -- confirm it matches the one recorded when this service was provisioned");
+    }
+
     void RunWrapEnvelope(const WrapArgs &args, const KeyFileTarget &target, const std::string &service);
 
     void RunWrap(WrapArgs &args) {
@@ -4217,10 +4249,12 @@ namespace {
         // still validated first.
         RequireMayPersistKeyFiles();
 
+        const std::string fingerprint = ConfirmFingerprint(wrapped, args.fingerprint, service, "the DEK");
         const std::string access = WriteKeyFile(target, wrapped);
         Printf(
             stdout, "wrapped key written to %s (%zu bytes, %s, service \"%s\")\n",
             target.path.c_str(), wrapped.size(), access.c_str(), service.c_str());
+        Printf(stdout, "%s\n", fingerprint.c_str());
     }
 
     // Why the library refused a delivery, before anything was written.
@@ -4271,11 +4305,15 @@ namespace {
         }
 
         const std::vector<uint8_t> wrapped(payload.begin(), payload.end());
+        // Dropping `pending` on a mismatch records nothing: the envelope may
+        // be delivered again.
+        const std::string fingerprint = ConfirmFingerprint(wrapped, args.fingerprint, service, "the DEK");
         const std::string access = WriteKeyFile(target, wrapped);
         CommitDelivery(*pending, "the wrapped key was written to " + target.path, kSealedDek);
 
         Printf(stdout, "wrapped key written to %s (%zu bytes, %s, service \"%s\")\n", target.path.c_str(),
                wrapped.size(), access.c_str(), service.c_str());
+        Printf(stdout, "%s\n", fingerprint.c_str());
         Printf(stdout, "%s\n", DeliveredIn("envelope", *pending).c_str());
     }
 
@@ -4340,20 +4378,9 @@ namespace {
             wrapped = WrapSecret(service, args.secretName, scratch.decoded(), scratch.decodedLen);
         }
 
-        // Every payload ends in its KEK's fingerprint, inside what its tag
-        // authenticates. Dropping `pending` on a failure from here on records
-        // nothing: the sealed secret may be delivered again.
-        Fingerprint used{};
-        std::copy(wrapped.end() - static_cast<ptrdiff_t>(kFingerprintLen), wrapped.end(), used.begin());
-        if (args.fingerprint && used != *args.fingerprint) {
-            throw CliError("fingerprint mismatch for service \"" + service + "\": the service's KEK is " +
-                           HexString(used) + ", not " + HexString(*args.fingerprint) +
-                           "; nothing was written -- the secret was NOT committed to that key");
-        }
-        const std::string fingerprint =
-            "fingerprint: " + HexString(used) +
-            (args.fingerprint ? " (confirmed)"
-                              : " -- confirm it matches the one recorded when this service was provisioned");
+        // Dropping `pending` on a failure from here on records nothing: the
+        // sealed secret may be delivered again.
+        const std::string fingerprint = ConfirmFingerprint(wrapped, args.fingerprint, service, "the secret");
 
         if (target) {
             const std::string access = WriteKeyFile(*target, wrapped);

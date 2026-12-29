@@ -618,10 +618,13 @@ blind, so keep that key for this one purpose.
 
 ```powershell
 & $exe wrap -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn myapp `
-    --dek-envelope-file myapp.envelope --group App_1234 --force
+    --dek-envelope-file myapp.envelope --group App_1234 --force `
+    --fingerprint <the KEK's fingerprint, from provision>
 ```
 
-`wrap` prints the envelope's ID and its signer, and writes event 1015. Deliver a
+With `--fingerprint`, nothing is written and the envelope stays usable unless the DEK was
+wrapped under that KEK, so a TPM failure can't quietly put it under a software KEK.
+`wrap` prints the KEK's fingerprint, the envelope's ID and its signer, and writes event 1015. Deliver a
 service's envelopes in the order they were sealed: an envelope that is already used, or
 older than one already used, is refused as replayed.
 
@@ -659,10 +662,14 @@ arrive in any order; two versions of one secret must arrive in the order they we
 - Any invalid value makes **every** `wrap`, `protect` and delivery-key command fail with
   `POLICY_INVALID` (event 2004), plaintext included, until it is fixed. The message
   names the value.
+- A name HkdfGuard doesn't know counts as invalid too, anywhere under
+  `HKLM\Software\Policies\HkdfGuard`: a misspelled setting is reported, not ignored. The
+  two names above differ in form, so copy them: `RequireSignedDelivery`, but
+  `DeliveryRequireSignedSecrets`.
 - `RequireSignedDelivery` and `DeliveryRequireSignedSecrets` are deployment controls, not
   security boundaries. `hkdfguard.exe` enforces them; an application calling
   `hkdfguard_wrap_dek` or `hkdfguard_wrap_secret` is not bound by them.
-- Upgrade HkdfGuard before setting either: older versions ignore them.
+- Upgrade HkdfGuard before setting a value that is new in a version.
 
 ### The delivery folder
 

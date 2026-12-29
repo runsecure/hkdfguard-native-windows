@@ -1631,7 +1631,11 @@ its name, so its payload opens under no other name and never as a DEK.
   afterwards (test seam `TestLastMapping`).
 - **Plaintext refusal.** `RequireSignedDelivery` refuses a plaintext DEK, and
   `DeliveryRequireSignedSecrets` a plaintext secret, before it is read, with event 2013. The policy rules of spec §6 hold, including that a requirement
-  without pins is invalid.
+  without pins is invalid, and that a value or subkey no part of the policy has is: a
+  misspelled requirement is refused, not ignored.
+- **The KEK used is named.** `wrap` and `protect` print the KEK's fingerprint and, with
+  `--fingerprint`, write and record nothing under any other. That is the operator's control
+  over `PreferTpm`'s software fallback, which is otherwise a design decision.
 - **Exports.** `HkdfGuard.dll` exports no delivery function. The delivery sources are linked into
   `hkdfguard.exe` and the tests only.
 - **File replacement.** Delivery files are replaced by renaming through the file's own

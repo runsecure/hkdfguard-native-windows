@@ -771,8 +771,12 @@ away from other processes.
 
   ```
   hkdfguard.exe wrap --key-file-path|-kf <path> --service-name|-sn <name> (--dek-stdin | --dek-file <path>)
-                     [--group|-g <name>] [--force|-f]
+                     [--group|-g <name>] [--force|-f] [--fingerprint|-fp <hex>]
   ```
+
+  `wrap` prints the fingerprint of the KEK it used. `--fingerprint` writes nothing unless
+  that is the KEK, and leaves an envelope's delivery unrecorded: under `PreferTpm`, it is
+  how to be sure a TPM failure didn't put the DEK under a software KEK.
 
   The wrapped **file's** Windows ACL is protected (nothing inherited) and grants the
   owner read/write and no one else. The owner is the token owner, so Administrators when
@@ -793,7 +797,7 @@ away from other processes.
   KEK key-use group. As for a
   key-use group, the group must be on this host (a local group, `BUILTIN`, `NT AUTHORITY`
   or `NT SERVICE`): a domain group is refused, since its members could never be granted
-  the KEK to unwrap the file. Repeating any flag (`-kf`, `-sn`, `-g`, `-f`, the DEK source)
+  the KEK to unwrap the file. Repeating any flag (`-kf`, `-sn`, `-g`, `-f`, `-fp`, the DEK source)
   is a usage error rather than the last value winning.
 
   `--key-file-path` must be a real local file reached through real directories. A
@@ -975,6 +979,9 @@ Applications see no difference.
 - The delivery code is in `hkdfguard.exe` only. `HkdfGuard.dll` exports none of it.
 - An envelope is refused from its sender's `--expires-in` on, and from the age
   `DeliveryMaxEnvelopeLifetimeSeconds` (an hour by default) on, whichever comes first.
+- An unknown value name or subkey under `HKLM\Software\Policies\HkdfGuard` makes `wrap`,
+  `protect` and the `delivery-key` commands fail with `POLICY_INVALID`, so a misspelled
+  setting is never silently ignored.
 - `RequireSignedDelivery` makes the CLI refuse plaintext DEKs for some services or all of
   them (status -138, event 2013). It does not stop an application that calls
   `hkdfguard_wrap_dek` itself.

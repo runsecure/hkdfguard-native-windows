@@ -712,7 +712,8 @@ namespace hkdfguard::delivery {
                 // A first wrap: stamped now, never with the envelope's
                 // created_at (spec section 17.1).
                 if (kind == Kind::Secret) {
-                    // The block is encrypted where it lies, never copied.
+                    // Encrypted straight from the mapping: the plaintext
+                    // block is never copied, and only ciphertext leaves it.
                     if (!SecretLengthOfBlock(secrets.block()).has_value()) {
                         Refuse(HKDFGUARD_ERR_ENVELOPE_MALFORMED,
                                "what the sealed secret holds is not a padded secret, so whatever sealed it is not a "

@@ -18,9 +18,11 @@ Section numbers below are this document's; "spec §n" means the Linux specificat
 
 - Envelope delivery is a feature of `hkdfguard.exe` only. The delivery sources
   (`src/delivery_*.cpp`) are compiled into the tool and the tests, **never** into
-  `HkdfGuard.dll`. The DLL exports nothing new (R2); `include/hkdfguard.h` gains only
-  the reason codes −128 to −138. `wrap_core.cpp`, the one wrap both paths share (R3),
-  is compiled into both.
+  `HkdfGuard.dll`. Delivery adds no export to the DLL (R2); `include/hkdfguard.h` gains
+  only the reason codes −128 to −139. `wrap_core.cpp`, the one wrap both paths share (R3),
+  is compiled into both. (The DLL's three functions for secrets, `hkdfguard_wrap_secret`,
+  `hkdfguard_unwrap_secret` and `hkdfguard_open_secret_file`, are not delivery's: they
+  wrap, unwrap and read a protected secret however it arrived.)
 - The plaintext path (`wrap --dek-stdin | --dek-file`) is unchanged unless
   `RequireSignedDelivery` covers the service (§3).
 - The vectors in `dek-delivery-v1-vectors.json` are reproduced byte for byte
@@ -64,6 +66,11 @@ Linux's `[delivery]` table becomes values under `HKLM\Software\Policies\HkdfGuar
   invalid: `HKDFGUARD_ERR_POLICY_INVALID`, event 2004, with a message naming the value
   and the service. Until it is fixed, every delivery-key command and every `wrap`
   (plaintext included) fails. In particular:
+  - the `[delivery]` table's unknown-key rule covers the whole of
+    `HKLM\Software\Policies\HkdfGuard`, which these values share with the library's other
+    settings. A value that is no setting of this version, delivery's or otherwise, a subkey
+    other than `PinnedSigners`, or any subkey of `PinnedSigners` makes the policy invalid.
+    Names compare ignoring case. The DLL still ignores a name it does not know;
   - each service named in `RequireSignedDelivery`'s list, and every service when it is
     1, must have pins. When it is 1, at least one `PinnedSigners` value must exist;
   - `RequireSignedDelivery` that requires anything is invalid on a host that cannot
@@ -76,8 +83,8 @@ Linux's `[delivery]` table becomes values under `HKLM\Software\Policies\HkdfGuar
   ```
 
   To pin more than one signer, separate the fingerprints with `\0` in `/d`.
-- Update the library before the policy. An older library ignores these values, so a
-  `RequireSignedDelivery` set before the upgrade is not enforced until it lands.
+- Update the library before the policy. A version older than a value refuses the policy
+  that sets it, as it does any unknown name.
 
 ## 4. Cryptography and memory
 
@@ -137,7 +144,9 @@ fingerprint   32   the KEK's fingerprint
 <key_dir>\<service>.dk           current delivery key
 <key_dir>\<service>.dk-prev      previous delivery key, after a rotation
 <key_dir>\state\                 as above, plus HkdfGuardDeployers: modify
-<key_dir>\state\<service>.state  replay state
+<key_dir>\state\<service>.state  replay state, of the service's DEKs
+<key_dir>\state\<service>@<secret name>.state
+                                 replay state, of one of its secrets (§10)
 <key_dir>\state\<service>.lock   the service's delivery lock
 ```
 
@@ -176,6 +185,12 @@ The commands and their checks are those of spec §8, with Windows paths and ACLs
 | `seal-dek` | the pipeline | `--out` (and with `--unsigned`, `--message-out` and `--mu-out`), owner only |
 | `attach-signature` | the pipeline | `--out`, owner only |
 | `wrap --dek-envelope-stdin\|--dek-envelope-file` | a deployer, as for a plaintext `wrap` | the key file, as for a plaintext `wrap` |
+
+- `wrap` prints the fingerprint of the KEK it used, for a plaintext DEK and an envelope
+  alike. With `--fingerprint`, any other KEK is an error, found before the key file is
+  written and the envelope recorded (spec §7.1 step 10), so the envelope can be delivered
+  again. Under `PreferTpm` this is what stops a delivery to a software KEK that is used
+  because the TPM could not be.
 
 - No output file is ever replaced: each is created with `FILE_CREATE`, relative to its
   folder's handle, with a protected DACL set at creation: the

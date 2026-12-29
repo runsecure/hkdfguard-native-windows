@@ -298,7 +298,8 @@ namespace hkdfguard::delivery {
     // the magic, version and suite, and the exact length its wrapped_len
     // implies, which must be kWrappedSeedLen, whose own version, reserved
     // bytes and KeyId must be those this library writes. Whether `ek` is a
-    // valid ML-KEM-1024 key is the caller's check (delivery_crypto.h).
+    // valid ML-KEM-1024 key is the caller's check (EncapsulationKeyIsValid,
+    // which DeliveryDir::ReadKeyFile makes): this file uses no cryptography.
     std::optional<DeliveryKeyFile> ParseKeyFile(std::span<const uint8_t> bytes, std::string &why);
 
     // ---- The replay state file (section 5.3) ----------------------------

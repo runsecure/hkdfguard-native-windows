@@ -114,6 +114,10 @@ try {
     Check ($r.ExitCode -eq 2) "wrap: two envelope sources is a usage error"
     $r = Run-Cli @("wrap", "-kf", (Join-Path $workDir "k.bin"), "-sn", "svc")
     Check (($r.ExitCode -eq 2) -and ($r.Err -match "--dek-envelope-stdin or --dek-envelope-file")) "wrap: no DEK source names the envelope sources too"
+    $r = Run-Cli @("wrap", "-kf", (Join-Path $workDir "k.bin"), "-sn", "svc", "--dek-stdin", "-fp", "abc")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "--fingerprint must be exactly 64 hex characters")) "wrap: a --fingerprint that is not 64 hex characters is a usage error"
+    $r = Run-Cli @("wrap", "-kf", (Join-Path $workDir "k.bin"), "-sn", "svc", "--dek-stdin", "-fp", ("00" * 32), "--fingerprint", ("00" * 32))
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "give --fingerprint at most once")) "wrap: --fingerprint twice is a usage error"
 
     # ---- protect's usage: exactly one source, exactly one output. ----
     $protect = @("protect", "-sn", "svc", "-sid", "db.password")
@@ -281,7 +285,7 @@ try {
 
     $policyKey = "HKLM:\Software\Policies\HkdfGuard"
     $pinKey = "$policyKey\PinnedSigners"
-    $names = "ClassicalMode", "KeyStoragePolicy", "DeliveryKeyDir", "RequireSignedDelivery", "DeliveryRequireSignedSecrets"
+    $names = "ClassicalMode", "KeyStoragePolicy", "DeliveryKeyDir", "RequireSignedDelivery", "DeliveryRequireSignedSecrets", "RequireSignedSecrets"
     $saved = @{}
     if (-not (Test-Path $policyKey)) { New-Item -Path $policyKey -Force | Out-Null }
     foreach ($name in $names) {
@@ -422,8 +426,12 @@ try {
         HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_SIGNER_UNTRUSTED") -and -not (Test-Path $hostKey)) "host: an envelope from a signer not pinned is refused, nothing written"
         if (-not (Test-Path $pinKey)) { New-Item -Path $pinKey -Force | Out-Null }
         New-ItemProperty -Path $pinKey -Name $service -PropertyType MultiString -Value @($signerFp) -Force | Out-Null
-        $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed)
-        HostCheck (($r.ExitCode -eq 0) -and ($r.Out -match "wrapped key written") -and ($r.Out -match "delivered in envelope [0-9a-f]{32}, signed by $signerFp")) "host: pinned, the envelope is wrapped into the key file"
+        # Another KEK's --fingerprint: nothing written or recorded, so the
+        # same envelope is accepted next.
+        $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed, "-fp", ("00" * 32))
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "fingerprint mismatch") -and ($r.Err -match "the DEK was NOT committed to that key") -and -not (Test-Path $hostKey) -and -not (Test-Path (Join-Path $deliveryDir "state\$service.state"))) "host: another KEK's --fingerprint: the envelope's DEK is not written, and the envelope not recorded"
+        $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed, "-fp", $kekFp)
+        HostCheck (($r.ExitCode -eq 0) -and ($r.Out -match "wrapped key written") -and $r.Out.Contains("fingerprint: $kekFp (confirmed)") -and ($r.Out -match "delivered in envelope [0-9a-f]{32}, signed by $signerFp")) "host: pinned, the envelope is wrapped into the key file"
         HostCheck (Test-Path (Join-Path $deliveryDir "state\$service.state")) "host: the envelope is recorded in the replay state"
         $r = Run-Cli @("wrap", "-kf", (Join-Path $keyDir "again.key"), "-sn", $service, "--dek-envelope-file", $sealed)
         HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_REPLAYED")) "host: the same envelope again is ENVELOPE_REPLAYED"
@@ -431,12 +439,25 @@ try {
         # The plaintext path still works, until the policy refuses it.
         $plainKey = Join-Path $keyDir "plain.key"
         $r = Run-Cli @("wrap", "-kf", $plainKey, "-sn", $service, "--dek-stdin") -StdIn $dekBytes
-        HostCheck ($r.ExitCode -eq 0) "host: a plaintext DEK still wraps when the policy allows it"
+        HostCheck (($r.ExitCode -eq 0) -and $r.Out.Contains("fingerprint: $kekFp -- confirm")) "host: a plaintext DEK still wraps when the policy allows it, naming the KEK"
+        $plainBefore = [System.IO.File]::ReadAllBytes($plainKey)
+        $r = Run-Cli @("wrap", "-kf", $plainKey, "-sn", $service, "--dek-stdin", "--force", "-fp", ("00" * 32)) -StdIn $dekBytes
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "fingerprint mismatch") -and (Same-Bytes $plainBefore ([System.IO.File]::ReadAllBytes($plainKey)))) "host: another KEK's --fingerprint leaves the key file --force would replace as it was"
         New-ItemProperty -Path $policyKey -Name RequireSignedDelivery -PropertyType MultiString -Value @($service) -Force | Out-Null
         $refused = Join-Path $keyDir "refused.key"
         $r = Run-Cli @("wrap", "-kf", $refused, "-sn", $service, "--dek-file", (Join-Path $workDir "no-such-dek-file"))
         HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "SIGNED_DELIVERY_REQUIRED") -and -not (Test-Path $refused)) "host: RequireSignedDelivery refuses a plaintext DEK before reading it"
         Remove-ItemProperty -Path $policyKey -Name RequireSignedDelivery
+
+        # A misspelled setting is refused, never ignored.
+        New-ItemProperty -Path $policyKey -Name RequireSignedSecrets -PropertyType DWord -Value 1 -Force | Out-Null
+        $r = Run-Cli @("wrap", "-kf", $refused, "-sn", $service, "--dek-stdin") -StdIn $dekBytes
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "POLICY_INVALID") -and ($r.Err -match '"RequireSignedSecrets" is not a setting') -and -not (Test-Path $refused)) "host: a misspelled policy value makes the policy invalid, naming it"
+        Remove-ItemProperty -Path $policyKey -Name RequireSignedSecrets
+        New-Item -Path "$pinKey\$service" -Force | Out-Null
+        $r = Run-Cli @("wrap", "-kf", $refused, "-sn", $service, "--dek-stdin") -StdIn $dekBytes
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "POLICY_INVALID") -and -not (Test-Path $refused)) "host: a key, not a value, for a service under PinnedSigners is refused too"
+        Remove-Item -Path "$pinKey\$service"
 
         # ---- protect: a plaintext secret, to a key file and to stdout. ----
         $secretFile = Join-Path $keyDir "db.pass"
@@ -523,6 +544,7 @@ try {
         }
         if ($pinKeyExisted) {
             Remove-ItemProperty -Path $pinKey -Name $service -ErrorAction SilentlyContinue
+            Remove-Item -Path "$pinKey\$service" -ErrorAction SilentlyContinue
         } else {
             Remove-Item -Path $pinKey -Recurse -ErrorAction SilentlyContinue
         }

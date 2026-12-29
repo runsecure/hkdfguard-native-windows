@@ -965,6 +965,35 @@ namespace hkdfguard {
         }
     }
 
+    // MARK: Known value names
+
+    bool IsPolicyValueName(std::wstring_view name) noexcept
+    {
+        static constexpr const wchar_t *kNames[] = {
+            kPolicyValue,
+            kKeyUseGroupsValue,
+            kAuditUnwrapSuccessValue,
+            kSetupMinDelayMsValue,
+            kSecurityModelValue,
+            kClassicalModeValue,
+            kDeployerGroupsValue,
+            kSessionRefreshSecondsValue,
+            kSessionMaxRefreshFailuresValue,
+            kSessionAllowFailOpenValue,
+            kSessionIdleSecondsValue,
+            kSessionMaxSessionsValue,
+            kSessionRequireLockedMemoryValue,
+            kSessionUseVbsEnclaveValue,
+            kSessionMaxWrappedSessionsValue,
+            kPayloadEncryptMaxAgeSecondsValue,
+            kPayloadMaxAgeSecondsValue,
+            kKeyRootPathsValue,
+        };
+        return std::ranges::any_of(kNames, [name](const wchar_t *known) {
+            return CompareStringOrdinal(name.data(), static_cast<int>(name.size()), known, -1, TRUE) == CSTR_EQUAL;
+        });
+    }
+
 } // namespace hkdfguard
 
 // The marker tests/test_no_seams.ps1 and Build-Dist.ps1 look for.

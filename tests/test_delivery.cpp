@@ -599,6 +599,30 @@ namespace {
         Check(with([](auto &x) { x.policy_key_unreadable = true; }) == HKDFGUARD_ERR_POLICY_INVALID,
               "a policy key that can't be read is invalid");
 
+        // Rule 1: a name nothing reads. The key is shared with the settings
+        // policy.h reads, which are known names too.
+        using Names = std::vector<std::wstring>;
+        Check(d::UnknownPolicyNames(
+                  {L"DeliveryKeyDir", L"DeliveryMaxEnvelopeLifetimeSeconds", L"DeliveryClockSkewSeconds",
+                   L"RequireSignedDelivery", L"DeliveryRequireSignedSecrets", L"KeyStoragePolicy", L"KeyUseGroups",
+                   L"AuditUnwrapSuccess", L"SetupMinDelayMs", L"SecurityModel", L"ClassicalMode", L"DeployerGroups",
+                   L"SessionRefreshSeconds", L"SessionMaxRefreshFailures", L"SessionAllowFailOpen",
+                   L"SessionIdleSeconds", L"SessionMaxSessions", L"SessionRequireLockedMemory",
+                   L"SessionUseVbsEnclave", L"SessionMaxWrappedSessions", L"PayloadEncryptMaxAgeSeconds",
+                   L"PayloadMaxAgeSeconds", L"KeyRootPaths"},
+                  {L"PinnedSigners"})
+                  .empty(),
+              "every setting the documentation names is known");
+        Check(d::UnknownPolicyNames({L"requiresigneddelivery", L"CLASSICALMODE"}, {L"pinnedsigners"}).empty(),
+              "names compare ignoring case, as the registry's do");
+        Check(d::UnknownPolicyNames({L"RequireSignedSecrets", L"DeliveryRequireSigned", L"ClassicalMode ", L""},
+                                    {L"PinnedSigner"}) ==
+                  Names{L"RequireSignedSecrets", L"DeliveryRequireSigned", L"ClassicalMode ", L"(Default)",
+                        L"PinnedSigner\\"},
+              "a misspelled value or subkey, and the key's unnamed value, are unknown");
+        Check(with([](auto &x) { x.unknown_names = {L"RequireSignedSecrets"}; }) == HKDFGUARD_ERR_POLICY_INVALID,
+              "an unknown name makes the policy invalid");
+
         Check(with([](auto &x) { x.require_signed_delivery = RV::Dword(2); }) == HKDFGUARD_ERR_POLICY_INVALID,
               "RequireSignedDelivery 2 is invalid");
         const std::wstring fp = Wide(v::kSignerFingerprintHex);
@@ -1162,6 +1186,23 @@ namespace {
                 const int got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
                 Check(got == HKDFGUARD_ERR_FILE_MALFORMED, "a damaged delivery key file is FILE_MALFORMED" + Code(got));
                 WriteBytes(key, *bytes);
+            }
+            TakeEvents();
+        }
+
+        // An encapsulation key ML-KEM refuses is caught as the file is read,
+        // so `show`, which never unseals the seed, can't hand it out.
+        {
+            const std::wstring key = fx.KeyFile("a");
+            const std::optional<std::vector<uint8_t>> good = ReadBytes(key);
+            if (good) {
+                std::vector<uint8_t> bad = *good;
+                std::fill(bad.begin() + 14, bad.begin() + 14 + 384, static_cast<uint8_t>(0xFF));
+                WriteBytes(key, bad);
+                const int got = CodeOf([&] { d::ShowDeliveryKey("a", false); });
+                Check(got == HKDFGUARD_ERR_FILE_MALFORMED,
+                      "a delivery key file whose encapsulation key is not valid is FILE_MALFORMED to show" + Code(got));
+                WriteBytes(key, *good);
             }
             TakeEvents();
         }

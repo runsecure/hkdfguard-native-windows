@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hkdfguard {
@@ -345,5 +346,13 @@ namespace hkdfguard {
     // as Linux's tests allow "/". std::nullopt clears it.
     void SetTestKeyFileRootsOverride(std::optional<std::vector<std::wstring>> roots);
 #endif
+
+    // Whether `name` is a value this file reads under
+    // HKLM\Software\Policies\HkdfGuard, compared as the registry compares
+    // names (ignoring case). For delivery_policy.cpp, which refuses a value
+    // that nothing reads: a new value above must be added to its list, or
+    // hkdfguard.exe calls the policy that sets it invalid. The Delivery*
+    // values are that file's own.
+    bool IsPolicyValueName(std::wstring_view name) noexcept;
 
 } // namespace hkdfguard

@@ -2,6 +2,7 @@
 
 #include "../include/hkdfguard.h"
 #include "delivery_common.h" // Fail, Utf8, Win32Text, NotFound
+#include "delivery_crypto.h" // EncapsulationKeyIsValid
 #include "hkdf_errors.h"
 #include "key_file.h" // CheckObjectTrust, TrustScope
 #include "policy.h"   // LoadSecurityModel
@@ -363,6 +364,12 @@ namespace hkdfguard::delivery {
         std::optional<DeliveryKeyFile> parsed = ParseKeyFile(bytes, why);
         if (!parsed.has_value()) {
             Fail(HKDFGUARD_ERR_FILE_MALFORMED, what + " is not one this tool wrote: " + why);
+        }
+        // As Linux checks it at this point. Without it `delivery-key show`,
+        // which never unseals the seed, could hand out a key nobody can seal to.
+        if (!EncapsulationKeyIsValid(parsed->ek)) {
+            Fail(HKDFGUARD_ERR_FILE_MALFORMED,
+                 what + " is not one this tool wrote: its encapsulation key is not a valid ML-KEM-1024 key");
         }
         return parsed;
     }

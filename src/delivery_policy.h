@@ -31,6 +31,10 @@
 // value and the service; on Windows that fails every delivery-key command
 // and every `wrap` and `protect`, plaintext included, until it is fixed. Values the
 // rules do not cover (KeyStoragePolicy, Session*) keep their own handling.
+//
+// The key is shared with those values, so a name that neither this file nor
+// policy.h knows breaks rule 1 (an unknown key): a misspelled
+// RequireSignedDelivery would otherwise look set and require nothing.
 
 #include "delivery_format.h" // kFingerprintLen
 
@@ -95,6 +99,7 @@ namespace hkdfguard::delivery {
     // reads, and what a test hands ValidateDeliveryPolicy directly.
     struct DeliveryPolicyValues {
         bool policy_key_unreadable = false; // the policy key exists but could not be opened or read
+        std::vector<std::wstring> unknown_names; // UnknownPolicyNames of what the policy key holds
         std::optional<RegistryValue> key_dir;
         std::optional<RegistryValue> max_envelope_lifetime_seconds;
         std::optional<RegistryValue> clock_skew_seconds;
@@ -119,6 +124,13 @@ namespace hkdfguard::delivery {
     // where there is one, the service.
     DeliveryPolicy ValidateDeliveryPolicy(const DeliveryPolicyValues &values, const DeliveryCapability &capability,
                                           const std::wstring &default_key_dir);
+
+    // Those of the policy key's value names and subkey names that no part of
+    // the policy has, as a message shows them: a subkey ends in '\', and the
+    // key's unnamed value is "(Default)". Names compare ignoring case, as the
+    // registry's do. No registry I/O.
+    std::vector<std::wstring> UnknownPolicyNames(const std::vector<std::wstring> &value_names,
+                                                 const std::vector<std::wstring> &subkey_names);
 
     // Reads the values from the registry. Never throws for a value's
     // contents (that is ValidateDeliveryPolicy's job); an unreadable key is

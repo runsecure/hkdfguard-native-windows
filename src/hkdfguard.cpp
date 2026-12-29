@@ -199,7 +199,7 @@ namespace {
             return HKDFGUARD_ERR_INVALID_ARGUMENT;
         }
         const std::string normalized_service = NormalizeService(service);
-        const std::string name(RequireSecretName(secret_name));
+        const std::string name = RequireSecretName(secret_name);
         if (out == nullptr && capacity > 0) {
             return HKDFGUARD_ERR_INVALID_ARGUMENT;
         }
@@ -547,7 +547,7 @@ extern "C" HKDFGUARD_API int hkdfguard_unwrap_secret(
             return fail(HKDFGUARD_ERR_INVALID_ARGUMENT);
         }
         const std::string normalized_service = NormalizeService(service);
-        const std::string name(RequireSecretName(secret_name));
+        const std::string name = RequireSecretName(secret_name);
         // The longest secret must fit: how long this one is isn't known
         // until it is decrypted.
         if (capacity < HKDFGUARD_SECRET_MAX_LEN) {

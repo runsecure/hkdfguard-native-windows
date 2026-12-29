@@ -33,11 +33,12 @@ namespace hkdfguard {
     // normalized: a name with a capital letter is refused, never folded.
     bool IsValidSecretName(std::string_view name) noexcept;
 
-    // `secret_name` as a C function's caller passed it, checked: a view of
-    // it. Throws HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT) if it is null
+    // `secret_name` as a C function's caller passed it, copied and then
+    // checked: what is returned is what was checked, whatever another thread
+    // does to the caller's buffer meanwhile. Throws HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT) if it is null
     // or IsValidSecretName refuses it. Reads at most kMaxSecretNameLen + 1
     // bytes.
-    std::string_view RequireSecretName(const char *secret_name);
+    std::string RequireSecretName(const char *secret_name);
 
     // The wide form of an already-normalized name, as NCrypt key names use.
     std::wstring ServiceToWide(const std::string &normalized);
