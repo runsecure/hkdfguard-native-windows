@@ -81,15 +81,20 @@ namespace hkdfguard::delivery {
     // A DEK or a secret wrapped from a delivery whose output is not yet
     // written. It holds the service's delivery lock. Commit() records the
     // envelope (step 11) and writes event 1015, or 1017 for a sealed secret;
-    // destroying it uncommitted records nothing and releases the lock, so
-    // the envelope may be delivered again.
+    // destroying it uncommitted records nothing in the replay state and
+    // releases the lock, so the envelope may be delivered again - and writes
+    // event 2015, so that a delivery decrypted but never recorded still
+    // leaves an audit record (remediation DEL-7). Only a destructor that
+    // runs writes it: a process that is killed leaves none.
     class PendingDelivery {
     public:
         PendingDelivery(const PendingDelivery &) = delete;
         PendingDelivery &operator=(const PendingDelivery &) = delete;
         PendingDelivery(PendingDelivery &&) = default;
-        PendingDelivery &operator=(PendingDelivery &&) = default;
-        ~PendingDelivery() = default;
+        // Not assignable: assigning over an uncommitted delivery would drop
+        // it without its 2015.
+        PendingDelivery &operator=(PendingDelivery &&) = delete;
+        ~PendingDelivery();
 
         [[nodiscard]] std::span<const uint8_t, kEnvelopeIdLen> envelope_id() const {
             return std::span<const uint8_t, kEnvelopeIdLen>(record_.envelope_id, kEnvelopeIdLen);
@@ -138,8 +143,10 @@ namespace hkdfguard::delivery {
     // ---- Exposed for the tests ------------------------------------------
 
     // Seals a 64-byte seed under the service's version 2 KEK, under the
-    // delivery-key label (sp800_108.h): the 172-byte wrapped seed.
-    void SealSeed(const std::string &service, std::span<const uint8_t, kKemSeedLen> seed,
+    // delivery-key label (sp800_108.h): the 172-byte wrapped seed. The
+    // sealing key and CNG's key object are placed in `staging` and wiped
+    // before this returns.
+    void SealSeed(const std::string &service, std::span<const uint8_t, kKemSeedLen> seed, Staging &staging,
                   std::span<uint8_t, kWrappedSeedLen> out);
 
     // Reverses SealSeed, as UnwrapCore reverses a wrap: the KEK the routing

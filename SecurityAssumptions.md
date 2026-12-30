@@ -1166,7 +1166,11 @@ payload format change is needed.
   Administrators, and a lock anyone else can open is refused.
 - **The delivery state directory** still trusts the deployer groups fully, as its
   installer ACL grants them Modify. A member of a nested group could delete or rewrite
-  a service's replay state there. That is tracked separately from KEY-1.
+  a service's replay state there. That is tracked separately from KEY-1. Such a member's
+  own delivery creates the service's `state\<service>.lock` owned by them, which the
+  trust check refuses; that delivery fails, and the lock it created is deleted again, so
+  it doesn't refuse every later delivery for the service (remediation DEL-9). A lock that
+  was already there and can't be trusted is still refused and left for an administrator.
 - **Removed deployers.** Key files owned by a deployer who leaves the group stop being
   trusted. Redeploy them under a current deployer before removing one.
 

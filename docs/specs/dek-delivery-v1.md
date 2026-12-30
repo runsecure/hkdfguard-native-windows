@@ -468,7 +468,8 @@ Rules:
 - ML-KEM rejects implicitly, so a damaged `kem_ciphertext` under a valid signature
   surfaces as `ENVELOPE_AUTH_FAILED`, never as a wrong DEK.
 - If step 10 fails, or the process dies before step 11, the envelope is **not** recorded
-  and may be delivered again.
+  and may be delivered again. Event 2015 records the attempt, unless the process was
+  killed (§11).
 - If step 11 fails after the key file is written, the CLI exits 1 and says that the key
   file was written but the envelope was not recorded. The key file is not removed.
 - The plaintext DEK never leaves the library: step 9's output, the wrapped payload, is
@@ -803,6 +804,7 @@ New IDs, written to syslog `authpriv` with the usual caller fields.
 | 1015 | info | DEK wrapped from an envelope, once the envelope is recorded | `service`, `delivery=envelope`, `envelope_id`, `signer` (fingerprint), `delivery_key_id`, `created_at`, `expires_at`, and `provider`, `kek_fingerprint` and `payload_sha256` as 1002 has them |
 | 2012 | see below | envelope refused | `service` (the one asked for), `reason` (the §10 name), and every public field that parsed: `envelope_service`, `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at` |
 | 2013 | warning | plaintext DEK refused by `require_signed_delivery` | `service` |
+| 2015 | warning | DEK decrypted and wrapped (step 9 passed), but the attempt was abandoned before step 11 recorded it | `service`, `result=NOT_RECORDED`, `delivery=envelope`, the envelope's fields as 1015 has them, and `provider`, `kek_fingerprint` and `payload_sha256` of the payload that was made |
 
 - `op=` is `wrap_envelope`, `delivery_key_create`, `delivery_key_rotate`,
   `delivery_key_retire`, or `wrap_plaintext_refused`.
@@ -815,6 +817,15 @@ New IDs, written to syslog `authpriv` with the usual caller fields.
   paths are.
 - A failure at step 0, 8, 9 or 11 that is not an envelope reason is audited with the
   existing failure events (2000, 2003, 2004, 2005) and `op=wrap_envelope`.
+- **2015 (added December 2026, Windows review DEL-7).** Once step 9 has made a payload,
+  the attempt ends with exactly one of 1015 (recorded) or 2015 (not recorded): a failed
+  step 10, a failed step 11 (after its 2005), or any other way the CLI gives up. So a DEK
+  that was decrypted always leaves a record, and `payload_sha256` ties it to any key file
+  or output that did get out. A process that is killed writes neither; that is the one
+  case with no record.
+- 2012 says how far the attempt got: nothing was unwrapped or written for a refusal
+  before step 8; for `ENVELOPE_AUTH_FAILED` the delivery key was used to decapsulate but
+  nothing was decrypted.
 - **1002 gains one field.** A wrap of a DEK supplied by the caller, through
   `hkdfguard_wrap_dek`, carries `delivery=plaintext`, appended after its existing fields.
   That is true whether the caller is the CLI or an application: `exe=` tells them apart.

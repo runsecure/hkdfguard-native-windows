@@ -274,7 +274,7 @@ Consequences:
 
 ## 8. Audit events
 
-Events 1013, 1014, 1015, 2012 and 2013 (spec §11) are written to the Application log
+Events 1013, 1014, 1015, 2012, 2013 and 2015 (spec §11) are written to the Application log
 under the source `hkdfguard-native-windows`, with the usual caller fields. Their texts are in
 `src/event_messages.mc`. A plaintext wrap through `hkdfguard_wrap_dek` adds
 `delivery=plaintext` to event 1002.

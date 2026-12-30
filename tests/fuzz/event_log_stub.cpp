@@ -221,6 +221,13 @@ namespace hkdfguard {
         g_sink += providerType + payloadVersion + envelope.created_at + envelope.expires_at;
     }
 
+    void LogDeliveryNotRecorded(const std::string &service, const std::string &secretName,
+                                const EnvelopeAuditFields &envelope, uint8_t providerType, uint8_t payloadVersion,
+                                const uint8_t kekFingerprint[32], const uint8_t *payload, size_t payloadLen) noexcept {
+        Touch(secretName.data(), secretName.size());
+        LogEnvelopeWrapped(service, envelope, providerType, payloadVersion, kekFingerprint, payload, payloadLen);
+    }
+
     void LogEnvelopeRefused(const std::string &service, int32_t reason, const EnvelopeAuditFields *envelope) noexcept {
         Touch(service.data(), service.size());
         if (envelope != nullptr) Touch(envelope->envelope_service.data(), envelope->envelope_service.size());

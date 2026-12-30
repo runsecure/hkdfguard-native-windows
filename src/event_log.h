@@ -305,6 +305,16 @@ namespace hkdfguard {
                                 const EnvelopeAuditFields &sealed, uint8_t providerType, uint8_t payloadVersion,
                                 const uint8_t kekFingerprint[32], const uint8_t *payload, size_t payloadLen) noexcept;
 
+    // A delivery was decrypted and wrapped - into the payload whose hash is
+    // logged - but abandoned before it was recorded: no 1015 or 1017 will
+    // follow, and the envelope may be delivered again (2015, warning;
+    // remediation DEL-7). `secretName` is empty for a DEK's envelope. Written
+    // by PendingDelivery's destructor, so a process that is killed writes
+    // nothing.
+    void LogDeliveryNotRecorded(const std::string &service, const std::string &secretName,
+                                const EnvelopeAuditFields &envelope, uint8_t providerType, uint8_t payloadVersion,
+                                const uint8_t kekFingerprint[32], const uint8_t *payload, size_t payloadLen) noexcept;
+
     // An envelope for `service` was refused for `reason`, an envelope
     // reason (IsEnvelopeReason). `envelope` holds its fields when it parsed,
     // else null. 2012: error for SIGNER_UNTRUSTED, SIGNATURE_INVALID,

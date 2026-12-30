@@ -104,7 +104,9 @@ Ask these before starting the group they belong to. They are not engineering cal
 | DEL-4 | Fixed: `OpenUnheld` (`FILE_COMPLETE_IF_OPLOCKED`, short sharing-violation retry) in the store's opens. Residual: the rename over an existing `.dk` can still wait for a handle holding an RH oplock to break. |
 | DEL-5 | Fixed: `LockKeyManagement` re-applies the expected protected DACL on every open. |
 | DEL-6 | Fixed: best-effort `FlushFileBuffers` after the replacing rename. |
-| DEL-7 to DEL-9 | Open. |
+| DEL-7 | Fixed per decision (new event). `PendingDelivery`'s destructor writes new warning event 2015 (`result=NOT_RECORDED`, the envelope's fields, `payload_sha256`) when a decrypted delivery is dropped uncommitted, including after a failed commit (which also writes 2005). Its move assignment is deleted so nothing can drop one silently. Event 2012 now says how far a refusal got: `AUTH_FAILED` used the delivery key; `MALFORMED` after decryption decrypted and wiped the secret. Spec §11 (DEK and secret), the Windows spec, README and admin guide updated; **Linux owes 2015 and the reworded 2012.** Residual: a killed process writes no record. Tested in `test_delivery`. |
+| DEL-8 | Fixed: `SealSeed` takes the call's `Staging`; the sealing key and CNG's key object (new staging overload of `AesGcmEncrypt`) are in the protected mapping and wiped. |
+| DEL-9 | Fixed: `LockService` opens the lock, else creates it, so it knows whether the file is its own; a lock it created that fails the trust check is deleted again. A pre-existing untrusted lock is still left for an administrator. Tested in `test_delivery` (both cases, plus the next delivery getting past the lock). |
 | CLI-6 | Kept by decision; residual documented in SecurityAssumptions §16. |
 | CLI-7 | Fixed: `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` first in `wmain`; `/DEPENDENTLOADFLAG:0xA00` on the exe, checked by `Build-Dist.ps1`. |
 | CLI-8 | Fixed (warning, not a check): `delivery-signer fingerprint` prints on stderr that the operator must compare the fingerprint with the pipeline's out-of-band value. An owner/DACL check was not used, because the public key `signer-key create` writes is world-readable by design. Tested in `test_cli_delivery.ps1`. |
@@ -116,7 +118,7 @@ Ask these before starting the group they belong to. They are not engineering cal
 | DOC-7 | Done: the admin guide drops `/f`, explains adding to an existing list, and says to compare the fingerprint out of band. |
 | DOC-6, DOC-8, DOC-9 | Open. |
 | DOC-10 | Done with REL-3 (`release.yml` and `sign.yml` headers); CODEOWNERS still to add. |
-| DOC-11 | §15 done (KEY-9); §16 lock-file text added for CLI-6; DEL-9 part open. |
+| DOC-11 | Done: §15 (KEY-9), §16 lock-file text (CLI-6); the DEL-9 delivery lock no longer outlives a nested member's refused delivery. |
 
 ---
 

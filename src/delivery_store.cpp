@@ -568,8 +568,31 @@ namespace hkdfguard::delivery {
         const std::string what = "delivery lock file " + Utf8(path);
         Handle file;
         DWORD error = 0;
-        if (!OpenUnheld(handle_.get(), name, GENERIC_READ, kShareAll, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, nullptr,
-                        file, error)) {
+        // Opened if it is there, else created - in two steps, not one
+        // FILE_OPEN_IF, so this call knows whether the file is its own. A
+        // lock it created and can't trust is deleted again (remediation
+        // DEL-9): a nested member of a deployer group creates one it owns,
+        // which the trust check refuses, and left in place it would refuse
+        // every later delivery for the service until an administrator
+        // removed it. One that was already there is left alone: it isn't
+        // this call's to remove. Another process creating it between the two
+        // steps sends this one round again.
+        bool created = false;
+        for (int attempt = 0;; ++attempt) {
+            if (OpenUnheld(handle_.get(), name, GENERIC_READ, kShareAll, FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr,
+                           file, error)) {
+                break;
+            }
+            if (NotFound(error)) {
+                if (OpenUnheld(handle_.get(), name, GENERIC_READ | DELETE, kShareAll, FILE_CREATE,
+                               FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
+                    created = true;
+                    break;
+                }
+                if ((error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) && attempt < 3) {
+                    continue;
+                }
+            }
             if (error == ERROR_ACCESS_DENIED) {
                 Fail(HKDFGUARD_ERR_FILE_ACCESS_DENIED,
                      what + " can't be opened by this account. Whoever delivers an envelope must be able to write "
@@ -577,8 +600,16 @@ namespace hkdfguard::delivery {
             }
             Fail(HKDFGUARD_ERR_PROVIDER_ERROR, what + " could not be opened: " + Win32Text(error));
         }
-        RequireRegularFile(file.get(), what);
-        CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::DeliveryState, what + " can't be trusted: it");
+        try {
+            RequireRegularFile(file.get(), what);
+            CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::DeliveryState,
+                             what + " can't be trusted: it");
+        } catch (...) {
+            if (created) {
+                DeleteThroughHandle(file.get()); // best effort; the refusal stands either way
+            }
+            throw;
+        }
         return Acquire(std::move(file), path, "the delivery lock of service \"" + service + "\"");
     }
 

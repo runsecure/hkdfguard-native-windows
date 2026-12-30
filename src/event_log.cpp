@@ -100,6 +100,10 @@
 //                     decryption; warning for the other envelope reasons.
 //   2013 Warning      A plaintext DEK was refused by RequireSignedDelivery,
 //                     or a plaintext secret by DeliveryRequireSignedSecrets.
+//   2015 Warning      An envelope or a sealed secret was decrypted and wrapped,
+//                     but the delivery was abandoned before it was recorded
+//                     (no 1015 or 1017): the key file may or may not have been
+//                     written, and the envelope may be delivered again.
 //
 // Not logged: INVALID_ARGUMENT / BUFFER_TOO_SMALL /
 // INVALID_SERVICE_NAME, ALGORITHM_UNSUPPORTED, CIPHERTEXT_MALFORMED (caller
@@ -156,6 +160,7 @@ namespace hkdfguard {
         constexpr DWORD kEvtEnvelopeRefused = 2012;
         constexpr DWORD kEvtPlaintextDeliveryRefused = 2013;
         constexpr DWORD kEvtDekAgeLimit = 2014;
+        constexpr DWORD kEvtDeliveryNotRecorded = 2015;
 
         const wchar_t *CodeName(int32_t code) noexcept {
             const wchar_t *name = StatusCodeNameW(code);
@@ -1095,6 +1100,29 @@ namespace hkdfguard {
         }
     }
 
+    void LogDeliveryNotRecorded(const std::string &service, const std::string &secretName,
+                                const EnvelopeAuditFields &envelope, uint8_t providerType, uint8_t payloadVersion,
+                                const uint8_t kekFingerprint[32], const uint8_t *payload, size_t payloadLen) noexcept {
+        try {
+            const bool secret = !secretName.empty();
+            Write(EVENTLOG_WARNING_TYPE, kEvtDeliveryNotRecorded,
+                  std::wstring(secret ? L"Secret decrypted from a sealed secret and wrapped"
+                                      : L"DEK decrypted from an envelope and wrapped") +
+                      L", but the delivery was not recorded (the command failed or stopped before step 11; the "
+                      L"output may or may not have been written, and the same " +
+                      (secret ? L"sealed secret" : L"envelope") + L" may be delivered again): op=" +
+                      OpName(secret ? AuditOp::ProtectEnvelope : AuditOp::WrapEnvelope) +
+                      L" result=NOT_RECORDED service=" + Quoted(service) +
+                      (secret ? L" secret=" + Quoted(secretName) : std::wstring()) + L" delivery=envelope " +
+                      EnvelopeFieldsText(envelope) + L" provider=" + ProviderShortName(providerType) +
+                      L" payload_version=" + std::to_wstring(payloadVersion) + L" kek_fingerprint=" +
+                      Hex(kekFingerprint, kFingerprintLen) + L" payload_sha256=" + Sha256Hex(payload, payloadLen) +
+                      L".");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
     namespace {
     // Event 2012, for either format. `subject` is what was asked for
     // (service=, and secret= for a sealed secret); throws what building a
@@ -1104,6 +1132,10 @@ namespace hkdfguard {
             const bool secret = op == AuditOp::ProtectEnvelope;
             WORD type = EVENTLOG_WARNING_TYPE;
             const wchar_t *meaning = L"it could not be accepted";
+            // What the refusal left untouched. Most come before step 8, which
+            // is the first to use a secret; the two below come after it, and
+            // say so (remediation DEL-7).
+            const wchar_t *outcome = L"nothing was unwrapped or written";
             switch (reason) {
                 case HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED:
                     type = EVENTLOG_ERROR_TYPE;
@@ -1121,9 +1153,17 @@ namespace hkdfguard {
                     type = EVENTLOG_ERROR_TYPE;
                     meaning = secret ? L"its secret failed authentication after decapsulation"
                                      : L"its DEK failed authentication after decapsulation";
+                    outcome = L"the delivery key was unsealed and used to decapsulate it, but nothing was decrypted, "
+                              L"wrapped or written";
                     break;
                 case HKDFGUARD_ERR_ENVELOPE_MALFORMED:
                     meaning = L"it is not one this version understands";
+                    // With its fields parsed, the only refusal left under this
+                    // reason is a sealed secret whose decrypted content is not
+                    // a padded secret (step 9).
+                    if (envelope != nullptr) {
+                        outcome = L"it was decrypted and the content wiped; nothing was wrapped or written";
+                    }
                     break;
                 case HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE:
                     meaning = L"it was sealed for another service";
@@ -1144,7 +1184,7 @@ namespace hkdfguard {
                     break;
             }
             std::wstring text = (secret ? L"Sealed secret refused (" : L"Envelope refused (") +
-                                std::wstring(meaning) + L"; nothing was unwrapped or written): op=" + OpName(op) +
+                                std::wstring(meaning) + L"; " + outcome + L"): op=" + OpName(op) +
                                 L" result=" + CodeName(reason) + L"(" + std::to_wstring(reason) + L") " + subject +
                                 L" reason=" + CodeName(reason);
             if (envelope != nullptr) {

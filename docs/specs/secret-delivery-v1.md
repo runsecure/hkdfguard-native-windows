@@ -452,10 +452,13 @@ sealed secret say "sealed secret", not "envelope".
 | 1017 | info | secret wrapped from a sealed file, once recorded | `service`, `secret`, `delivery=envelope`, and `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`, `provider`, `kek_fingerprint` and `payload_sha256` as 1015 has them |
 | 2012 | as DD §11 | sealed secret refused | DD's fields, with `secret` (the one asked for) and, once parsed, `envelope_secret` |
 | 2013 | warning | plaintext secret refused by `require_signed_secrets` | `service`, `secret` |
+| 2015 | warning | secret decrypted and wrapped, but abandoned before step 11 recorded it (as DD §11) | DD's 2015 fields, with `secret` |
 
 - `op=` is `protect_envelope`, or `protect_plaintext_refused` for 2013. That tells these
   records from a DEK's, whose fields do not change.
 - `ENVELOPE_WRONG_SECRET` is a warning, as `ENVELOPE_WRONG_SERVICE` is.
+- 2012 for `ENVELOPE_MALFORMED` after decryption (content that is not a padded secret)
+  says the secret was decrypted and wiped, and nothing wrapped or written.
 - A wrap from a sealed secret writes 1017 and not 1002.
 - `envelope_secret` is quoted and escaped, as `envelope_service` is.
 - A failure that is not one of 2012's reasons uses the existing failure events with

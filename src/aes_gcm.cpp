@@ -131,6 +131,38 @@ namespace hkdfguard {
             // `out` for hkdfguard_unwrap_dek, a session's staging region for
             // a session's reveal.
         }
+        // The encryption itself, under an already-built key.
+        void EncryptWith(
+            const AesKey &aes,
+            std::span<const std::uint8_t> plaintext,
+            std::span<const std::uint8_t> aad,
+            std::span<std::uint8_t, kNonceLen> nonce_out,
+            std::span<std::uint8_t> ciphertext_out,
+            std::span<std::uint8_t, kTagLen> tag_out) {
+            const ULONG plaintext_len = ToUlong(plaintext.size());
+
+                // A fresh random nonce from the system CSPRNG: a GCM nonce must never
+            // repeat under the same key.
+            if (const NTSTATUS status = BCryptGenRandom(
+                    nullptr, nonce_out.data(), static_cast<ULONG>(nonce_out.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+                !BCRYPT_SUCCESS(status)) {
+                throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "BCryptGenRandom(nonce) failed");
+            }
+
+            // CNG writes the tag into `tag_out`.
+            BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth_info = MakeAuthInfo(nonce_out.data(), tag_out.data(), aad);
+
+            ULONG result_len = 0;
+            const NTSTATUS status = BCryptEncrypt(
+                aes.key.get(), const_cast<PUCHAR>(plaintext.data()), plaintext_len, &auth_info,
+                // pbIV/cbIV unused: GCM takes the nonce from auth_info.
+                nullptr, 0, ciphertext_out.data(), plaintext_len, &result_len, 0);
+            if (!BCRYPT_SUCCESS(status) || result_len != plaintext_len) {
+                throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "BCryptEncrypt failed");
+            }
+            // The plaintext is read straight from the caller's buffer and
+            // never copied here, so this function adds no copy of the secret.
+        }
     } // namespace
 
     void AesGcmEncrypt(
@@ -143,31 +175,26 @@ namespace hkdfguard {
         if (ciphertext_out.size() < plaintext.size()) {
             throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT, "AES-GCM ciphertext buffer too small");
         }
-        const ULONG plaintext_len = ToUlong(plaintext.size());
-
         const AesKey aes = OpenAesKey(key);
+        EncryptWith(aes, plaintext, aad, nonce_out, ciphertext_out, tag_out);
+    }
 
-        // A fresh random nonce from the system CSPRNG: a GCM nonce must never
-        // repeat under the same key.
-        if (const NTSTATUS status = BCryptGenRandom(
-                nullptr, nonce_out.data(), static_cast<ULONG>(nonce_out.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-            !BCRYPT_SUCCESS(status)) {
-            throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "BCryptGenRandom(nonce) failed");
+    void AesGcmEncrypt(
+        std::span<const std::uint8_t, kAesKeyLen> key,
+        std::span<const std::uint8_t> plaintext,
+        std::span<const std::uint8_t> aad,
+        std::span<std::uint8_t, kNonceLen> nonce_out,
+        std::span<std::uint8_t> ciphertext_out,
+        std::span<std::uint8_t, kTagLen> tag_out,
+        Staging &staging) {
+        if (ciphertext_out.size() < plaintext.size()) {
+            throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT, "AES-GCM ciphertext buffer too small");
         }
-
-        // CNG writes the tag into `tag_out`.
-        BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO auth_info = MakeAuthInfo(nonce_out.data(), tag_out.data(), aad);
-
-        ULONG result_len = 0;
-        const NTSTATUS status = BCryptEncrypt(
-            aes.key.get(), const_cast<PUCHAR>(plaintext.data()), plaintext_len, &auth_info,
-            // pbIV/cbIV unused: GCM takes the nonce from auth_info.
-            nullptr, 0, ciphertext_out.data(), plaintext_len, &result_len, 0);
-        if (!BCRYPT_SUCCESS(status) || result_len != plaintext_len) {
-            throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "BCryptEncrypt failed");
-        }
-        // The plaintext DEK is read straight from the caller's buffer and
-        // never copied here, so this function adds no copy of the secret.
+        // Declared before `aes`, so the key is destroyed first and the key
+        // object's staging bytes are wiped after.
+        const Staging::Scope key_object_scope(staging);
+        const AesKey aes = OpenAesKey(key, &staging);
+        EncryptWith(aes, plaintext, aad, nonce_out, ciphertext_out, tag_out);
     }
 
     void AesGcmDecrypt(

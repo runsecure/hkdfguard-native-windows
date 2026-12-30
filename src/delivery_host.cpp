@@ -7,7 +7,6 @@
 #include "kek_v2.h"          // OpenV2KekForWrap / ForUnwrap, LabeledKey
 #include "policy.h"          // LoadSecurityModel, LoadSetupMinDelayMs
 #include "reveal_staging.h"  // Staging, HKDFGUARD_REVEAL_PROBE
-#include "secure_buffer.h"
 #include "secure_pages.h"
 #include "service_name.h"    // ServiceToWide
 #include "sp800_108.h"       // kDeliveryKeyLabel
@@ -183,7 +182,7 @@ namespace hkdfguard::delivery {
                     Refuse(HKDFGUARD_ERR_CRYPTO_ERROR, "the OS random number generator failed");
                 }
                 EkFromSeed(seed, secrets.staging(), file.ek);
-                SealSeed(service, seed, file.wrapped_seed);
+                SealSeed(service, seed, secrets.staging(), file.wrapped_seed);
                 SecretMapping::Wipe(seed);
             }); // the mapping is wiped and released, then the stack scrubbed, whatever happened
             file.created_at = Now();
@@ -368,7 +367,7 @@ namespace hkdfguard::delivery {
         return seconds > 0 ? static_cast<uint64_t>(seconds) : 0;
     }
 
-    void SealSeed(const std::string &service, std::span<const uint8_t, kKemSeedLen> seed,
+    void SealSeed(const std::string &service, std::span<const uint8_t, kKemSeedLen> seed, Staging &staging,
                   std::span<uint8_t, kWrappedSeedLen> out) {
         const std::unique_ptr<V2Kek> kek = OpenV2KekForWrap(ServiceToWide(service));
         uint8_t fingerprint[hkdfguard::kFingerprintLen];
@@ -389,10 +388,15 @@ namespace hkdfguard::delivery {
         SerializeWrappedDekHeader(kFormatVersion2, kek->provider_type(), kek->key_id(), salt, FirstWrapTime(),
                                   header);
         const std::vector<uint8_t> authenticated = BuildWrappedDekAuthenticated(header, fingerprint);
-        SecureBuffer<32> key;
-        kek->LabeledKey(kDeliveryKeyLabel, service, header, key.span());
-        AesGcmEncrypt(key.span(), seed, authenticated, std::span<uint8_t, kNonceLen>(nonce, kNonceLen),
-                      std::span<uint8_t>(ciphertext, kKemSeedLen), std::span<uint8_t, kTagLen>(tag, kTagLen));
+        // The sealing key and CNG's key object in `staging`, as UnsealSeed
+        // has them: nothing of the key outside the call's protected mapping
+        // (remediation DEL-8). Wiped when the scope ends, whatever happens.
+        const Staging::Scope scope(staging);
+        const std::span<uint8_t, 32> key = staging.Take<32>();
+        HKDFGUARD_REVEAL_PROBE(key.data(), key.size(), "delivery key sealing key");
+        kek->LabeledKey(kDeliveryKeyLabel, service, header, key);
+        AesGcmEncrypt(key, seed, authenticated, std::span<uint8_t, kNonceLen>(nonce, kNonceLen),
+                      std::span<uint8_t>(ciphertext, kKemSeedLen), std::span<uint8_t, kTagLen>(tag, kTagLen), staging);
         std::memcpy(stamped, fingerprint, sizeof(fingerprint));
     }
 
@@ -566,6 +570,15 @@ namespace hkdfguard::delivery {
         }
         LogPlaintextSecretRefused(service, secret_name);
         return false;
+    }
+
+    PendingDelivery::~PendingDelivery() {
+        // A moved-from delivery has no state directory, and one whose Wrap
+        // failed was never filled in: neither was decrypted here.
+        if (!committed_ && state_dir_ != nullptr) {
+            LogDeliveryNotRecorded(service_, secret_name_, record_, provider_type_, kFormatVersion2, kek_fingerprint_,
+                                   payload_.data(), payload_.size());
+        }
     }
 
     void PendingDelivery::Commit() {

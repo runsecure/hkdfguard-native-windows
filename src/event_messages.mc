@@ -201,3 +201,9 @@ SymbolicName=HKDFGUARD_EVT_DEK_AGE_LIMIT
 Language=English
 %1
 .
+
+MessageId=2015
+SymbolicName=HKDFGUARD_EVT_DELIVERY_NOT_RECORDED
+Language=English
+%1
+.

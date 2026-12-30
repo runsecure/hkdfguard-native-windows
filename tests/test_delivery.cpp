@@ -896,7 +896,8 @@ namespace {
             file.created_at = v::kHostNow - 86400;
             file.ek = HexArray<d::kEkLen>(v::kDeliveryEkHex);
             const auto seed = HexArray<d::kKemSeedLen>(v::kDeliverySeedHex);
-            d::SealSeed(service, seed, file.wrapped_seed);
+            HeapStaging staging(4096);
+            d::SealSeed(service, seed, staging.get(), file.wrapped_seed);
             return WriteBytes(KeyFile(service), d::SerializeKeyFile(file));
         }
     };
@@ -962,6 +963,9 @@ namespace {
             const hkdfguard::CapturedEvent *refusal = FindId(events, 2012);
             Check(events.size() == 1 && refusal != nullptr && Contains(refusal->text, vec.secret_name),
                   n + "one 2012 record, naming the secret");
+            // DEL-7: the record says how far it got.
+            Check(refusal != nullptr && Contains(refusal->text, "nothing was unwrapped or written") != vec.after_decryption,
+                  n + (vec.after_decryption ? "2012 doesn't claim nothing was unwrapped" : "2012 says nothing was unwrapped"));
         }
         Check(!Exists(state_of("com.company.orders", "ssl.certificate")), "no refusal wrote replay state");
 
@@ -972,9 +976,14 @@ namespace {
             // Several vectors are one secret's, not in the order sealed.
             DeleteFileW(state_of(vec.service, vec.secret_name).c_str());
             int got = CodeOf([&] { d::WrapFromSealedSecret(vec.service, vec.secret_name, sealed, payload); });
+            const std::vector<hkdfguard::CapturedEvent> uncommitted = TakeEvents();
             Check(got == HKDFGUARD_OK && !Exists(state_of(vec.service, vec.secret_name)) &&
-                      CountId(TakeEvents(), 1017) == 0,
+                      CountId(uncommitted, 1017) == 0,
                   n + "wrapped and not committed: nothing recorded" + Code(got));
+            const hkdfguard::CapturedEvent *abandoned = FindId(uncommitted, 2015);
+            Check(CountId(uncommitted, 2015) == 1 && abandoned != nullptr && Contains(abandoned->text, vec.secret_name) &&
+                      Contains(abandoned->text, "op=protect_envelope") && Contains(abandoned->text, "result=NOT_RECORDED"),
+                  n + "and one 2015 naming the secret (DEL-7)");
             const int before = g_kek_calls.load();
             got = CodeOf([&] {
                 d::PendingDelivery pending = d::WrapFromSealedSecret(vec.service, vec.secret_name, sealed, payload);
@@ -1073,6 +1082,10 @@ namespace {
                 Check(refusal->type == (error ? EVENTLOG_ERROR_TYPE : EVENTLOG_WARNING_TYPE),
                       n + (error ? "an error" : "a warning"));
                 Check(!Contains(refusal->text, v::kDekHex), n + "the record holds no DEK");
+                // DEL-7: an AUTH_FAILED comes after decapsulation, and says so.
+                Check(Contains(refusal->text, "nothing was unwrapped or written") != after_step8 &&
+                          Contains(refusal->text, "used to decapsulate it") == after_step8,
+                      n + (after_step8 ? "2012 says the delivery key was used" : "2012 says nothing was unwrapped"));
             }
         }
         Check(!Exists(fx.dir + L"\\state\\com.company.orders.state"), "no refusal wrote replay state");
@@ -1084,7 +1097,16 @@ namespace {
             const int got = CodeOf([&] { d::PendingDelivery pending = d::WrapFromEnvelope(vec.service, envelope, payload); });
             Check(got == HKDFGUARD_OK, "an envelope wrapped but not committed" + Code(got));
             Check(!Exists(fx.dir + L"\\state\\" + Wide(vec.service) + L".state"), "an uncommitted delivery records nothing");
-            Check(CountId(TakeEvents(), 1015) == 0, "an uncommitted delivery writes no 1015");
+            const std::vector<hkdfguard::CapturedEvent> events = TakeEvents();
+            Check(CountId(events, 1015) == 0, "an uncommitted delivery writes no 1015");
+            // DEL-7: but it is audited, as decrypted and not recorded.
+            const hkdfguard::CapturedEvent *abandoned = FindId(events, 2015);
+            Check(CountId(events, 2015) == 1 && abandoned != nullptr && abandoned->type == EVENTLOG_WARNING_TYPE &&
+                      Contains(abandoned->text, "result=NOT_RECORDED") &&
+                      Contains(abandoned->text, vec.envelope_id_hex) && Contains(abandoned->text, "payload_sha256=") &&
+                      !Contains(abandoned->text, v::kDekHex),
+                  "an uncommitted delivery writes one 2015 warning naming the envelope and the payload, not the DEK "
+                  "(DEL-7)");
         }
 
         for (const v::Valid &vec : v::kValid) {
@@ -1204,6 +1226,66 @@ namespace {
                 Check(got == HKDFGUARD_ERR_FILE_MALFORMED, "a damaged delivery key file is FILE_MALFORMED" + Code(got));
                 WriteBytes(key, *bytes);
             }
+            TakeEvents();
+        }
+
+        // DEL-9: a service's delivery lock that can't be trusted. One this
+        // call created - as a nested member of a deployer group's would be,
+        // owned by them - is deleted again, so it doesn't refuse every later
+        // delivery; one that was already there is left for an administrator.
+        {
+            const v::Valid &vec = v::kValid[0];
+            const std::wstring state = fx.dir + L"\\state";
+            const std::wstring lock = state + L"\\" + Wide(vec.service) + L".lock";
+            const std::vector<uint8_t> envelope = Hex(vec.envelope_hex);
+            // `path`'s DACL as SDDL, or set from SDDL.
+            const auto dacl_of = [](const std::wstring &path) {
+                std::wstring sddl;
+                PSECURITY_DESCRIPTOR sd = nullptr;
+                if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                          nullptr, nullptr, &sd) == ERROR_SUCCESS) {
+                    LPWSTR text = nullptr;
+                    if (ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1,
+                                                                             DACL_SECURITY_INFORMATION, &text, nullptr)) {
+                        sddl = text;
+                        LocalFree(text);
+                    }
+                    LocalFree(sd);
+                }
+                return sddl;
+            };
+            const auto set_dacl = [](const std::wstring &path, const std::wstring &sddl) {
+                PSECURITY_DESCRIPTOR sd = nullptr;
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+                    return false;
+                }
+                const bool ok = SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, sd) != FALSE;
+                LocalFree(sd);
+                return ok;
+            };
+            DeleteFileW(lock.c_str());
+
+            // Already there, and writable by Everyone: refused, left alone.
+            const bool planted = WriteBytes(lock, {}) && set_dacl(lock, L"D:P(A;;FA;;;WD)");
+            Check(planted, "test setup: a delivery lock Everyone can write");
+            int got = CodeOf([&] { d::WrapFromEnvelope(vec.service, envelope, payload); });
+            Check(planted && got == HKDFGUARD_ERR_FILE_UNTRUSTED && Exists(lock),
+                  "a delivery lock that was already there and can't be trusted is refused, and left in place" + Code(got));
+            DeleteFileW(lock.c_str());
+
+            // Created by this call with an ACL it can't trust (here inherited
+            // from an inherit-only grant on the state folder, which the
+            // folder's own check doesn't count): refused, and removed again.
+            const std::wstring saved = dacl_of(state);
+            const bool inheriting = !saved.empty() && set_dacl(state, saved + L"(A;OIIO;FA;;;WD)");
+            Check(inheriting, "test setup: new files in the state folder grant Everyone full control");
+            got = CodeOf([&] { d::WrapFromEnvelope(vec.service, envelope, payload); });
+            Check(inheriting && got == HKDFGUARD_ERR_FILE_UNTRUSTED && !Exists(lock),
+                  "a delivery lock this call created and can't trust is refused, and deleted again (DEL-9)" + Code(got));
+            Check(!saved.empty() && set_dacl(state, saved), "test setup: the state folder's DACL restored");
+            DeleteFileW(lock.c_str());
+            got = CodeOf([&] { d::WrapFromEnvelope(vec.service, envelope, payload); });
+            Check(got != HKDFGUARD_ERR_FILE_UNTRUSTED, "and the next delivery gets past the lock" + Code(got));
             TakeEvents();
         }
 

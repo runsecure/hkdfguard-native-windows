@@ -34,6 +34,20 @@ namespace hkdfguard {
         std::span<std::uint8_t> ciphertext_out,
         std::span<std::uint8_t, kTagLen> tag_out);
 
+    // AesGcmEncrypt, with CNG's key object placed in `staging`, as the
+    // staging AesGcmDecrypt below does: delivery_host.cpp's SealSeed uses it,
+    // so sealing a delivery key's seed leaves no copy of the sealing key
+    // outside the call's protected mapping (remediation DEL-8). The key
+    // object is destroyed and its staging bytes wiped before this returns.
+    void AesGcmEncrypt(
+        std::span<const std::uint8_t, kAesKeyLen> key,
+        std::span<const std::uint8_t> plaintext,
+        std::span<const std::uint8_t> aad,
+        std::span<std::uint8_t, kNonceLen> nonce_out,
+        std::span<std::uint8_t> ciphertext_out,
+        std::span<std::uint8_t, kTagLen> tag_out,
+        Staging &staging);
+
     // Decrypts and authenticates `ciphertext` with AES-256-GCM under `key`,
     // `nonce` and `tag`, authenticating `aad` alongside it (`aad` may be
     // empty, and must match what was passed to AesGcmEncrypt or
