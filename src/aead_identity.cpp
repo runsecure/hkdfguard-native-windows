@@ -209,6 +209,51 @@ namespace hkdfguard::aead {
             }
             return level >= SecurityImpersonation;
         }
+
+        // No thread impersonation level to apply: the effective token carries
+        // its own (or is the process token).
+        constexpr int kTokenCarriesLevel = -1;
+
+        // The impersonation level of a thread whose effective token is a
+        // primary token, or kTokenCarriesLevel if the thread isn't
+        // impersonating. A named-pipe (or RPC/ALPC) client that connected with
+        // SECURITY_CONTEXT_TRACKING is impersonated by reference: the thread
+        // points at the client's own token - a primary token, when the client
+        // wasn't impersonating - and the level the client allowed is kept on
+        // the thread, not in the token. Queried through the pseudo-handles,
+        // such a token says TokenPrimary at any level, identification
+        // included (remediation AEAD-11, seen on Windows 11). Only a real
+        // OpenThreadToken copies it at the thread's level, so that is opened
+        // here - only in this case, not on every call.
+        int ThreadImpersonationLevel() {
+            TOKEN_STATISTICS statistics;
+            DWORD got = 0;
+            // The thread's own token, without opening it: ERROR_NO_TOKEN when
+            // the thread isn't impersonating.
+            if (!GetTokenInformation(GetCurrentThreadToken(), TokenStatistics, &statistics, sizeof(statistics), &got)) {
+                if (GetLastError() == ERROR_NO_TOKEN) {
+                    return kTokenCarriesLevel;
+                }
+                IdentityUnreadable("GetTokenInformation(thread token, TokenStatistics) failed");
+            }
+            if (statistics.TokenType != TokenPrimary) {
+                return kTokenCarriesLevel;
+            }
+            // (An anonymous-level client never gets here: no query of its
+            // token succeeds, the effective token's included, so
+            // ReadCallerIdentity has already failed.)
+            HANDLE copy = nullptr;
+            if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &copy)) {
+                IdentityUnreadable("OpenThreadToken (the thread's impersonation level) failed");
+            }
+            SECURITY_IMPERSONATION_LEVEL level = SecurityAnonymous;
+            const BOOL ok = GetTokenInformation(copy, TokenImpersonationLevel, &level, sizeof(level), &got);
+            CloseHandle(copy);
+            if (!ok) {
+                IdentityUnreadable("GetTokenInformation(TokenImpersonationLevel) of the thread's token failed");
+            }
+            return level;
+        }
     } // namespace
 
     std::vector<uint8_t> EncodeClaims(std::span<const uint8_t> buffer) {
@@ -302,7 +347,9 @@ namespace hkdfguard::aead {
         // Everything but the token statistics: the full read, made only when
         // the thread's effective token is one this thread hasn't seen (or
         // has seen modified since).
-        CallerIdentity ReadIdentityFields(HANDLE raw, const LUID &authentication_id) {
+        // `thread_level`: ThreadImpersonationLevel's answer, which decides
+        // whether the caller can act when it isn't kTokenCarriesLevel.
+        CallerIdentity ReadIdentityFields(HANDLE raw, const LUID &authentication_id, int thread_level) {
             CallerIdentity id;
             DWORD got = 0;
 
@@ -333,7 +380,7 @@ namespace hkdfguard::aead {
             }
             uint8_t digest[CallerIdentity::kStateDigestLen] = {};
             const bool restricted = DigestTokenState(raw, user_entry.Attributes, app_container != 0, digest);
-            const bool can_act = CanAct(raw);
+            const bool can_act = thread_level == kTokenCarriesLevel ? CanAct(raw) : thread_level >= SecurityImpersonation;
 
             size_t o = 0;
             std::memcpy(id.bytes + o, &authentication_id, sizeof(LUID));
@@ -365,11 +412,15 @@ namespace hkdfguard::aead {
         // a token is made, as is the impersonation level; the integrity
         // level, groups' attributes, enabled privileges and claims change
         // only through calls that update ModifiedId. So the same (TokenId, ModifiedId)
-        // means the same identity. Not secret; per thread, so no lock.
+        // means the same identity - with one exception: a token impersonated
+        // by reference (ThreadImpersonationLevel) is one token at whatever
+        // level each client allowed, so that level is part of the key too.
+        // Not secret; per thread, so no lock.
         struct ThreadIdentityCache {
             bool valid = false;
             LUID token_id{};
             LUID modified_id{};
+            int thread_level = kTokenCarriesLevel;
             CallerIdentity identity;
         };
 
@@ -390,15 +441,22 @@ namespace hkdfguard::aead {
             IdentityUnreadable("GetTokenInformation(TokenStatistics) failed");
         }
 
+        // An impersonation token carries its level. A primary one may be the
+        // process token, or a client's impersonated by reference, whose level
+        // is on the thread: the one case that costs more than this query.
+        const int thread_level =
+            statistics.TokenType == TokenPrimary ? ThreadImpersonationLevel() : kTokenCarriesLevel;
+
         ThreadIdentityCache &cache = t_identity;
         if (cache.valid && SameLuid(cache.token_id, statistics.TokenId) &&
-            SameLuid(cache.modified_id, statistics.ModifiedId)) {
+            SameLuid(cache.modified_id, statistics.ModifiedId) && cache.thread_level == thread_level) {
             return cache.identity;
         }
         cache.valid = false; // until the full read succeeds
-        cache.identity = ReadIdentityFields(raw, statistics.AuthenticationId);
+        cache.identity = ReadIdentityFields(raw, statistics.AuthenticationId, thread_level);
         cache.token_id = statistics.TokenId;
         cache.modified_id = statistics.ModifiedId;
+        cache.thread_level = thread_level;
         cache.valid = true;
         return cache.identity;
     }

@@ -1429,6 +1429,19 @@ without the checks being run for it. The identity now also holds:
   `SecurityImpersonation` or above. An identification-level (or anonymous) token is
   never the identity of one that can act, so it can't reach a warm session, and its own
   open fails with `HKDFGUARD_ERR_KEK_ACCESS_DENIED` (spec §5.2 step 3.8).
+
+  **A client impersonated by reference (remediation AEAD-11).** A named-pipe, RPC or
+  ALPC client that connects with `SECURITY_CONTEXT_TRACKING` is impersonated through its
+  own token, not a copy. The level it allowed is kept on the thread. Verified on build
+  26300: through the pseudo-handles, such a token reads as `TokenPrimary` at
+  identification level as well as at impersonation level, so the token alone would say
+  "can act". When the effective token is a primary token and the thread is impersonating
+  (a query of the `GetCurrentThreadToken()` pseudo-handle succeeds), the level is read
+  from a real `OpenThreadToken` handle, which Windows copies at the thread's level. Only
+  this case opens a handle. An anonymous-level client's token can't be queried at all
+  (`ERROR_CANT_OPEN_ANONYMOUS`), so the call fails with `HKDFGUARD_ERR_INTERNAL_ERROR`
+  and nothing is shared. `test_aead` covers all three with a pipe client in the same
+  process.
 - **A SHA-256 digest of the token's access-relevant state**, over a tagged, counted
   encoding of: its groups with their attributes (enabled, deny-only, integrity), in the
   token's order; its restricting SIDs with their attributes; its enabled privileges, by
@@ -1493,7 +1506,11 @@ level, AppContainer, groups, restricting SIDs, privileges, AppContainer SID and
 capabilities, access information, claims, device groups, token type and impersonation
 level) are made only when the thread's
 (`TokenId`, `ModifiedId`) differs from the one its last call saw
-(`src/aead_identity.cpp`, `ReadCallerIdentity`). This is sound because:
+(`src/aead_identity.cpp`, `ReadCallerIdentity`). The key also holds the thread's
+impersonation level when the token is impersonated by reference (AEAD-11, above). One
+token is then used at whatever level each client allowed, and an identification-level
+client of a token must not be served the answer cached for an impersonation-level client
+of the same token. This is sound because:
 
 - **`TokenId` names one token object.** It is a locally unique identifier, never reused
   before the next boot, so a different token on the thread (impersonating another
@@ -1506,7 +1523,7 @@ level) are made only when the thread's
 - **The rest can't change without one of the two changing.** The user SID and its
   attributes, the restricting SIDs, the AppContainer SID, capabilities and
   less-privileged state, the token type and the impersonation level are fixed when a
-  token is created; the integrity level, the groups' attributes, the enabled privileges
+  token is created (except a level kept on the thread, which is part of the key); the integrity level, the groups' attributes, the enabled privileges
   and the claims change only through
   `SetTokenInformation`, `AdjustTokenGroups` and `AdjustTokenPrivileges`, which update
   `ModifiedId`.

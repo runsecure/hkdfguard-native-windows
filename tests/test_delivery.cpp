@@ -850,7 +850,7 @@ namespace {
                 hkdfguard::SetTestSetupMinDelayMsOverride(std::nullopt);
                 hkdfguard::SetTestPayloadVersionOverride(std::nullopt);
                 hkdfguard::SetTestSecurityModelOverride(std::nullopt);
-                RemoveTree(dir);
+                RemoveTree(L"\\\\?\\" + dir); // the longest names' state is over MAX_PATH
             } catch (...) {
                 // Only a failed allocation could get here. Count it, so a
                 // run that leaves overrides or scratch files behind fails.
@@ -941,8 +941,10 @@ namespace {
         Check(installed, "setup: the vectors' delivery key is installed for each service");
         TakeEvents();
         std::array<uint8_t, hkdfguard::kSecretTotalLen> payload{};
+        // \\?\ because the longest names' path is over MAX_PATH; the library
+        // opens it by handle, so it has no such limit.
         const auto state_of = [&](const std::string &service, const std::string &name) {
-            return fx.dir + L"\\state\\" + Wide(service) + (name.empty() ? L"" : L"@" + Wide(name)) + L".state";
+            return L"\\\\?\\" + fx.dir + L"\\state\\" + Wide(service) + (name.empty() ? L"" : L"@" + Wide(name)) + L".state";
         };
 
         for (const sv::Invalid &vec : sv::kInvalid) {
@@ -1008,6 +1010,10 @@ namespace {
             const sv::Valid &vec = sv::kValid[0];
             d::ReplayState far_on;
             far_on.floor = v::kHostNow;
+            d::StateEntry newer; // a state always remembers at least one
+            newer.created_at = v::kHostNow;
+            newer.envelope_id.fill(0x5A);
+            far_on.entries.push_back(newer);
             WriteBytes(state_of(vec.service, ""), d::SerializeState(far_on));
             WriteBytes(state_of(vec.service, "other"), d::SerializeState(far_on));
             DeleteFileW(state_of(vec.service, vec.secret_name).c_str());
@@ -1178,7 +1184,7 @@ namespace {
             }
             Check(got == HKDFGUARD_ERR_ENVELOPE_REPLAYED, "an envelope older than one accepted, above the floor, is REPLAYED" + Code(got));
             const auto has = [&message](const std::string &part) { return message.find(part) != std::string::npos; };
-            Check(has("before an envelope already accepted for this service, created at " + std::to_string(newest)) &&
+            Check(has("before one already accepted for this service, created at " + std::to_string(newest)) &&
                       has("once this host's clock reaches " + std::to_string(newest)),
                   "the refusal names the newer envelope's time, when deliveries resume");
             if (saved) WriteBytes(state_path, *saved);

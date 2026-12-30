@@ -54,6 +54,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -850,6 +851,87 @@ void IdentityCacheChecks() {
         CloseHandle(identification);
     }
     CloseHandle(process);
+
+    // A named-pipe client that connected with context tracking (AEAD-11).
+    // The thread is then given the client's own token by reference - here
+    // the process token itself, TokenPrimary at any level - and the level
+    // the client allowed is kept on the thread. Read on this thread, whose
+    // cache already holds `self` for that very token: the identification-
+    // level client must still not be `self`, and the impersonation-level one
+    // must be.
+    // `threw`: ReadCallerIdentity failed, as it must for an anonymous client.
+    auto read_as_pipe_client = [](DWORD sqos, CallerIdentity& out, bool& primary, bool& threw) {
+        const std::wstring name =
+            L"\\\\.\\pipe\\hkdfguard-test-aead11-" + std::to_wstring(GetCurrentProcessId());
+        HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 16, 16, 0, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        bool client_ok = false;
+        std::thread client([&] {
+            HANDLE end = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                     SECURITY_SQOS_PRESENT | sqos, nullptr);
+            if (end == INVALID_HANDLE_VALUE) {
+                return;
+            }
+            char byte = 'x';
+            DWORD n = 0;
+            client_ok = WriteFile(end, &byte, 1, &n, nullptr) && ReadFile(end, &byte, 1, &n, nullptr);
+            CloseHandle(end);
+        });
+        bool ok = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
+        char byte = 0;
+        DWORD n = 0;
+        // A pipe server may impersonate only after reading from the pipe.
+        ok = ok && ReadFile(pipe, &byte, 1, &n, nullptr) && ImpersonateNamedPipeClient(pipe);
+        if (ok) {
+            TOKEN_TYPE type = TokenImpersonation;
+            DWORD got = 0;
+            primary = GetTokenInformation(GetCurrentThreadEffectiveToken(), TokenType, &type, sizeof(type), &got) &&
+                      type == TokenPrimary;
+            threw = false;
+            try {
+                out = ReadCallerIdentity();
+            } catch (const hkdfguard::HkdfGuardError&) {
+                threw = true;
+            }
+            RevertToSelf();
+        }
+        WriteFile(pipe, &byte, 1, &n, nullptr);
+        client.join();
+        CloseHandle(pipe);
+        return ok && client_ok;
+    };
+    Check(SameIdentity(ReadCallerIdentity(), self), "identity cache: test setup: the process token's identity is cached");
+    CallerIdentity tracked_id;
+    bool tracked_primary = false;
+    bool threw = false;
+    if (read_as_pipe_client(SECURITY_IDENTIFICATION | SECURITY_CONTEXT_TRACKING, tracked_id, tracked_primary, threw) &&
+        !threw) {
+        Check(tracked_primary,
+              "identity cache: a context-tracking pipe client's token reads as TokenPrimary (what AEAD-11 is about)");
+        Check(tracked_id.len > 14 && tracked_id.bytes[14] == 0 && !SameIdentity(tracked_id, self),
+              "identity cache: an identification-level, context-tracking pipe client is not the process token's identity "
+              "(AEAD-11)");
+    } else {
+        Check(false, "identity cache: test setup: an identification-level, context-tracking pipe client");
+    }
+    CallerIdentity tracked_imp;
+    if (read_as_pipe_client(SECURITY_IMPERSONATION | SECURITY_CONTEXT_TRACKING, tracked_imp, tracked_primary, threw) &&
+        !threw) {
+        Check(SameIdentity(tracked_imp, self),
+              "identity cache: an impersonation-level, context-tracking pipe client of the same token is the same identity");
+    } else {
+        Check(false, "identity cache: test setup: an impersonation-level, context-tracking pipe client");
+    }
+    // An anonymous client's token can't be queried at all (not even through
+    // the pseudo-handle: ERROR_CANT_OPEN_ANONYMOUS), so there is no identity
+    // to read, and the call fails.
+    CallerIdentity anonymous;
+    const bool anonymous_read =
+        read_as_pipe_client(SECURITY_ANONYMOUS | SECURITY_CONTEXT_TRACKING, anonymous, tracked_primary, threw);
+    Check(anonymous_read && threw, "identity cache: an anonymous-level pipe client has no identity: the read fails");
+    Check(SameIdentity(ReadCallerIdentity(), self), "identity cache: and reverting gives the process token's again");
 }
 
 // ---- The caller identity's narrower tokens (N-3; any privilege level) ----
