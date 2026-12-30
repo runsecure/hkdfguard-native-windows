@@ -94,8 +94,13 @@ built by this repository's release workflow. If you have the GitHub CLI installe
 check it with:
 
 ```powershell
-gh attestation verify $msi --repo runsecure/hkdfguard-native-windows
+gh attestation verify $msi --repo runsecure/hkdfguard-native-windows `
+    --signer-workflow runsecure/hkdfguard-native-windows/.github/workflows/release.yml `
+    --source-ref refs/tags/<tag>
 ```
+
+`<tag>` is the release's tag, such as `v0.9.4`. Give all three options: `--repo` alone also
+accepts a file that any other workflow, on any branch of the repository, attested.
 
 > MSIs built by CI runs, from a run's "Artifacts" section, are **unsigned** and for
 > testing only. Don't deploy them.
@@ -124,7 +129,7 @@ with a restart required. For anything else, see `install.log`.
 | Registry | `HKLM\Software\hkdfguard-native-windows`, value `InstallPath` (`REG_SZ`). Applications read it to find the DLL. |
 | Event log | Registers the Application log source `hkdfguard-native-windows`. |
 | Local groups | Creates `HkdfGuardUsers` (applications: wrap and unwrap) and `HkdfGuardDeployers` (deployers: wrap, unwrap, and write key files) if they don't already exist. |
-| Delivery folders | Runs `hkdfguard setup-delivery-dirs`, which creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes) and sets their permissions: owned by Administrators, SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and add-files on `state`, nothing inherited (see [The delivery folder](#the-delivery-folder)). A repair resets both folders' owner and permissions completely, though not the files in them. The install, upgrade or repair fails if either folder has been replaced by a junction or other link: see [Troubleshooting](#troubleshooting). |
+| Delivery folders | Runs `hkdfguard setup-delivery-dirs`, which creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes) and sets their permissions: owned by Administrators, SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and add-files on `state`, nothing inherited (see [The delivery folder](#the-delivery-folder)). A repair resets both folders' owner and permissions completely, though not the files in them. The install, upgrade or repair fails if either folder has been replaced by a junction or other link, or was made by an account other than SYSTEM or an administrator: see [Troubleshooting](#troubleshooting). |
 
 The installer doesn't set any policy values. Those are left to whatever already manages
 machine policy, such as Group Policy, Intune or SCCM.
@@ -268,9 +273,8 @@ net localgroup App_1234 /add
 net localgroup App_1234 "NT SERVICE\MyAppService" /add
 
 # One-time: the key folder - see "Where to keep key files" below.
-New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
-icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
+& $exe setup-key-dir --path C:\HkdfGuardKeys
+& $exe setup-key-dir --path C:\HkdfGuardKeys\myapp
 
 # Every release, as a deployer: generate a random 32-byte DEK and wrap it.
 $dek = New-Object byte[] 32
@@ -283,9 +287,11 @@ $dek = New-Object byte[] 32
 `--force` replaces an existing key file in one step: the new file is written beside it and
 renamed over it, so the path always holds one whole key file, old or new. If the
 replacement fails, the old file is left as it was. `wrap --force` and `rewrap` take turns
-through a lock file, `.hkdfguard.lock`, that they create in the key folder on first use
-and leave there: one waits up to 30 seconds for the other, so neither can undo the other's
-update. Don't delete it while either might be running. The old file's contents are then
+through a lock file, `.hkdfguard.lock`, in the key folder, which `setup-key-dir` makes (or
+the first of them to run) and which stays there: one waits up to 30 seconds for the other, so neither can undo the other's
+update. They refuse one that any account but SYSTEM, Administrators, its owner and the
+deployer groups can open, since whoever can open it can hold it. Don't delete it while
+either might be running. The old file's contents are then
 overwritten before it is removed. A file at the path larger than 4 KiB is not a key file,
 and `--force` refuses to replace it. The wrapped file is always 140 bytes, and records,
 authenticated, when its DEK was first wrapped (see [Payload age limits](#payload-age-limits)).
@@ -370,35 +376,56 @@ instead of them: a folder someone else could change is refused as -39 wherever i
 
 **Recommended location: a folder per application under `C:\HkdfGuardKeys`, with inherited
 permissions removed**, for example `C:\HkdfGuardKeys\<app>\`. The installer does not create
-`C:\HkdfGuardKeys`: its permissions depend on who your deployers are. From an elevated
-prompt:
+`C:\HkdfGuardKeys`. From an elevated prompt, on a new host:
 
 ```powershell
-# Create the folders. As an elevated administrator, they are owned by Administrators.
-New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
+$exe = "C:\Program Files\HkdfGuard\v1\hkdfguard.exe"
+& $exe setup-key-dir --path C:\HkdfGuardKeys
+& $exe setup-key-dir --path C:\HkdfGuardKeys\myapp
+```
 
-# Remove every inherited permission (Authenticated Users: Modify from C:\) and grant
-# exactly: SYSTEM and Administrators full control, Users read, and deployers read and
-# create files and folders (to write key files with wrap) - in this folder and every
-# subfolder, not on files: each key file wrap writes carries its own ACL.
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
+`setup-key-dir` creates one folder, whose parent must exist, together with the writer lock
+in it. The folder has its permissions from the moment it exists: owned by Administrators,
+nothing inherited, SYSTEM and Administrators full control, Users read, and
+`HkdfGuardDeployers` read and create files and folders (to write key files with `wrap`) in
+this folder and every subfolder, not on files - each key file `wrap` writes carries its own
+ACL.
 
-# Make Administrators the owner of the folder and everything in it, in case it was
-# created by a non-elevated account.
-icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
+**It refuses a folder that already exists, and so should you.** Any local account can create
+`C:\HkdfGuardKeys` before you do. It then owns the folder, can leave key files in it, and
+can keep a handle open that is allowed to change the folder's permissions. That handle goes
+on working after the permissions and the owner are corrected, so a folder "repaired" with
+`icacls` looks right and is not. `New-Item -Force` and `icacls /setowner /T` hide exactly
+this.
 
-# Check: only SYSTEM, Administrators, Users (RX) and HkdfGuardDeployers (RX,WD,AD) are
-# listed, none of them (I)nherited from C:\ - and the same for C:\HkdfGuardKeys\myapp,
-# where they show as inherited from C:\HkdfGuardKeys.
+If the folder is already there and you don't know that an administrator made it:
+
+1. Look at its owner and contents: `icacls C:\HkdfGuardKeys` and
+   `Get-ChildItem C:\HkdfGuardKeys -Recurse -Force | Get-Acl | Format-Table Path, Owner`.
+   Treat key files you didn't deploy as an attack, and investigate.
+2. Stop the applications that read from it, and delete the folder. Restart the host if
+   something still holds it open.
+3. Run `setup-key-dir` as above, and write every key file again with `wrap`, from your own
+   DEKs or envelopes. Don't copy the old files back.
+
+**Hosts set up with an earlier version of this guide** used `New-Item -Force` followed by
+`icacls /setowner /T`. That leaves no trace of who made the folder. If any non-administrator
+could sign in to the host before it was set up, follow the three steps above.
+
+To check a folder at any time:
+
+```powershell
+# Only SYSTEM, Administrators, Users (RX) and HkdfGuardDeployers (RX,WD,AD) are listed,
+# none of them (I)nherited.
 icacls C:\HkdfGuardKeys
 icacls C:\HkdfGuardKeys\myapp
 ```
 
-The SIDs are used so the commands work in any display language: `S-1-5-18` is SYSTEM,
-`S-1-5-32-544` is Administrators, `S-1-5-32-545` is Users. The application's account needs
+The application's account needs
 read access to every folder on the way (the library reads each folder's permissions), which
-the Users grant gives; to restrict that to the application, grant its group instead, for
-example `"App_1234:(OI)(CI)RX"` in place of the Users entry. The key file itself is
+the Users grant gives. To restrict that to the application, replace the entry with its
+group's on the application's folder:
+`icacls C:\HkdfGuardKeys\myapp /remove:g "*S-1-5-32-545" /grant "App_1234:(OI)(CI)RX"`. The key file itself is
 protected separately: `wrap` gives it its own non-inherited ACL (the owner, plus
 `--group`, read-only).
 
@@ -412,12 +439,13 @@ writes the protected ACL itself.
 **Key folders prepared by an earlier release** gave `HkdfGuardDeployers` Modify
 (`(OI)(CI)M`). The library now refuses them under the production model: Modify lets the
 group, and so every member of a group nested in it, rename the folder or change its
-attributes. Re-run the `icacls ... /inheritance:r /grant:r` command above on the top
-folder, which replaces that grant. Key files written by `wrap` keep their own ACL and need
+attributes. Replace that grant with
+`icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"`. Key files written by `wrap` keep their own ACL and need
 nothing; a key file that was copied into the folder inherits the folder's ACL and must be
 written again with `wrap`.
 
-If you must use a folder that already exists, apply the same two `icacls` commands to it.
+If you must use a folder that already exists, use only one that an administrator made and that
+no other account could ever write to, and apply that `icacls` command to it.
 `/inheritance:r` drops only *inherited* entries; an entry set on the folder itself survives,
 so remove it first with `icacls <folder> /remove:g <account>` - `wrap` names the account
 and prints these commands when it refuses a folder. Every folder above it, below the drive
@@ -1227,6 +1255,8 @@ was attempted) and `1` for an operational failure. On failure it prints an `erro
 | `ENVELOPE_REPLAYED` | This envelope, or a newer one for the service, was already used. | Seal a new envelope. Deliver envelopes in the order they were sealed. If the message says envelopes are accepted again once the clock reaches a time, the newer envelope was sealed by a clock running ahead of this host's: retry after that time, at most `DeliveryClockSkewSeconds` away. |
 | `SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so plaintext `--dek-stdin`/`--dek-file` is refused; or `DeliveryRequireSignedSecrets` does, so `--secret-stdin`/`--secret-file` is. | Use `--dek-envelope-file` or `--dek-envelope-stdin`; for a secret, `--secret-envelope-file` or `--secret-envelope-stdin`. |
 | `is a junction, symbolic link or other reparse point` from `setup-delivery-dirs`, or an install, upgrade or repair that fails at the delivery folders (in the `/l*v` log) | The delivery directory or its `state` folder was replaced by a link, which a deployer could do under earlier versions. Nothing was changed through it. | Treat it as a possible attack, and clean up as in [Upgrade](#upgrade): `fsutil reparsepoint query` to see the target, `rmdir` (without `/s`) to remove the link, then run it again. |
+| `already exists and belongs to the account ...` from `setup-delivery-dirs`, or an install, upgrade or repair that fails with it | Another account created the delivery folder, or its `state` folder, first. It may still hold it open with the right to change its permissions, so it isn't adopted. | Look at what is in it, delete it as an administrator, and repair HkdfGuard. Don't take ownership of it instead. |
+| `already exists, and was left as it is` from `setup-key-dir` | The key folder is already there, and nothing shows who made it. | See [Where to keep key files](#where-to-keep-key-files). |
 | `.sentinel is present but is not the file setup makes` | Someone other than SYSTEM or an administrator created, or changed, `state\.sentinel`. Nothing was changed. | Look at it, delete it as an administrator, and run `setup-delivery-dirs` (or repair) again. |
 | `not the payload version this host uses` | The key file was wrapped while `ClassicalMode` had the other value. | Set `ClassicalMode` back to what it was when the file was wrapped, or provision this version's KEK and wrap the DEK again. |
 | `kek: access list invalid` from `status` | The ACL on a version 2 KEK grants someone it shouldn't, such as use for an over-broad group like Users or Everyone. | Restore the access list; do not retire the key. |

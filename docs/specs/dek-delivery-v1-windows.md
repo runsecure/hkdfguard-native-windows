@@ -230,7 +230,10 @@ The command takes no arguments (`src/delivery_setup.h`). It:
 3. Opens the delivery directory, then `state` inside it, by handle and as themselves,
    creating either if it is missing.
 4. Fails if either is a junction, symbolic link or other reparse point. Nothing is changed
-   through it or inside it, and the message says how to remove it.
+   through it or inside it, and the message says how to remove it. It also fails if a
+   folder that was already there belongs to an account other than SYSTEM, Administrators,
+   TrustedInstaller or the one running the command. That account made it, and may hold a
+   handle that can change its permissions, which outlives any set here.
 5. Sets each folder's owner and whole DACL on its handle:
 
    | Object | Owner | DACL (protected) |

@@ -868,6 +868,18 @@ void KeyFileErrorChecks() {
         Check(clean, "audit: no event written for such a path holds a raw line break");
     }
 
+    // The longest path Windows allows, every character of it escaped: the
+    // record must stay under ReportEventW's 31,839 characters, or it is lost.
+    {
+        const std::wstring longest = L"C:\\start" + std::wstring(32'740, L'\u2028') + L"\\end.key";
+        hkdfguard::LogSessionKeyFileRefused(hkdfguard::AuditOp::Decrypt, longest, HKDFGUARD_ERR_FILE_UNTRUSTED);
+        const std::vector<CapturedEvent> refused = WithId(TakeEvents(), 2003);
+        Check(refused.size() == 1 && refused[0].text.size() < 31'839 && Contains(refused[0].text, L"\"C:\\start") &&
+                  Contains(refused[0].text, L"\\end.key\"") &&
+                  Contains(refused[0].text, L"\"...(" + std::to_wstring(longest.size() - 1024) + L" characters omitted)...\""),
+              "audit: a very long key-file path is shortened to its two ends, so the event is still written");
+    }
+
     const std::wstring writable = dir + L"\\everyone-writes.key";
     Check(WriteBytes(writable, std::vector<uint8_t>(200, 0)) &&
               SetProtectedDacl(writable, L"D:" + trusted + L"(A;;FW;;;WD)"),
@@ -2530,6 +2542,33 @@ void BudgetRegistryChecks(const Fixture& f) {
         aead::SetTestBudgetKeepThreshold(0);
     }
     {
+        // A session opened and released for every encryption: its entry goes
+        // each time, but what it counted is carried to the next.
+        aead::SetTestBudgetLimits(4, 8);
+        const std::vector<uint8_t> p = Fixture::Wrap(kService, RandomDek());
+        (void)TakeEvents();
+        const size_t before = aead::TestBudgetEntries();
+        bool ok = true;
+        for (int i = 0; i < 8; ++i) {
+            ok = EncryptWrapped(kService, p, 1, pt).rc == HKDFGUARD_OK && release(p) == HKDFGUARD_OK && ok;
+        }
+        Check(ok && aead::TestBudgetEntries() == before,
+              "budget registry: eight one-encryption sessions of one DEK, none leaving an entry");
+        const int ninth = EncryptWrapped(kService, p, 1, pt).rc;
+        (void)release(p);
+        const int tenth = EncryptWrapped(kService, p, 1, pt).rc;
+        (void)release(p);
+        Check(ninth == HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED && tenth == HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED,
+              "budget registry: the ninth and tenth are past the limit, though every session counted one" + Code(ninth));
+        const std::vector<CapturedEvent> events = TakeEvents();
+        Check(WithId(events, 1011).size() == 1 && WithId(events, 2010).size() == 1,
+              "budget registry: and 1011 and 2010 are each written once, not once per session");
+        Check(EncryptWrapped(kService, Fixture::Wrap(kService, RandomDek()), 2, pt).rc == HKDFGUARD_OK,
+              "budget registry: another key is not held to that count");
+        Flush();
+        aead::SetTestBudgetLimits(0, 0);
+    }
+    {
         const size_t kept = aead::TestBudgetEntries();
         constexpr int kDistinctDeks = 10'000;
         size_t most = kept;
@@ -2688,6 +2727,19 @@ void AgeOnFailedRefreshChecks(const Fixture& f) {
     Check(before && before->state == aead::SessionState::Ended && FindSession(path) == nullptr,
           "age on a failing refresh: key file unreadable, a DEK past the max ends the session");
     Check(MoveFileW(gone.c_str(), file.c_str()) != FALSE, "age on a failing refresh: test setup: the key file back");
+
+    // An attempt that read the policy, then finished past its deadline: its
+    // keys are discarded, the limits it read are not.
+    sealed = open("a session with no age limit, before a late refresh");
+    aead::SetTestRefreshInjection(aead::RefreshInjection::Hang, 0, 1500);
+    hkdfguard::SetTestPayloadAgePolicyOverride(tight);
+    TickNoWait(period); // starts the attempt, which hangs
+    TickNoWait(period); // past its deadline: counted as failed
+    aead::SetTestRefreshInjection(aead::RefreshInjection::None);
+    aead::TestWaitForRefreshIdle();
+    rc = EncryptVia(false, kService, path, 1, {}, pt).rc;
+    Check(rc == HKDFGUARD_ERR_KEY_ROTATION_REQUIRED,
+          "age on a late refresh: the tightened encrypt limit it read refuses encrypt" + Code(rc));
 
     // The provider failing.
     sealed = open("a session with no age limit, again");

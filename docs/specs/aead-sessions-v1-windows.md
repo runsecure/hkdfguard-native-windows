@@ -224,7 +224,8 @@ is copied once per call, and the lookup, the open and the publish all use that c
 
 ### 6.3 Encryption budget (spec §8, §16.9)
 
-The registry and its keep threshold (2^16) are as spec §8 describes.
+The registry, its keep threshold (2^16) and its table of carried counts are as spec §8
+describes. The seam that lowers the limits also clears the table.
 - A session takes its entry at its first encryption with an algorithm, and gives it back
   when the session object is destroyed. That happens after it ends and after the last
   call inside it has returned.
@@ -397,7 +398,7 @@ In order:
 | Spec section | Amendment | Windows status | Remediation ID |
 |---|---|---|---|
 | §5.1 | Relative paths keyed by working-directory identity | Done | AEAD-2 (with AEAD-5) |
-| §8, §16.9 | Budget entries created at first encryption, dropped below 2^16 | Done | AEAD-1 |
+| §8, §16.9 | Budget entries created at first encryption, removed below 2^16 with their count carried | Done | AEAD-1 |
 | §17.1 | `dek_created_at` read only from authenticated bytes | Done | ABI-1 |
 | §17.4 | Age deadlines from every policy read; max age ends a failing session | Done | AEAD-3 |
 | §17.6 | `rewrap --fingerprint`, no-op refusal, 1016 after replacement, failure event | Done | Linux F1, F9 (not in the Windows brief) |

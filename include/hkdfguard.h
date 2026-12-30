@@ -1046,9 +1046,8 @@ HKDFGUARD_API int hkdfguard_harden_process_with_flags(unsigned int flags);
  * the session; HKDFGUARD_ERR_KEY_ROTATION_REQUIRED past
  * PayloadEncryptMaxAgeSeconds, while decryption still works); the key's
  * encryption budget (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31
- * encryptions per key and algorithm per process. A count that has reached
- * 2^16 is kept until the process ends; a lower one ends with the key's last
- * session. Rotate the DEK to reset it. An RNG or cipher failure is
+ * encryptions per key and algorithm per process, and ending the key's
+ * sessions doesn't reset it. Rotate the DEK to start a new one. An RNG or cipher failure is
  * HKDFGUARD_ERR_CRYPTO_ERROR.
  */
 HKDFGUARD_API int hkdfguard_encrypt(

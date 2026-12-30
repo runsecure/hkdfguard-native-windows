@@ -303,7 +303,7 @@ namespace hkdfguard {
                    L"opened. Move it under one of those folders, or add its folder to KeyRootPaths";
         }
 
-        std::wstring QuotedPath(const std::wstring &path) {
+        std::wstring QuotedWhole(std::wstring_view path) {
             static constexpr wchar_t kHex[] = L"0123456789abcdef";
             std::wstring out = L"\"";
             for (const wchar_t ch : path) {
@@ -324,6 +324,24 @@ namespace hkdfguard {
             }
             out.push_back(L'"');
             return out;
+        }
+
+        // Windows refuses an event whose text is over 31,839 characters, so a
+        // path near the longest it allows (32,767) - or a shorter one that
+        // escaping lengthens - would lose the whole record. A path over
+        // kMaxPathShown keeps its two ends, each quoted, with how much was
+        // left out between them. The note stands outside the quotes, where
+        // nothing in a path can put text, so it can't be forged.
+        constexpr size_t kMaxPathShown = 1024;
+
+        std::wstring QuotedPath(const std::wstring &path) {
+            if (path.size() <= kMaxPathShown) {
+                return QuotedWhole(path);
+            }
+            constexpr size_t kEnd = kMaxPathShown / 2;
+            const std::wstring_view all(path);
+            return QuotedWhole(all.substr(0, kEnd)) + L"...(" + std::to_wstring(path.size() - 2 * kEnd) +
+                   L" characters omitted)..." + QuotedWhole(all.substr(path.size() - kEnd));
         }
 
         // This process's executable, quoted, and its PID. The buffer grows

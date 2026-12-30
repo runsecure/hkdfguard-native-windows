@@ -19,6 +19,7 @@ namespace hkdfguard::aead {
         constexpr uint64_t kBudgetLimit = uint64_t{1} << 31;
         constexpr uint64_t kBudgetWarning = uint64_t{1} << 28;
         constexpr uint64_t kBudgetKeepThreshold = uint64_t{1} << 16;
+        constexpr size_t kCarrySlots = 4096; // indexed by a budget index's first 12 bits (spec 8)
 
         // Both keys, in one protected allocation. Created at most once
         // and never released: they live as long as the process, and
@@ -45,6 +46,24 @@ namespace hkdfguard::aead {
         BudgetMap &Budgets() {
             static auto *budgets = new BudgetMap();
             return *budgets;
+        }
+
+        // What dropped entries had counted (spec 8). Fixed in size, so it
+        // can't grow with the number of keys, and never reset. Under
+        // g_budget_lock.
+        struct CarrySlot {
+            uint64_t carried = 0;
+            bool warned = false;
+            bool limit_logged = false;
+        };
+        std::array<CarrySlot, kCarrySlots> g_carry{};
+
+        CarrySlot &CarrySlotOf(const BudgetIndex &index) {
+            return g_carry[(static_cast<size_t>(index[0]) << 4) | (index[1] >> 4)];
+        }
+
+        uint64_t SaturatingSum(uint64_t a, uint64_t b) noexcept {
+            return b > UINT64_MAX - a ? UINT64_MAX : a + b;
         }
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
@@ -106,6 +125,10 @@ namespace hkdfguard::aead {
         std::unique_ptr<Budget> &slot = Budgets()[index];
         if (!slot) {
             slot = std::make_unique<Budget>();
+            const CarrySlot &carry = CarrySlotOf(index);
+            slot->base = carry.carried;
+            slot->warned.store(carry.warned);
+            slot->limit_logged.store(carry.limit_logged);
         }
         ++slot->holders;
         return *slot;
@@ -121,7 +144,14 @@ namespace hkdfguard::aead {
         if (it == budgets.end() || it->second->holders == 0) {
             return; // unreachable: every release matches an acquire
         }
-        if (--it->second->holders == 0 && it->second->count.load() < BudgetKeepThreshold()) {
+        // Judged on the entry's own count, not base + count: a slot past the
+        // threshold would otherwise make every later key's entry permanent.
+        const Budget &budget = *it->second;
+        if (--it->second->holders == 0 && budget.count.load() < BudgetKeepThreshold()) {
+            CarrySlot &carry = CarrySlotOf(index);
+            carry.carried = SaturatingSum(carry.carried, budget.count.load());
+            carry.warned = carry.warned || budget.warned.load();
+            carry.limit_logged = carry.limit_logged || budget.limit_logged.load();
             budgets.erase(it);
         }
     }
@@ -155,18 +185,21 @@ namespace hkdfguard::aead {
 
     BudgetResult ConsumeBudget(Budget &budget) noexcept {
         const uint64_t limit = BudgetLimit();
-        const uint64_t now = budget.count.fetch_add(1) + 1;
+        const uint64_t now = SaturatingSum(budget.base, budget.count.fetch_add(1) + 1);
         if (now > limit) {
             budget.count.fetch_sub(1);
             return BudgetResult::Exhausted;
         }
-        return now == BudgetWarning() ? BudgetResult::Warning : BudgetResult::Ok;
+        return now >= BudgetWarning() && !budget.warned.exchange(true) ? BudgetResult::Warning : BudgetResult::Ok;
     }
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
     void SetTestBudgetLimits(uint64_t warning, uint64_t limit) noexcept {
         g_test_warning.store(warning);
         g_test_limit.store(limit);
+        // What earlier tests' keys counted must not reach a limit this low.
+        const std::scoped_lock guard(g_budget_lock);
+        g_carry.fill(CarrySlot{});
     }
 
     void SetTestBudgetKeepThreshold(uint64_t keep) noexcept {

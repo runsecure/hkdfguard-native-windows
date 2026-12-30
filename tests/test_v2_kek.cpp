@@ -426,6 +426,17 @@ void ElevatedChecks() {
         Check(!DeleteV2Kek(fb_service, hkdfguard::kProviderTypeTpm, hkdfguard::kCurrentKeyId),
               "TPM unusable: deleting on the TPM deletes nothing, rather than failing");
 
+        // A TPM that is there but can't be opened may hold a KEK: status and
+        // retire must say they can't tell, never "no key".
+        hkdfguard::SetTestV2TpmUnusable(std::string("simulated: present, can't be opened"), /*no_device=*/false);
+        Check(CodeOf([&] { hkdfguard::InspectV2Kek(fb_service, hkdfguard::kProviderTypeTpm); }) ==
+                  HKDFGUARD_ERR_PROVIDER_UNAVAILABLE,
+              "TPM present but unopenable: inspecting it fails rather than finding no KEK");
+        Check(CodeOf([&] { DeleteV2Kek(fb_service, hkdfguard::kProviderTypeTpm, hkdfguard::kCurrentKeyId); }) ==
+                  HKDFGUARD_ERR_PROVIDER_UNAVAILABLE,
+              "TPM present but unopenable: deleting on it fails rather than reporting nothing to delete");
+        hkdfguard::SetTestV2TpmUnusable(std::string("simulated by test_v2_kek"));
+
         hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::RequireTpm);
         Check(CodeOf([&] { hkdfguard::CreateV2Kek(fb_service); }) == HKDFGUARD_ERR_PROVIDER_UNAVAILABLE,
               "RequireTpm, TPM unusable: create fails with PROVIDER_UNAVAILABLE (and logs event 2008)");

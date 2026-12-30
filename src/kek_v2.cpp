@@ -29,6 +29,7 @@ namespace hkdfguard {
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
         std::optional<std::string> g_test_tpm_unusable;
+        bool g_test_tpm_no_device = true;
         std::optional<int> g_test_tpm_fail_open_at;
         int g_test_tpm_opens = 0;
         std::optional<SECURITY_STATUS> g_test_tpm_finalize_status;
@@ -47,14 +48,18 @@ namespace hkdfguard {
         // HKDFGUARD_ERR_PROVIDER_UNAVAILABLE.
         class V2TpmUnusable : public HkdfGuardError {
         public:
-            explicit V2TpmUnusable(const std::string &reason)
+            explicit V2TpmUnusable(const std::string &reason, bool no_device = false)
                 : HkdfGuardError(HKDFGUARD_ERR_PROVIDER_UNAVAILABLE,
                                  ("the TPM can't be used for version 2: " + reason).c_str()),
-                  reason_(reason) {}
+                  reason_(reason),
+                  no_device_(no_device) {}
             [[nodiscard]] const std::string &reason() const { return reason_; }
+            // The machine has no TPM, so certainly no TPM KEK.
+            [[nodiscard]] bool no_device() const { return no_device_; }
 
         private:
             std::string reason_;
+            bool no_device_;
         };
 
         std::string Hex32(uint32_t v) {
@@ -107,7 +112,7 @@ namespace hkdfguard {
             // that is merely busy, locked out or not ready is deliberately not
             // here: a TPM KEK may well exist behind it.
             if (IsTpm(provider_type) && (status == TBS_E_TPM_NOT_FOUND || status == NTE_DEVICE_NOT_FOUND)) {
-                throw V2TpmUnusable("no TPM device is present");
+                throw V2TpmUnusable("no TPM device is present", /*no_device=*/true);
             }
             throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR, (std::string(message) + " (" + Hex32(status) + ")").c_str());
         }
@@ -116,7 +121,7 @@ namespace hkdfguard {
             if (IsTpm(provider_type)) {
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
                 if (g_test_tpm_unusable) {
-                    throw V2TpmUnusable(*g_test_tpm_unusable);
+                    throw V2TpmUnusable(*g_test_tpm_unusable, g_test_tpm_no_device);
                 }
                 if (g_test_tpm_fail_open_at) {
                     ++g_test_tpm_opens;
@@ -128,7 +133,8 @@ namespace hkdfguard {
 #endif
                 const SECURITY_STATUS status = NCryptOpenStorageProvider(provider.put(), MS_PLATFORM_CRYPTO_PROVIDER, 0);
                 if (status != ERROR_SUCCESS) {
-                    throw V2TpmUnusable("the Platform Crypto Provider can't be opened (" + Hex32(status) + ")");
+                    throw V2TpmUnusable("the Platform Crypto Provider can't be opened (" + Hex32(status) + ")",
+                                        MeansNoTpmDevice(status));
                 }
                 return;
             }
@@ -793,6 +799,26 @@ namespace hkdfguard {
         return OpenKek(service, kProviderTypeSoftware);
     }
 
+    bool MeansNoTpmDevice(long status) noexcept {
+        if (status == TBS_E_TPM_NOT_FOUND || status == NTE_DEVICE_NOT_FOUND) {
+            return true;
+        }
+        // Loaded by name from System32 rather than linked: HkdfGuard.dll
+        // compiles this file and never needs it.
+        HMODULE tbs = LoadLibraryExW(L"tbs.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (tbs == nullptr) {
+            return false;
+        }
+        using GetDeviceInfo = UINT32(WINAPI *)(UINT32 size, PVOID info);
+        // Through void*: a direct cast between function types draws C4191.
+        const auto query = reinterpret_cast<GetDeviceInfo>(reinterpret_cast<void *>(GetProcAddress(tbs, "Tbsi_GetDeviceInfo")));
+        UINT32 info[4] = {}; // TPM_DEVICE_INFO: structVersion, tpmVersion, tpmInterfaceType, tpmImpRevision
+        const bool none = query != nullptr &&
+                          query(sizeof(info), info) == static_cast<UINT32>(TBS_E_TPM_NOT_FOUND);
+        FreeLibrary(tbs);
+        return none;
+    }
+
     bool DeleteV2Kek(const std::wstring &service, uint8_t provider_type, uint32_t key_id) {
         if (provider_type != kProviderTypeTpm && provider_type != kProviderTypeSoftware) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "unknown provider type");
@@ -801,8 +827,8 @@ namespace hkdfguard {
         const std::wstring name =
             IsTpm(provider_type) ? V2TpmKeyName(service, key_id) : V2SoftwareKeyName(service, key_id);
         ScopedNCryptKey key;
-        // A TPM that can't be used for version 2 at all (V2TpmUnusable) holds
-        // nothing to delete, as version 1's OpenKekDirect treats it.
+        // A machine with no TPM device holds nothing to delete. A TPM that is
+        // there but can't be opened may: that is thrown, never "nothing".
         try {
             OpenProvider(provider_type, provider);
             const SECURITY_STATUS status = OpenKey(provider.get(), name, key);
@@ -812,7 +838,10 @@ namespace hkdfguard {
             if (status != ERROR_SUCCESS) {
                 ThrowForNCryptFailure(status, provider_type, "NCryptOpenKey failed");
             }
-        } catch (const V2TpmUnusable &) {
+        } catch (const V2TpmUnusable &e) {
+            if (!e.no_device()) {
+                throw;
+            }
             return false;
         }
         // No NCRYPT_SILENT_FLAG: the PCP refuses it here (NTE_BAD_FLAGS), and
@@ -833,16 +862,18 @@ namespace hkdfguard {
         // Absent is definite; so are a key that fails a check of its own
         // (Invalid) and one that fails only on its ACL (AccessControlInvalid,
         // checked first: it is KEK_INVALID too, but must never be reported
-        // as corrupt - hkdf_errors.h). So is a TPM that can't be used for version
-        // 2 at all - the Platform Crypto Provider can't be opened, or there
-        // is no TPM device: it holds no KEK, as CreateV2Kek's fallback and
-        // version 1's OpenKekDirect assume, so it is Absent. Anything else -
-        // access denied, a TPM that is busy, a provider error - throws,
-        // unjudged.
+        // as corrupt - hkdf_errors.h). So is a machine with no TPM device: it
+        // holds no TPM KEK, so that is Absent. Anything else - access
+        // denied, a TPM that is busy, a Platform Crypto Provider that can't be
+        // opened though there is a TPM, a provider error - throws, unjudged:
+        // an operator told "no key" could retire or replace the wrong one.
         bool exists = false;
         try {
             exists = KekExistsOn(service, provider_type);
-        } catch (const V2TpmUnusable &) {
+        } catch (const V2TpmUnusable &e) {
+            if (!e.no_device()) {
+                throw;
+            }
             return result;
         }
         if (!exists) {
@@ -869,8 +900,9 @@ namespace hkdfguard {
     }
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
-    void SetTestV2TpmUnusable(std::optional<std::string> reason) {
+    void SetTestV2TpmUnusable(std::optional<std::string> reason, bool no_device) {
         g_test_tpm_unusable = std::move(reason);
+        g_test_tpm_no_device = no_device;
     }
 
     void SetTestV2TpmFailOpenAt(std::optional<int> nth) {

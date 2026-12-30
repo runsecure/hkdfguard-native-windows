@@ -163,9 +163,9 @@ jobs:
 
           # git picks the verifier from the signature itself: an SSH
           # signature is checked by ssh-keygen against the allowed signers
-          # alone; a GPG or X.509 one would need a keyring this runner
-          # doesn't have, so it fails too.
-          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" verify-tag --verbose "$ref" ||
+          # alone; a GPG or X.509 one goes to a program that always fails.
+          git -c gpg.format=ssh -c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false \
+            -c gpg.ssh.allowedSignersFile="$signers" verify-tag --verbose "$ref" ||
             fail "Tag '${TAG}' is not signed by a key in .github/release-signers on ${DEFAULT_BRANCH}."
 
           git merge-base --is-ancestor "$commit" "origin/${DEFAULT_BRANCH}" ||
@@ -410,7 +410,11 @@ jobs:
       # built by this workflow, from this commit, in this repository - made
       # after signing, so it covers the files that ship. The .sha256
       # sidecars alone prove nothing about origin. Verify a download with:
-      #   gh attestation verify <file> --repo <owner>/<repo>
+      #   gh attestation verify <file> --repo <owner>/<repo> \
+      #     --signer-workflow <owner>/<repo>/.github/workflows/release.yml \
+      #     --source-ref refs/tags/<tag>
+      # --repo alone would also accept what any other workflow, on any branch
+      # of the repository, attested.
       # Attestations need a public repository, or GitHub Enterprise Cloud
       # for a private one.
       - name: Attest build provenance

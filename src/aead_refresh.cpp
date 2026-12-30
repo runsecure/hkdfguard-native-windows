@@ -305,8 +305,10 @@ namespace hkdfguard::aead {
                 // The deadlines of the policy this attempt read, whether or
                 // not the key file or the provider answered (spec 17.4): a
                 // tightened limit applies to the next call even while
-                // refreshes fail.
-                if (!discard && outcome.policy_read) {
+                // refreshes fail - or finish too late to install their keys.
+                // Only one attempt is ever in flight, so no newer policy can
+                // have been read meanwhile.
+                if (outcome.policy_read) {
                     s.encrypt_deadline.store(outcome.deadlines.encrypt);
                     s.use_deadline.store(outcome.deadlines.use);
                 }

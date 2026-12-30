@@ -563,7 +563,8 @@ use) are still granted by *name*, now restricted to local groups.
   certificate or password is stored in the repository. There is no unsigned
   fallback - a release whose signing fails is not published. Every release
   also gets a GitHub build provenance attestation for the signed files
-  (`gh attestation verify`), which needs a public repository or GitHub
+  (`gh attestation verify` with `--signer-workflow` and `--source-ref`, as the
+  admin guide gives it), which needs a public repository or GitHub
   Enterprise Cloud. Workflow actions are pinned to commit SHAs, and values a
   tag can influence reach scripts only through environment variables.
 

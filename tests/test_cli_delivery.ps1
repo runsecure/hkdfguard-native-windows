@@ -164,6 +164,10 @@ try {
     Check (($r.ExitCode -eq 2) -and ($r.Err -match "a delivery command \(``delivery-key``")) "the unknown-subcommand message names the delivery commands"
     # The installer runs it as SYSTEM: nothing on its command line may steer
     # it (INST-1).
+    $r = Run-Cli @("setup-key-dir")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "missing required --path")) "setup-key-dir without --path is a usage error"
+    $r = Run-Cli @("setup-key-dir", "--force", "--path", "C:\Windows")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "unrecognized argument")) "setup-key-dir has no --force"
     $r = Run-Cli @("setup-delivery-dirs", "C:\Windows")
     Check (($r.ExitCode -eq 2) -and ($r.Err -match "takes no arguments")) "setup-delivery-dirs takes no arguments: a path is a usage error"
 
@@ -379,6 +383,18 @@ try {
         } catch {
             $hasDeployers = $false
         }
+        # setup-key-dir: the folder and its writer lock, both made by
+        # Administrators; an existing folder is refused.
+        $keyDir = Join-Path $testRoot "SetupKeys"
+        $r = Run-Cli @("setup-key-dir", "--path", $keyDir)
+        HostCheck (($r.ExitCode -eq 0) -and $r.Out.Contains("$keyDir`: created")) "host: setup-key-dir creates a key folder"
+        $keySddl = (Get-Acl -LiteralPath $keyDir).Sddl
+        $keyLock = Join-Path $keyDir ".hkdfguard.lock"
+        HostCheck ($keySddl.StartsWith("O:BA") -and $keySddl.Contains("D:P") -and $keySddl.Contains("(A;OICI;0x1200a9;;;BU)")) "host: it is owned by Administrators, protected, and Users may only read it (got $keySddl)"
+        HostCheck ((Test-Path -LiteralPath $keyLock) -and ((Get-Acl -LiteralPath $keyLock).Sddl -notmatch ";;;(WD|AU|BU|IU)\)")) "host: its writer lock is there, closed to every broad group"
+        $r = Run-Cli @("setup-key-dir", "--path", $keyDir)
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "already exists") -and ((Get-Acl -LiteralPath $keyDir).Sddl -eq $keySddl)) "host: run again, it refuses the existing folder and changes nothing"
+
         $r = Run-Cli @("setup-delivery-dirs")
         if (-not $hasDeployers) {
             HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "HkdfGuardDeployers does not exist")) "host: setup-delivery-dirs needs the HkdfGuardDeployers group"

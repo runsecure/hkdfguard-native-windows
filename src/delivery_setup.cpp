@@ -149,6 +149,66 @@ namespace hkdfguard::delivery {
             }
         }
 
+        std::wstring SidText(PSID sid) {
+            wchar_t *text = nullptr;
+            if (!ConvertSidToStringSidW(sid, &text)) {
+                Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "a SID could not be converted: " + Win32Text(GetLastError()));
+            }
+            std::wstring out = text;
+            LocalFree(text);
+            return out;
+        }
+
+        // NT SERVICE\TrustedInstaller's SID: fixed, but no well-known SID type.
+        bool TrustedInstallerSid(BYTE *out, DWORD size) {
+            PSID sid = nullptr;
+            if (!ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &sid)) {
+                return false;
+            }
+            const bool copied = CopySid(size, out, sid) != FALSE;
+            LocalFree(sid);
+            return copied;
+        }
+
+        // Whether this process runs as the account `sid`.
+        bool IsThisAccount(PSID sid) {
+            BYTE buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE] = {};
+            DWORD size = 0;
+            return GetTokenInformation(GetCurrentProcessToken(), TokenUser, buffer, sizeof(buffer), &size) != FALSE &&
+                   EqualSid(sid, reinterpret_cast<TOKEN_USER *>(buffer)->User.Sid) != FALSE;
+        }
+
+        // A folder already there is set up only if an administrator, or this
+        // account, owns it. An ordinary account that made it first owns it
+        // (only an administrator can give a folder away), and may hold a
+        // handle with WRITE_DAC: that handle outlives the permissions set
+        // here, so resetting them would only make the folder look safe.
+        void RequireAdministratorsFolder(HANDLE handle, const std::wstring &path) {
+            PSID owner = nullptr;
+            PSECURITY_DESCRIPTOR raw = nullptr;
+            const DWORD rc = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr,
+                                             nullptr, nullptr, &raw);
+            if (rc != ERROR_SUCCESS) {
+                FailWin32("the owner of " + Utf8(path) + " can't be read", rc);
+            }
+            const LocalSd held(raw);
+            if (owner != nullptr) {
+                BYTE installer[SECURITY_MAX_SID_SIZE] = {};
+                DWORD size = sizeof(installer);
+                if (IsWellKnownSid(owner, WinLocalSystemSid) || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) ||
+                    IsThisAccount(owner) ||
+                    (TrustedInstallerSid(installer, size) && EqualSid(owner, installer))) {
+                    return;
+                }
+            }
+            Fail(HKDFGUARD_ERR_FILE_UNTRUSTED,
+                 Utf8(path) + " already exists and belongs to " +
+                     (owner != nullptr ? "the account " + Utf8(SidText(owner)) : std::string("no account")) +
+                     ", not to SYSTEM or Administrators. It was left as it is: whoever made it can still hold it open "
+                     "with the right to change its permissions, whatever they are set to now. Look at what is in it, "
+                     "delete it - don't take ownership of it instead - and run this again, or repair HkdfGuard");
+        }
+
         // Opens the folder `name` in `parent` as itself (never through a
         // link), creating it with `sd` if it is missing, then sets its owner
         // and DACL to `sd`'s on that handle. Returns the handle, for opening
@@ -181,6 +241,9 @@ namespace hkdfguard::delivery {
                 }
             }
             RequireRealFolder(folder.get(), path);
+            if (!created) {
+                RequireAdministratorsFolder(folder.get(), path);
+            }
             // SetKernelObjectSecurity, not SetSecurityInfo: the latter would
             // also rewrite the inherited ACEs of everything inside the folder,
             // walking it by name.
@@ -249,16 +312,6 @@ namespace hkdfguard::delivery {
             return Utf8(path) + ": present, as setup makes it";
         }
 
-        std::wstring SidText(PSID sid) {
-            wchar_t *text = nullptr;
-            if (!ConvertSidToStringSidW(sid, &text)) {
-                Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "a SID could not be converted: " + Win32Text(GetLastError()));
-            }
-            std::wstring out = text;
-            LocalFree(text);
-            return out;
-        }
-
         // An ACE's type, flags (but whether it was inherited), mask and SID.
         struct AceKey {
             BYTE type = 0;
@@ -310,6 +363,17 @@ namespace hkdfguard::delivery {
         // On the files added, inherit-only, 0x1301bf: Modify (icacls M).
         return L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;" + deployers + L")(A;OIIO;0x1301bf;;;" +
                deployers + L")";
+    }
+
+    std::wstring KeyDirSddl(const std::wstring &deployers) {
+        // Users 0x1200a9: icacls RX, the application's way in (what it reads
+        // is ciphertext). Deployers 0x1200af: RX, FILE_ADD_FILE and
+        // FILE_ADD_SUBDIRECTORY - all the library lets a group hold.
+        std::wstring sddl = L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+        if (!deployers.empty()) {
+            sddl += L"(A;CI;0x1200af;;;" + deployers + L")";
+        }
+        return sddl;
     }
 
     std::wstring StateSentinelSddl() {
@@ -365,6 +429,76 @@ namespace hkdfguard::delivery {
         return true;
     }
 
+    namespace {
+        // Every folder down to the one holding `dir`, none of them a link,
+        // and each one the library would trust there under `scope`: for the
+        // delivery directory the KEK administrators' rule, as
+        // DeliveryDir::OpenIfPresent checks it. Nothing is changed until all
+        // of that holds. `what` names `dir` in messages.
+        void OpenTrustedParents(const std::wstring &dir, const std::string &what, TrustScope scope,
+                                FolderChain &chain) {
+            hkdfguard_nofollow::Error error;
+            if (!hkdfguard_nofollow::OpenFolderChain(dir, chain, error)) {
+                const std::string at = Utf8(error.at);
+                switch (error.failure) {
+                    case Failure::OpenFailed:
+                        if (NotFound(error.win32)) {
+                            Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "the folder " + at + ", above " + what +
+                                                                   ", does not exist");
+                        }
+                        FailWin32("the folder " + at + ", above " + what, error.win32);
+                    case Failure::ReparsePoint:
+                        Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, what + " can't be set up: " + at +
+                                                               " is a symbolic link, junction or other reparse point; "
+                                                               "nothing was changed");
+                    case Failure::NotADirectory:
+                        Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, what + " can't be set up: " + at + " is not a folder");
+                    case Failure::NotLocalDrive:
+                        Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, what + " is not on a local drive");
+                    default:
+                        Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, what + " is not a valid path");
+                }
+            }
+            try {
+                CheckKeyFileMedia(chain);
+                for (size_t i = 0; i < chain.handles.size(); ++i) {
+                    const bool root = i == 0;
+                    CheckObjectTrust(chain.handles[i].get(), root ? KeyFileObject::DriveRoot : KeyFileObject::Folder,
+                                     scope, (root ? "the drive root (" : "the folder (") + Utf8(chain.paths[i]) + ")");
+                }
+            } catch (const HkdfGuardError &e) {
+                Fail(e.code(), what + " can't be set up, and nothing was changed: " + e.what());
+            }
+        }
+    } // namespace
+
+    void CreateKeyDir(const std::wstring &dir, PSID deployers) {
+        const std::string shown = Utf8(dir);
+        const std::wstring sddl = KeyDirSddl(deployers != nullptr ? SidText(deployers) : std::wstring());
+        const LocalSd sd = SdFromSddl(sddl);
+        FolderChain chain;
+        OpenTrustedParents(dir, "the key folder " + shown, TrustScope::KeyFiles, chain);
+        Handle folder;
+        DWORD error = 0;
+        // FILE_CREATE: made here, now, with these permissions, or not at all.
+        if (!OpenRelative(chain.parent(), chain.leaf, READ_CONTROL, kShareAll, FILE_CREATE, FILE_DIRECTORY_FILE,
+                          sd.get(), folder, error)) {
+            if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) {
+                Fail(HKDFGUARD_ERR_FILE_UNTRUSTED,
+                     shown + " already exists, and was left as it is. Any account can create a folder at a drive's "
+                             "root, keep a handle that can change its permissions later, or leave files in it, so an "
+                             "existing folder is never adopted. If HkdfGuard's administrators made it, there is "
+                             "nothing to do. If you can't be sure of that, move any key files you need out by "
+                             "wrapping them again, delete the folder, and run this again");
+            }
+            FailWin32(shown + " could not be created", error);
+        }
+        std::string why;
+        if (!SecurityIs(folder.get(), sddl, why)) {
+            Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "the permissions of " + shown + " read back wrong: " + why);
+        }
+    }
+
     std::vector<std::string> SetUpDeliveryDirs(const std::wstring &key_dir, PSID deployers) {
         if (deployers == nullptr || !IsValidSid(deployers)) {
             Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "no HkdfGuardDeployers group was given");
@@ -372,47 +506,8 @@ namespace hkdfguard::delivery {
         const std::wstring deployers_text = SidText(deployers);
         const std::string shown = Utf8(key_dir);
 
-        // Every folder down to the one holding the delivery directory, none
-        // of them a link, and each one the library would trust above a
-        // delivery directory: the KEK administrators' rule, as
-        // DeliveryDir::OpenIfPresent checks it. Nothing is changed until all
-        // of that holds.
         FolderChain chain;
-        hkdfguard_nofollow::Error error;
-        if (!hkdfguard_nofollow::OpenFolderChain(key_dir, chain, error)) {
-            const std::string at = Utf8(error.at);
-            switch (error.failure) {
-                case Failure::OpenFailed:
-                    if (NotFound(error.win32)) {
-                        Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "the folder " + at + ", above the delivery directory " +
-                                                               shown + ", does not exist");
-                    }
-                    FailWin32("the folder " + at + ", above the delivery directory " + shown, error.win32);
-                case Failure::ReparsePoint:
-                    Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, "the delivery directory " + shown + " can't be set up: " + at +
-                                                           " is a symbolic link, junction or other reparse point; "
-                                                           "nothing was changed");
-                case Failure::NotADirectory:
-                    Fail(HKDFGUARD_ERR_FILE_UNTRUSTED,
-                         "the delivery directory " + shown + " can't be set up: " + at + " is not a folder");
-                case Failure::NotLocalDrive:
-                    Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, "the delivery directory " + shown + " is not on a local drive");
-                default:
-                    Fail(HKDFGUARD_ERR_FILE_UNTRUSTED, "the delivery directory " + shown + " is not a valid path");
-            }
-        }
-        try {
-            CheckKeyFileMedia(chain);
-            for (size_t i = 0; i < chain.handles.size(); ++i) {
-                const bool root = i == 0;
-                CheckObjectTrust(chain.handles[i].get(), root ? KeyFileObject::DriveRoot : KeyFileObject::Folder,
-                                 TrustScope::KekAdmins,
-                                 (root ? "the drive root (" : "the folder (") + Utf8(chain.paths[i]) + ")");
-            }
-        } catch (const HkdfGuardError &e) {
-            Fail(e.code(), "the delivery directory " + shown + " can't be set up, and nothing was changed: " +
-                               e.what());
-        }
+        OpenTrustedParents(key_dir, "the delivery directory " + shown, TrustScope::KekAdmins, chain);
 
         const BackupRestorePrivileges privileges;
         std::vector<std::string> done(3);

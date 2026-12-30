@@ -419,6 +419,7 @@ namespace {
             L"        | --unsigned --signer-public-key <path> --message-out <path> --mu-out <path>)\n"
             L"  %ls attach-signature --envelope <unsigned-envelope-file> --signature <path> --out <path>\n"
             L"  %ls setup-delivery-dirs\n"
+            L"  %ls setup-key-dir --path <folder>\n"
             L"\n"
             L"provision  ensures a KEK exists for the service. Run once, at deployment time, from an\n"
             L"           elevated prompt; this is the only command that creates keys. Prints the\n"
@@ -489,7 +490,12 @@ namespace {
             L"setup-delivery-dirs (host, elevated; every install, upgrade and repair runs it) creates\n"
             L"                 the delivery directory and its state folder if they are missing, and\n"
             L"                 resets the owner and permissions of both. Takes no arguments; refuses a\n"
-            L"                 folder that is a junction or other link, changing nothing.\n"
+            L"                 folder that is a junction or other link, or that another account\n"
+            L"                 made, changing nothing.\n"
+            L"setup-key-dir    (host, elevated) creates a folder for key files, such as\n"
+            L"                 C:\\HkdfGuardKeys, then one inside it for each application: owned by\n"
+            L"                 Administrators, read by Users, and HkdfGuardDeployers may create files\n"
+            L"                 in it. The folder above must exist. Refuses one that already exists.\n"
             L"\n"
             L"The DEK is base64 of exactly 32 bytes, read from stdin or a file -- never\n"
             L"from a command-line argument or an environment variable, both of which are\n"
@@ -506,10 +512,10 @@ namespace {
             L"\n"
             L"Every folder above --key-file-path, up to but not including the drive root, must let\n"
             L"no account but SYSTEM, Administrators, TrustedInstaller and the reader create, delete\n"
-            L"or rename entries in it -- so not C:\\ProgramData or C:\\Windows\\Temp. Prepare a folder\n"
+            L"or rename entries in it -- so not C:\\ProgramData or C:\\Windows\\Temp. Create a folder\n"
             L"of its own from an elevated prompt:\n"
-            L"  icacls C:\\HkdfGuardKeys /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F\n"
-            L"         *S-1-5-32-545:(OI)(CI)RX\n"
+            L"  %ls setup-key-dir --path C:\\HkdfGuardKeys\n"
+            L"  %ls setup-key-dir --path C:\\HkdfGuardKeys\\app\n"
             L"  %ls status -sn svc\n"
             L"  %ls rewrap -kf C:\\HkdfGuardKeys\\app\\key.bin -sn svc -fp <fingerprint printed by provision>\n"
             L"  %ls retire -sn svc -fp <fingerprint printed by provision>\n"
@@ -524,7 +530,7 @@ namespace {
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
-            kProgramName, kProgramName, kProgramName, kProgramName, kProgramName);
+            kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName);
     }
 
     // An argument as an error message may show it: as given if it could be
@@ -2284,6 +2290,28 @@ namespace {
         return same(env(L"ProgramData")) || same(env(L"PUBLIC")) || same(windowsTemp);
     }
 
+    // Opens a file that may already exist, as every open in this tool must:
+    // whoever can read a file can hold an oplock on it, and an ordinary open
+    // then waits for as long as they like - with the key folder's lock held,
+    // stopping every other writer too. FILE_COMPLETE_IF_OPLOCKED refuses at
+    // once instead (ERROR_SHARING_VIOLATION, OpenRelative), and that is retried
+    // briefly, for a backup or scanning tool that has the file for a moment -
+    // the library's own rule for reading a key file (key_file.cpp).
+    bool OpenExisting(HANDLE parent, const std::wstring &name, ACCESS_MASK access, ULONG share, ULONG disposition,
+                      ULONG options, PSECURITY_DESCRIPTOR sd, hkdfguard_nofollow::Handle &out, DWORD &err) {
+        constexpr int kSharingRetries = 3;
+        for (int attempt = 0;; ++attempt) {
+            if (hkdfguard_nofollow::OpenRelative(parent, name, access, share, disposition,
+                                                 options | FILE_COMPLETE_IF_OPLOCKED, sd, out, err)) {
+                return true;
+            }
+            if (err != ERROR_SHARING_VIOLATION || attempt == kSharingRetries) {
+                return false;
+            }
+            Sleep(50);
+        }
+    }
+
     // The fix for a folder that fails the rule, as icacls commands an
     // administrator can paste into an elevated prompt. /inheritance:r drops
     // every inherited ACE and /grant:r sets the three that are wanted; an
@@ -2292,20 +2320,21 @@ namespace {
     std::string KeyFolderFix(const std::string &folder, const std::string &explicitSid = std::string()) {
         if (IsSharedSystemFolder(folder)) {
             return "; " + folder + " is a shared system folder - do not change its permissions; keep key files in a "
-                   "folder of their own instead, for example one directly under the drive root, prepared from an "
+                   "folder of their own instead, for example one directly under the drive root, created from an "
                    "elevated prompt with:\n"
-                   "  mkdir C:\\HkdfGuardKeys\\<app>\n"
-                   "  icacls C:\\HkdfGuardKeys /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "
-                   "*S-1-5-32-545:(OI)(CI)RX HkdfGuardDeployers:(CI)(RX,WD,AD)\n"
-                   "  icacls C:\\HkdfGuardKeys /setowner *S-1-5-32-544 /T\n"
+                   "  " + kProgramNameNarrow + " setup-key-dir --path C:\\HkdfGuardKeys\n"
+                   "  " + kProgramNameNarrow + " setup-key-dir --path C:\\HkdfGuardKeys\\<app>\n"
                    "(see \"Where to keep key files\" in docs/admin-guide.md)";
         }
-        return "; remove every other account's rights to it, from an elevated prompt:\n" +
+        // Never /setowner: taking over a folder another account made only
+        // makes it, and what that account left in it, look trusted.
+        return "; if another account made this folder, or could have put files in it, delete it and create it again "
+               "with `" + std::string(kProgramNameNarrow) + " setup-key-dir --path \"" + folder + "\"`. If only its "
+               "permissions are wrong, remove every other account's rights to it, from an elevated prompt:\n" +
                (explicitSid.empty() ? std::string()
                                     : "  icacls \"" + folder + "\" /remove:g " + explicitSid + "\n") +
                "  icacls \"" + folder + "\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "
                "*S-1-5-32-545:(OI)(CI)RX HkdfGuardDeployers:(CI)(RX,WD,AD)\n"
-               "  icacls \"" + folder + "\" /setowner *S-1-5-32-544 /T\n"
                "then check that `icacls \"" + folder + "\"` lists only SYSTEM, Administrators, Users (RX) and "
                "HkdfGuardDeployers (RX,WD,AD), and "
                "that every folder above it passes too (see \"Where to keep key files\" in docs/admin-guide.md)";
@@ -2503,7 +2532,7 @@ namespace {
 
         hkdfguard_nofollow::Handle leaf;
         DWORD err = 0;
-        if (hkdfguard_nofollow::OpenRelative(
+        if (OpenExisting(
                 chain.parent(), chain.leaf, FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, 0, nullptr, leaf, err)) {
             RequireRealObjectAtExpectedPath(leaf.get(), full, path, /*allowDirectory=*/false);
@@ -2605,8 +2634,11 @@ namespace {
     // security model - read for each deployer group, which is all
     // LockFileEx needs. Nobody else can open it, so nobody else can hold
     // it, and only an account trusted to create files in a key folder can
-    // create it there. An existing one must pass the key-file owner and
-    // DACL test, as a key file must. It is never removed: a lock file that
+    // create it there. `setup-key-dir` creates it up front, as
+    // Administrators. An existing one must pass the key-file owner and
+    // DACL test, as a key file must, and grant nobody else anything at all:
+    // a key file may be readable by others, but whoever can read this one
+    // can hold it. It is never removed: a lock file that
     // came and went would let two writers lock two different files.
     class KeyFolderLock {
     public:
@@ -2648,6 +2680,53 @@ namespace {
         return sddl;
     }
 
+    // Refuses a lock file that gives any access to an account other than
+    // those KeyFolderLockSddl names, or its owner - trusted already, by
+    // CheckObjectTrust.
+    void RequireOnlyWritersMayOpen(HANDLE file, const std::wstring &sddl, const std::string &what) {
+        struct Free {
+            void operator()(void *p) const { LocalFree(p); }
+        };
+        PSECURITY_DESCRIPTOR raw = nullptr;
+        PSID owner = nullptr;
+        PACL dacl = nullptr;
+        const DWORD rc = GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                         &owner, nullptr, &dacl, nullptr, &raw);
+        if (rc != ERROR_SUCCESS) {
+            throw CliError(what + ": its permissions could not be read: " + FormatWin32Error(rc));
+        }
+        const std::unique_ptr<void, Free> actual(raw);
+        raw = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &raw, nullptr)) {
+            throw CliError(what + ": its permissions could not be checked: " + FormatWin32Error(GetLastError()));
+        }
+        const std::unique_ptr<void, Free> expected(raw);
+        BOOL present = FALSE;
+        BOOL defaulted = FALSE;
+        PACL allowed = nullptr;
+        const std::string remedy =
+            ", so that account could hold it and stop every wrap --force and rewrap. Nothing was changed. Have an "
+            "administrator delete it; the next wrap --force or rewrap makes it again";
+        if (dacl == nullptr || !GetSecurityDescriptorDacl(expected.get(), &present, &allowed, &defaulted) ||
+            allowed == nullptr) {
+            throw CliError(what + " has no access list" + remedy);
+        }
+        const hkdfguard::DaclWalkResult walk =
+            hkdfguard::WalkAllowAces(dacl, [&](PSID sid, ACCESS_MASK mask, BYTE /*flags*/) {
+                bool known = mask == 0 || (owner != nullptr && EqualSid(sid, owner) != FALSE);
+                const hkdfguard::DaclWalkResult listed =
+                    hkdfguard::WalkAllowAces(allowed, [&](PSID named, ACCESS_MASK /*mask*/, BYTE /*flags*/) {
+                        known = known || EqualSid(sid, named) != FALSE;
+                    });
+                if (!known || listed != hkdfguard::DaclWalkResult::Complete) {
+                    throw CliError(what + " can be opened by " + AccountNameOf(sid) + remedy);
+                }
+            });
+        if (walk != hkdfguard::DaclWalkResult::Complete) {
+            throw CliError(what + " has an access list entry that can't be judged" + remedy);
+        }
+    }
+
     KeyFolderLock LockKeyFolder(const hkdfguard_nofollow::FolderChain &chain, const std::string &path) {
         static constexpr wchar_t kLockName[] = L".hkdfguard.lock";
         const size_t separator = path.find_last_of("\\/");
@@ -2662,7 +2741,7 @@ namespace {
         }
         hkdfguard_nofollow::Handle file;
         DWORD err = 0;
-        const bool opened = hkdfguard_nofollow::OpenRelative(
+        const bool opened = OpenExisting(
             chain.parent(), kLockName, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, sd, file, err);
         LocalFree(sd);
@@ -2688,6 +2767,7 @@ namespace {
         } catch (const hkdfguard::HkdfGuardError &e) {
             throw CliError(std::string(e.what()) + "; nothing was changed");
         }
+        RequireOnlyWritersMayOpen(file.get(), sddl, what);
         const auto deadline = std::chrono::steady_clock::now() + hkdfguard::delivery::LockWait();
         while (true) {
             OVERLAPPED at{};
@@ -2740,14 +2820,14 @@ namespace {
         hkdfguard_nofollow::Handle old;
         bool scrub = false;
         DWORD err = 0;
-        if (hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_WRITE_DATA, kShareAll, FILE_OPEN,
+        if (OpenExisting(chain.parent(), chain.leaf, FILE_WRITE_DATA, kShareAll, FILE_OPEN,
                                              FILE_NON_DIRECTORY_FILE, nullptr, old, err)) {
             scrub = true;
         } else if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
             // No write access to it: open it without any, to replace it
             // unscrubbed. Gone meanwhile is the same as never there.
             DWORD probeErr = 0;
-            if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, 0, kShareAll, FILE_OPEN,
+            if (!OpenExisting(chain.parent(), chain.leaf, 0, kShareAll, FILE_OPEN,
                                                   FILE_NON_DIRECTORY_FILE, nullptr, old, probeErr) &&
                 probeErr != ERROR_FILE_NOT_FOUND && probeErr != ERROR_PATH_NOT_FOUND) {
                 throw CliError("failed to open " + path + " to replace it: " + FormatWin32Error(probeErr));
@@ -3152,10 +3232,6 @@ namespace {
         return FormatWin32Error(static_cast<DWORD>(status)) + " (" + code + ")";
     }
 
-#ifndef TBS_E_TPM_NOT_FOUND
-#define TBS_E_TPM_NOT_FOUND ((SECURITY_STATUS)0x8028400FL)
-#endif
-
     struct OpenedKek {
         KekProvider provider;
         ScopedNCryptHandle storage; // kept open for as long as the key handle
@@ -3164,16 +3240,16 @@ namespace {
 
     // Opens `service`'s KEK on `provider`, or returns nullopt when that
     // provider definitely holds none: the key name doesn't exist there
-    // (NTE_BAD_KEYSET), or - TPM only - this machine has no usable TPM
-    // provider at all, so nothing can be stored on it. Anything else
-    // (access denied, a TPM that is busy or errors) throws: a key may well
+    // (NTE_BAD_KEYSET), or - TPM only - this machine has no TPM device, so
+    // nothing can be stored on it. Anything else (access denied, a TPM that is
+    // busy, errors or can't be opened) throws: a key may well
     // be there, and "can't tell" must never be reported as "absent".
     std::optional<OpenedKek> OpenKekDirect(const std::string &service, KekProvider provider) {
         OpenedKek result{provider, {}, {}};
         SECURITY_STATUS status = NCryptOpenStorageProvider(
             reinterpret_cast<NCRYPT_PROV_HANDLE *>(result.storage.put()), NCryptProviderName(provider), 0);
         if (status != ERROR_SUCCESS) {
-            if (provider == KekProvider::Tpm) {
+            if (provider == KekProvider::Tpm && hkdfguard::MeansNoTpmDevice(status)) {
                 return std::nullopt;
             }
             throw CliError(
@@ -3191,7 +3267,7 @@ namespace {
         if (status == NTE_BAD_KEYSET) {
             return std::nullopt;
         }
-        if (provider == KekProvider::Tpm && (status == TBS_E_TPM_NOT_FOUND || status == NTE_DEVICE_NOT_FOUND)) {
+        if (provider == KekProvider::Tpm && hkdfguard::MeansNoTpmDevice(status)) {
             return std::nullopt;
         }
         if (status == NTE_PERM || status == static_cast<SECURITY_STATUS>(ERROR_ACCESS_DENIED)) {
@@ -3407,8 +3483,9 @@ namespace {
     // Every version 2 KEK under `service`'s name, on both providers in that
     // order; `only` restricts it to one. As FindKeks: only a definite answer
     // is accepted - a provider that can't be judged (access denied, a busy
-    // TPM) throws, so "can't tell" is never reported as "absent". A host with
-    // no usable TPM provider holds no TPM KEK, so it is absent there.
+    // TPM, one that can't be opened) throws, so "can't tell" is never reported
+    // as "absent". A host with no TPM device holds no TPM KEK, so it is absent
+    // there.
     std::vector<FoundV2Kek> FindV2Keks(const std::string &service, std::optional<KekProvider> only = std::nullopt) {
         std::vector<FoundV2Kek> found;
         for (KekProvider p : {KekProvider::Tpm, KekProvider::Software}) {
@@ -3987,7 +4064,7 @@ namespace {
         hkdfguard_nofollow::FolderChain chain = WalkToParent(expected, what);
         hkdfguard_nofollow::Handle file;
         DWORD err = 0;
-        if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, 0,
+        if (!OpenExisting(chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, 0,
                                               nullptr, file, err)) {
             throw CliError("failed to open " + what + ": " + FormatWin32Error(err));
         }
@@ -4585,7 +4662,7 @@ namespace {
         {
             hkdfguard_nofollow::Handle leaf;
             DWORD err = 0;
-            if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, READ_CONTROL | FILE_READ_ATTRIBUTES,
+            if (!OpenExisting(chain.parent(), chain.leaf, READ_CONTROL | FILE_READ_ATTRIBUTES,
                                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
                                                   FILE_NON_DIRECTORY_FILE, nullptr, leaf, err)) {
                 throw CliError("failed to open " + path + ": " + FormatWin32Error(err));
@@ -4710,7 +4787,7 @@ namespace {
             const KeyFolderLock writers = LockKeyFolder(chain, path);
             {
                 hkdfguard_nofollow::Handle now_handle;
-                if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                if (!OpenExisting(chain.parent(), chain.leaf, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
                                                       FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr,
                                                       now_handle, err)) {
                     throw CliError("failed to open " + path + " again: " + FormatWin32Error(err));
@@ -5453,7 +5530,7 @@ namespace {
         hkdfguard_nofollow::FolderChain chain = WalkToParent(FullPath(path), what);
         hkdfguard_nofollow::Handle existing;
         DWORD err = 0;
-        if (hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_READ_ATTRIBUTES,
+        if (OpenExisting(chain.parent(), chain.leaf, FILE_READ_ATTRIBUTES,
                                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, 0,
                                              nullptr, existing, err) ||
             (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)) {
@@ -5596,6 +5673,59 @@ namespace {
         }
         for (const std::string &line : done) {
             Printf(stdout, "%s\n", line.c_str());
+        }
+    }
+
+    // setup-key-dir: a folder for key files, created here with the right
+    // owner and permissions or not at all.
+    struct SetupKeyDirArgs {
+        std::string path;
+    };
+
+    ParseOutcome ParseSetupKeyDirArgs(int argc, char *argv[], SetupKeyDirArgs &out) {
+        std::optional<std::string> path;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                return ParseOutcome::Help;
+            }
+            if (arg == "--path") {
+                SetOnce(path, "--path", FlagValue(argc, argv, i, arg, "--path"));
+            } else {
+                throw CliError("unrecognized argument for `setup-key-dir`: " + ShownArgument(arg));
+            }
+        }
+        if (!path) throw CliError("setup-key-dir: missing required --path");
+        out.path = *path;
+        return ParseOutcome::Run;
+    }
+
+    void RunSetupKeyDir(SetupKeyDirArgs &args) {
+        const std::string what = "--path " + args.path;
+        const std::string path = TrimTrailingSeparators(args.path);
+        RequireExactPathNames(path, what);
+        RequireLocalDrivePath(path, what);
+        const std::string full = FullPath(path);
+        const std::optional<std::vector<BYTE>> deployers = hkdfguard::FindHkdfGuardDeployersSid();
+        std::vector<BYTE> group = deployers.value_or(std::vector<BYTE>());
+        try {
+            hkdfguard::delivery::CreateKeyDir(Utf8ToWide(full), group.empty() ? nullptr : group.data());
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            throw CliError("the key folder was not created: " + DeliveryFailure(e));
+        }
+        // The writer lock, made now as Administrators rather than by the
+        // first deployer to need it, who would own it.
+        try {
+            const std::string inside = full + "\\key";
+            const hkdfguard_nofollow::FolderChain chain = WalkToParent(inside, what);
+            const KeyFolderLock made = LockKeyFolder(chain, inside);
+        } catch (const CliError &e) {
+            throw CliError(full + " was created, but its writer lock was not: " + e.message);
+        }
+        Printf(stdout, "%s: created\n", full.c_str());
+        if (!deployers) {
+            Printf(stderr, "note: this machine has no HkdfGuardDeployers group, so only administrators can write key "
+                           "files there\n");
         }
     }
 
@@ -6002,6 +6132,9 @@ int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): pr
     }
     if (command == "setup-delivery-dirs") {
         return Dispatch<SetupDeliveryDirsArgs>(argc, argv.data(), ParseSetupDeliveryDirsArgs, RunSetupDeliveryDirs);
+    }
+    if (command == "setup-key-dir") {
+        return Dispatch<SetupKeyDirArgs>(argc, argv.data(), ParseSetupKeyDirArgs, RunSetupKeyDir);
     }
 
     Printf(stderr, "error: unknown subcommand %s: expected %s\n", ShownArgument(command).c_str(), kSubcommandList);

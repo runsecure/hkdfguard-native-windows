@@ -261,9 +261,10 @@ What that means in practice:
   write/delete/rename/re-permission rule. (Without this, no key file on `C:` could ever be
   trusted.) A key file directly in the drive root is judged by the drive-root rule.
 
-Keep key files in a folder of their own prepared with `icacls /inheritance:r` - for example
-`C:\HkdfGuardKeys\<app>\`, with deployers granted Modify and applications Read;
-[docs/admin-guide.md](docs/admin-guide.md#where-to-keep-key-files) gives the exact commands.
+Keep key files in a folder of their own created with `hkdfguard setup-key-dir` - for example
+`C:\HkdfGuardKeys\<app>\`. It never adopts a folder that already exists, since any account
+can make one at the drive root first;
+[docs/admin-guide.md](docs/admin-guide.md#where-to-keep-key-files) says what to do then.
 
 **Key file roots.** On top of those checks, never instead of them, a key file is read only
 beneath a folder `HKLM\Software\Policies\HkdfGuard\KeyRootPaths` (`REG_MULTI_SZ`) lists -
@@ -508,8 +509,12 @@ can still unload it.
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key may encrypt at
 most 2^31 values per process (event 1011 at 2^28, then
 `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and event 2010). The count is per key and
-algorithm, shared by every session with that DEK. Once it reaches 2^16 it is kept until the process
-ends; a lower count ends with the key's last session. Decryption never uses it. It is not counted across processes or hosts: rotate the DEK well
+algorithm, shared by every session with that DEK, and lasts until the process ends: releasing a
+session after each operation doesn't reset it. A count below 2^16 moves, when the key's last
+session ends, into a fixed table of 4096 slots that its next session starts from, so a process
+using one key per object doesn't accumulate counts. Keys that share a slot share what it holds,
+which can refuse a little-used key only after about 2^43 encryptions in one process. Decryption
+never uses it. It is not counted across processes or hosts: rotate the DEK well
 before the total gets near the limit.
 
 Windows has no `fork()`, so nothing here depends on one; a child process starts with no
@@ -941,9 +946,8 @@ net localgroup App_1234 "NT SERVICE\MyAppService" /add
 # (not under C:\ProgramData - see docs/admin-guide.md, "Where to keep key files").
 # Deployers may create files in it, so they can write key files with wrap; everyone else
 # reads. Each key file wrap writes carries its own ACL.
-New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
-icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
+.\hkdfguard.exe setup-key-dir --path C:\HkdfGuardKeys
+.\hkdfguard.exe setup-key-dir --path C:\HkdfGuardKeys\myapp
 
 # Every release, as a deployer or elevated administrator: mint a random 32-byte DEK and
 # wrap it, piping the base64 DEK to the tool's stdin rather than passing it as an argument.

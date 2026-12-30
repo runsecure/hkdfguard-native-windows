@@ -1137,6 +1137,17 @@ namespace {
             const std::vector<uint8_t> envelope = Hex(v::kValid[0].envelope_hex);
             const int got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
             Check(got == HKDFGUARD_ERR_FILE_MALFORMED, "a replay floor far ahead of the clock is FILE_MALFORMED" + Code(got));
+            // So is an envelope it remembers: it would refuse every older
+            // one until the clock reached it.
+            ahead.floor = 0;
+            d::StateEntry far_entry;
+            far_entry.created_at = v::kHostNow + 7ULL * 86400;
+            far_entry.envelope_id.fill(0x5A);
+            ahead.entries = {far_entry};
+            WriteBytes(fx.dir + L"\\state\\a.state", d::SerializeState(ahead));
+            const int entry_got = CodeOf([&] { d::WrapFromEnvelope("a", envelope, payload); });
+            Check(entry_got == HKDFGUARD_ERR_FILE_MALFORMED,
+                  "a remembered envelope dated far ahead of the clock is FILE_MALFORMED, not a replay" + Code(entry_got));
             DeleteFileW((fx.dir + L"\\state\\a.state").c_str());
             TakeEvents();
         }
@@ -1705,6 +1716,48 @@ namespace {
                   SddlOf(target) == target_before && !Exists(target + L"\\state"),
               "a delivery directory that is a junction is refused, and its target untouched" + Code(code));
         RemoveDirectoryW(dir.c_str());
+
+        // A folder another account made first is refused, not adopted: it may
+        // hold a handle that outlives any new permissions. Users stands in
+        // for that account; setting such an owner needs the restore privilege.
+        {
+            HANDLE token = nullptr;
+            TOKEN_PRIVILEGES restore{};
+            restore.PrivilegeCount = 1;
+            restore.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &token)) {
+                if (LookupPrivilegeValueW(nullptr, SE_RESTORE_NAME, &restore.Privileges[0].Luid)) {
+                    AdjustTokenPrivileges(token, FALSE, &restore, 0, nullptr, nullptr);
+                }
+                CloseHandle(token);
+            }
+            CreateDirectoryW(dir.c_str(), nullptr);
+            const bool given = SetSecurity(dir, L"O:BU", OWNER_SECURITY_INFORMATION);
+            const std::string theirs = SddlOf(dir);
+            message = SetupMessage(dir, group, code);
+            Check(given && code == HKDFGUARD_ERR_FILE_UNTRUSTED && message.find("already exists") != std::string::npos &&
+                      SddlOf(dir) == theirs && !Exists(state),
+                  "a delivery directory another account made is refused and left as it was" + Code(code));
+            RemoveDirectoryW(dir.c_str());
+        }
+
+        // The key folder: made with its permissions, or not at all.
+        {
+            const std::wstring keys = root + L"\\Keys";
+            const auto create = [&] { return CodeOf([&] { d::CreateKeyDir(keys, group); }); };
+            Check(create() == HKDFGUARD_OK && HasSecurity(keys, d::KeyDirSddl(group_sid), why),
+                  "a key folder is created with exactly its owner and permissions " + why);
+            Check(create() == HKDFGUARD_ERR_FILE_UNTRUSTED && HasSecurity(keys, d::KeyDirSddl(group_sid), why),
+                  "one that exists is never adopted, even with the right permissions");
+            Check(CodeOf([&] { d::CreateKeyDir(keys + L"\\app", nullptr); }) == HKDFGUARD_OK &&
+                      HasSecurity(keys + L"\\app", d::KeyDirSddl(L""), why),
+                  "a folder inside it, with no deployer group, grants none " + why);
+            RemoveDirectoryW((keys + L"\\app").c_str());
+            RemoveDirectoryW(keys.c_str());
+            Check(CodeOf([&] { d::CreateKeyDir(root + L"\\missing\\Keys", group); }) != HKDFGUARD_OK &&
+                      !Exists(root + L"\\missing"),
+                  "a missing folder above it is an error, not created");
+        }
 
         // A folder on the way to it that is a junction: refused by the walk.
         const std::wstring via = root + L"\\via";

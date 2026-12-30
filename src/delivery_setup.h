@@ -47,6 +47,22 @@ namespace hkdfguard::delivery {
     std::wstring StateDirSddl(const std::wstring &deployers);
     std::wstring StateSentinelSddl();
 
+    // The key folder's: owner Administrators; SYSTEM and Administrators full
+    // control and Users read, all inherited; `deployers` read, and create
+    // files and folders, inherited by folders only (key files carry their own
+    // access list); protected. An empty `deployers` gets no entry.
+    std::wstring KeyDirSddl(const std::wstring &deployers);
+
+    // Creates the key folder `dir`, with KeyDirSddl's owner and permissions
+    // from the moment it exists. Never adopts one that is already there,
+    // however right it looks: whoever made it may still hold a handle that
+    // can change its permissions, or have left files in it. The folder above
+    // must exist and pass the check the library makes of a folder above a key
+    // file. `deployers`: the HkdfGuardDeployers group's SID, or null.
+    // Throws HkdfGuardError as SetUpDeliveryDirs does, and FILE_UNTRUSTED if
+    // `dir` exists.
+    void CreateKeyDir(const std::wstring &dir, PSID deployers);
+
     // Creates `key_dir` and `key_dir`\state if they are missing, and sets
     // each one's owner and DACL to the above; creates the sentinel if it is
     // missing. Changes nothing else: not the folders above, not the files
@@ -56,8 +72,12 @@ namespace hkdfguard::delivery {
     //   FILE_UNTRUSTED: a folder on the way to `key_dir`, `key_dir` itself
     //     or its state folder is a reparse point or not a folder; a folder
     //     above `key_dir` fails the check the library makes of it (the KEK
-    //     administrators' rule) or is on removable media; or the sentinel
-    //     is present and is not one setup made. Nothing is changed.
+    //     administrators' rule) or is on removable media; `key_dir` or its
+    //     state folder belongs to an account other than SYSTEM,
+    //     Administrators, TrustedInstaller or the caller, so that account
+    //     made it and may hold a handle to it that outlives any new
+    //     permissions; or the sentinel is present and is not one setup made.
+    //     Nothing is changed.
     //   FILE_ACCESS_DENIED: the caller is not SYSTEM or an elevated
     //     administrator.
     //   PROVIDER_ERROR: anything else.

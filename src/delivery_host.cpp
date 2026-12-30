@@ -279,9 +279,12 @@ namespace hkdfguard::delivery {
             }
         }
 
-        // Step 7. A state whose floor is more than S ahead of the clock was
-        // not written by a delivery on this host: refused as it stands
-        // (FILE_MALFORMED), never obeyed and never ignored.
+        // Step 7. A state whose floor, or any envelope it remembers, is more
+        // than S ahead of the clock was not written by a delivery on this
+        // host under this clock: refused as it stands (FILE_MALFORMED), never
+        // obeyed - an entry refuses every envelope older than it, so one
+        // dated years ahead would block deliveries for years - and never
+        // ignored.
         ReplayState CheckReplay(const Envelope &envelope, const std::optional<ReplayState> &state, uint64_t now,
                                 uint64_t clock_skew_seconds) {
             const std::string noun = Noun(envelope.kind());
@@ -290,9 +293,14 @@ namespace hkdfguard::delivery {
                 envelope.kind() == Kind::Secret
                     ? "this service's secret \"" + std::string(envelope.secret_name()) + "\""
                     : "this service";
-            if (state.has_value() && state->floor > SaturatingAdd(now, clock_skew_seconds)) {
+            uint64_t latest = 0;
+            if (state.has_value()) {
+                latest = state->floor;
+                for (const StateEntry &e : state->entries) latest = (std::max)(latest, e.created_at);
+            }
+            if (latest > SaturatingAdd(now, clock_skew_seconds)) {
                 Refuse(HKDFGUARD_ERR_FILE_MALFORMED,
-                       whose + "'s replay state says no " + noun + " created before " + std::to_string(state->floor) +
+                       whose + "'s replay state says no " + noun + " created before " + std::to_string(latest) +
                            " may be accepted, and this host's clock is " + std::to_string(now) +
                            ": the state was not written by a delivery on this host, or the clock has been set back. "
                            "Nothing was accepted. Check the clock; if it is right, have an administrator delete the "
