@@ -116,8 +116,9 @@ namespace hkdfguard::aead {
         // the groups and their attributes (enabled, deny-only), the
         // restricting SIDs and whether they apply to writes only, the enabled
         // privileges, the AppContainer's SID, capabilities and whether it is
-        // a less-privileged one, the process trust level, and the user
-        // claims, device claims and device groups. Two restricted tokens with
+        // a less-privileged one, the process trust level, the user claims,
+        // device claims and device groups, and the mandatory policy
+        // (no-write-up, new-process-min). Two restricted tokens with
         // different restricting SIDs, or one with a group disabled, are two
         // identities. Returns whether the token has restricting SIDs.
         bool DigestTokenState(HANDLE raw, DWORD user_attributes, bool app_container,
@@ -181,6 +182,16 @@ namespace hkdfguard::aead {
             encoder.Blob(EncodeClaims(
                 TokenInfo(raw, TokenDeviceClaimAttributes, "GetTokenInformation(TokenDeviceClaimAttributes) failed")));
             encoder.Groups(12, TokenInfo(raw, TokenDeviceGroups, "GetTokenInformation(TokenDeviceGroups) failed"));
+
+            // TOKEN_MANDATORY_POLICY_NO_WRITE_UP decides whether this token
+            // may write to an object labelled above its integrity level.
+            TOKEN_MANDATORY_POLICY mandatory{};
+            DWORD mandatory_got = 0;
+            if (!GetTokenInformation(raw, TokenMandatoryPolicy, &mandatory, sizeof(mandatory), &mandatory_got)) {
+                IdentityUnreadable("GetTokenInformation(TokenMandatoryPolicy) failed");
+            }
+            encoder.Tag(13);
+            encoder.U32(mandatory.Policy);
 
             const std::vector<uint8_t> &bytes = encoder.bytes();
             if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(bytes.data()),
@@ -474,6 +485,15 @@ namespace hkdfguard::aead {
             }
         }
         return OwnedHandle(raw);
+    }
+
+    CallerIdentity IdentityOfToken(HANDLE token) {
+        TOKEN_STATISTICS statistics; // filled by GetTokenInformation, or the call fails
+        DWORD got = 0;
+        if (!GetTokenInformation(token, TokenStatistics, &statistics, sizeof(statistics), &got)) {
+            IdentityUnreadable("GetTokenInformation(TokenStatistics) failed");
+        }
+        return ReadIdentityFields(token, statistics.AuthenticationId, kTokenCarriesLevel);
     }
 
     OwnedHandle DuplicateForRefresh(HANDLE token) {

@@ -102,4 +102,10 @@ namespace hkdfguard::aead {
     // - since no refresh could then re-check this identity (spec 5.2 step
     // 3.8).
     OwnedHandle DuplicateForRefresh(HANDLE token);
+
+    // The identity of `token` itself, a real handle with TOKEN_QUERY, read
+    // as ReadCallerIdentity reads the thread's: so a session's refresh
+    // token can be checked against the identity its entry is keyed on.
+    // Throws as ReadCallerIdentity does.
+    CallerIdentity IdentityOfToken(HANDLE token);
 } // namespace hkdfguard::aead

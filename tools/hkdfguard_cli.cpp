@@ -569,6 +569,23 @@ namespace {
         slot = value;
     }
 
+    // Reads a flag's value (argv[i + 1]), refusing a missing or empty one.
+    // A value starting with '-' is refused for every flag: otherwise
+    // `wrap -kf --force ...` names a file "--force" and drops the flag.
+    std::string FlagValue(int argc, char *argv[], int &i, const std::string &flag, const char *longName) {
+        if (i + 1 >= argc) {
+            throw CliError(flag + " requires a value");
+        }
+        std::string value = argv[++i];
+        if (value.empty()) {
+            throw CliError(std::string(longName) + " must not be empty");
+        }
+        if (value.front() == '-') {
+            throw CliError(flag + " requires a value, but the next argument starts with '-'");
+        }
+        return value;
+    }
+
     // Throws CliError on any parse failure; returns ParseOutcome::Help if
     // --help/-h was seen (in which case `out` is left unpopulated - the caller
     // must check the return value before using `out`). Starts at argv[2] -
@@ -583,13 +600,7 @@ namespace {
                 return ParseOutcome::Help;
             }
             if (arg == "--service-name" || arg == "-sn") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--service-name must not be empty");
-                }
+                std::string value = FlagValue(argc, argv, i, arg, "--service-name");
                 SetOnce(serviceName, "--service-name", value);
             } else if (arg == "--key-file-path" || arg == "-kf" || arg == "--dek-stdin" || arg == "--dek-file" ||
                        arg == "--dek-envelope-stdin" || arg == "--dek-envelope-file" || arg == "--force" ||
@@ -668,60 +679,27 @@ namespace {
                 oneSource();
                 dekStdin = true;
             } else if (arg == "--dek-file") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--dek-file must not be empty");
-                }
+                std::string value = FlagValue(argc, argv, i, arg, "--dek-file");
                 oneSource();
                 dekFile = value;
             } else if (arg == "--dek-envelope-stdin") {
                 oneSource();
                 dekEnvelopeStdin = true;
             } else if (arg == "--dek-envelope-file") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--dek-envelope-file must not be empty");
-                }
+                std::string value = FlagValue(argc, argv, i, arg, "--dek-envelope-file");
                 oneSource();
                 dekEnvelopeFile = value;
             } else if (arg == "--key-file-path" || arg == "-kf") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--key-file-path must not be empty");
-                }
+                std::string value = FlagValue(argc, argv, i, arg, "--key-file-path");
                 SetOnce(keyFilePath, "--key-file-path", value);
             } else if (arg == "--service-name" || arg == "-sn") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--service-name must not be empty");
-                }
+                std::string value = FlagValue(argc, argv, i, arg, "--service-name");
                 SetOnce(serviceName, "--service-name", value);
             } else if (arg == "--group" || arg == "-g") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--group must not be empty");
-                }
+                std::string value = FlagValue(argc, argv, i, arg, "--group");
                 SetOnce(groupName, "--group", value);
             } else if (arg == "--fingerprint" || arg == "-fp") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                SetOnce(fingerprintText, "--fingerprint", std::string(argv[++i]));
+                SetOnce(fingerprintText, "--fingerprint", FlagValue(argc, argv, i, arg, "--fingerprint"));
             } else {
                 throw CliError("unrecognized argument for `wrap`: " + ShownArgument(arg));
             }
@@ -745,18 +723,6 @@ namespace {
         out.dekEnvelopeFile = dekEnvelopeFile;
         if (fingerprintText) out.fingerprint = ParseFingerprintHex(*fingerprintText);
         return ParseOutcome::Run;
-    }
-
-    // Reads a flag's value (argv[i + 1]), refusing a missing or empty one.
-    std::string FlagValue(int argc, char *argv[], int &i, const std::string &flag, const char *longName) {
-        if (i + 1 >= argc) {
-            throw CliError(flag + " requires a value");
-        }
-        std::string value = argv[++i];
-        if (value.empty()) {
-            throw CliError(std::string(longName) + " must not be empty");
-        }
-        return value;
     }
 
     // Same argv[2]-onward convention as ParseProvisionArgs above.
@@ -907,7 +873,7 @@ namespace {
             } else if (*providerText == "software") {
                 out.provider = KekProvider::Software;
             } else {
-                throw CliError("--provider must be `tpm` or `software`, got \"" + *providerText + "\"");
+                throw CliError("--provider must be `tpm` or `software`, got " + ShownArgument(*providerText));
             }
         }
         if (versionText) {
@@ -916,7 +882,7 @@ namespace {
             } else if (*versionText == "2") {
                 out.version = 2;
             } else {
-                throw CliError("--version must be `1` or `2`, got \"" + *versionText + "\"");
+                throw CliError("--version must be `1` or `2`, got " + ShownArgument(*versionText));
             }
         }
         return ParseOutcome::Run;
@@ -954,17 +920,7 @@ namespace {
     // not base64, a service name, an algorithm or a purpose, and a path can
     // be written .\-name. The value itself is never echoed.
     std::string DecryptFlagValue(int argc, char *argv[], int &i, const std::string &flag, const char *longName) {
-        if (i + 1 >= argc) {
-            throw CliError(flag + " requires a value");
-        }
-        std::string value = argv[++i];
-        if (value.empty()) {
-            throw CliError(std::string(longName) + " must not be empty");
-        }
-        if (value.front() == '-') {
-            throw CliError(flag + " requires a value, but the next argument starts with '-'");
-        }
-        return value;
+        return FlagValue(argc, argv, i, flag, longName);
     }
 
     // rewrap (docs/specs/aead-sessions-v1.md section 17.6): every flag at
@@ -1088,13 +1044,13 @@ namespace {
                 // Exactly these names. The older "aes-256-gcm" spellings
                 // name other formats elsewhere, so they are not aliases.
                 if (v != "aesgcm256" && v != "chachapoly") {
-                    throw CliError("--algorithm must be `aesgcm256` or `chachapoly`, got \"" + v + "\"");
+                    throw CliError("--algorithm must be `aesgcm256` or `chachapoly`, got " + ShownArgument(v));
                 }
                 SetOnce(algorithm, "--algorithm", v);
             } else if (arg == "--purpose") {
                 std::string v = DecryptFlagValue(argc, argv, i, arg, "--purpose");
                 if (v != "configuration" && v != "cache" && v != "none") {
-                    throw CliError("--purpose must be `configuration`, `cache` or `none`, got \"" + v + "\"");
+                    throw CliError("--purpose must be `configuration`, `cache` or `none`, got " + ShownArgument(v));
                 }
                 SetOnce(purpose, "--purpose", v);
             } else if (arg == "--value" || arg == "-v") {
@@ -2032,12 +1988,18 @@ namespace {
     // no_follow_open.h), then refuses an 8.3 short name anywhere in those
     // folders - check (3) on the deepest one, whose canonical path spells
     // every folder above it. `what` names the path in messages. `full` must
-    // already have passed RequireLocalDrivePath.
-    hkdfguard_nofollow::FolderChain WalkToParent(const std::string &full, const std::string &what) {
+    // already have passed RequireLocalDrivePath. With `hideUnopened`, a
+    // folder the walk could not open is shown as "its folder": the path may
+    // be a secret typed where a path belongs (OpenInputFile), and a folder
+    // that isn't there is part of it. A link or file the walk found is a
+    // real entry on disk, and is named.
+    hkdfguard_nofollow::FolderChain WalkToParent(
+        const std::string &full, const std::string &what, bool hideUnopened = false) {
         hkdfguard_nofollow::FolderChain chain;
         hkdfguard_nofollow::Error error;
         if (!hkdfguard_nofollow::OpenFolderChain(Utf8ToWide(full), chain, error)) {
-            const std::string at = WideToUtf8(error.at);
+            const std::string found = WideToUtf8(error.at);
+            const std::string at = hideUnopened ? std::string("its folder") : found;
             switch (error.failure) {
                 case hkdfguard_nofollow::Failure::NotLocalDrive:
                     throw CliError(
@@ -2045,10 +2007,10 @@ namespace {
                         "refused)");
                 case hkdfguard_nofollow::Failure::ReparsePoint:
                     throw CliError(
-                        what + " resolves through a symbolic link, junction or other reparse point at \"" + at +
+                        what + " resolves through a symbolic link, junction or other reparse point at \"" + found +
                         "\"; it must be a real local path with no links in it (nothing was opened through the link)");
                 case hkdfguard_nofollow::Failure::NotADirectory:
-                    throw CliError(what + ": \"" + at + "\" is a file, not a folder");
+                    throw CliError(what + ": \"" + found + "\" is a file, not a folder");
                 case hkdfguard_nofollow::Failure::OpenFailed:
                     if (error.win32 == ERROR_FILE_NOT_FOUND || error.win32 == ERROR_PATH_NOT_FOUND) {
                         throw CliError("the directory for " + what + " (" + at + ") does not exist");
@@ -4061,16 +4023,23 @@ namespace {
     // reparse point, and no 8.3 short name. `what` is "<flag> <path>".
     // A folder opens, and is then refused as "not a regular file".
     hkdfguard_nofollow::Handle OpenInputFile(const std::string &flag, const std::string &path) {
+        // The path is shown only once a file has been opened there. Until
+        // then it may be a secret typed in its place (`--secret-file <the
+        // secret>`), and an error naming it would print the secret to the
+        // console and to CI logs.
         const std::string what = flag + " " + path;
-        RequireExactPathNames(path, what);
-        RequireLocalDrivePath(path, what);
+        const std::string unseen = flag + " " + ShownArgument(path) +
+                                   " (this flag takes the path of a file; if a path was meant, check that it "
+                                   "exists)";
+        RequireExactPathNames(path, unseen);
+        RequireLocalDrivePath(path, unseen);
         const std::string expected = FullPath(path);
-        hkdfguard_nofollow::FolderChain chain = WalkToParent(expected, what);
+        const hkdfguard_nofollow::FolderChain chain = WalkToParent(expected, unseen, /*hideUnopened=*/true);
         hkdfguard_nofollow::Handle file;
         DWORD err = 0;
         if (!OpenExisting(chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, 0,
                                               nullptr, file, err)) {
-            throw CliError("failed to open " + what + ": " + FormatWin32Error(err));
+            throw CliError("failed to open " + unseen + ": " + FormatWin32Error(err));
         }
         if (GetFileType(file.get()) != FILE_TYPE_DISK) {
             throw CliError(what + " is not a regular file");
@@ -4805,9 +4774,19 @@ namespace {
             }
 
             // Renamed relative to the folder's handle: the name is replaced
-            // in that folder, whatever its path now names.
-            const DWORD renameError =
-                hkdfguard::delivery::RenameThroughHandle(staged.get(), chain.parent(), chain.leaf, /*replace=*/true);
+            // in that folder, whatever its path now names. A reader that
+            // has the file open without sharing delete (hkdfguard_open_file,
+            // for a moment) makes the rename fail; retried briefly, as wrap
+            // --force does.
+            DWORD renameError = ERROR_SUCCESS;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                renameError = hkdfguard::delivery::RenameThroughHandle(staged.get(), chain.parent(), chain.leaf,
+                                                                       /*replace=*/true);
+                if (renameError != ERROR_ACCESS_DENIED && renameError != ERROR_SHARING_VIOLATION) {
+                    break;
+                }
+                Sleep(50);
+            }
             if (renameError != ERROR_SUCCESS) {
                 throw CliError("failed to replace " + path + ": " + FormatWin32Error(renameError));
             }
@@ -5922,6 +5901,14 @@ namespace {
         if (!args.signKey) {
             RequireFreeOutput("--message-out", args.messageOut);
             RequireFreeOutput("--mu-out", args.muOut);
+            // Three different files: two outputs at one path would write the
+            // first and fail the second.
+            const std::string out = FullPath(args.out);
+            const std::string message = FullPath(args.messageOut);
+            const std::string mu = FullPath(args.muOut);
+            if (EqualsIgnoreCase(out, message) || EqualsIgnoreCase(out, mu) || EqualsIgnoreCase(message, mu)) {
+                throw CliError("seal-dek: --out, --message-out and --mu-out must be three different files");
+            }
         }
 
         // 1. The host's encapsulation key, pinned by its fingerprint.
@@ -5988,17 +5975,29 @@ namespace {
                                     ", sealed to delivery key " + HexString(args.toFingerprint) + ", expires in " +
                                     std::to_string(args.lifetimeSeconds) + " seconds";
 
-        WriteNewFile("--out", args.out, envelope, OutputAccess::OwnerOnly);
+        const hkdfguard_nofollow::Handle outFile = WriteNewFile("--out", args.out, envelope, OutputAccess::OwnerOnly);
         if (args.signKey) {
             Printf(stdout, "envelope written to %s (%zu bytes; %s)\n", args.out.c_str(), envelope.size(),
                    summary.c_str());
             return;
         }
-        // 6. For a signer outside this tool: M, and its mu.
+        // 6. For a signer outside this tool: M, and its mu. All three files
+        // or none: one that fails removes those written before it, so a
+        // rerun doesn't stop at "already exists".
         const std::vector<uint8_t> message = delivery::MessageOf(envelope);
         const std::array<uint8_t, delivery::kMuLen> mu = delivery::MuOf(envelope);
-        WriteNewFile("--message-out", args.messageOut, message, OutputAccess::OwnerOnly);
-        WriteNewFile("--mu-out", args.muOut, mu, OutputAccess::OwnerOnly);
+        hkdfguard_nofollow::Handle messageFile;
+        try {
+            messageFile = WriteNewFile("--message-out", args.messageOut, message, OutputAccess::OwnerOnly);
+            [[maybe_unused]] const hkdfguard_nofollow::Handle muFile =
+                WriteNewFile("--mu-out", args.muOut, mu, OutputAccess::OwnerOnly);
+        } catch (const CliError &e) {
+            if (messageFile.valid()) {
+                RemoveCreatedFile(messageFile, message.size());
+            }
+            RemoveCreatedFile(outFile, envelope.size());
+            throw CliError(e.message + "; nothing was written (the files written before it were removed)");
+        }
         Printf(stdout,
                "unsigned envelope written to %s (%zu bytes; %s)\n"
                "sign %s (the message), or %s (its 64-byte mu, for a signer that cannot take the message), with "

@@ -172,8 +172,10 @@ namespace hkdfguard {
     // ParseWrappedDek and ParseWrappedSecret. Nothing here is secret (metadata, the salt, and the
     // ciphertext/tag), so no wiping is needed.
     //
-    // The pointer fields do not own memory: they point into the caller's
-    // `wrapped` buffer and are valid only as long as it is.
+    // The pointer fields do not own memory: they point into the `wrapped`
+    // buffer they were parsed from and are valid only as long as it is.
+    // UnwrapCore (reveal_core.cpp) parses its own copy of a payload, never
+    // a buffer a caller of the C ABI still holds (remediation ABI-1, ABI-2).
     struct ParsedWrappedDek {
         uint8_t version; // kFormatVersion1 or kFormatVersion2
         uint8_t provider_type;

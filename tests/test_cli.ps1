@@ -271,7 +271,13 @@ try {
             @(@("retire", "--corrupt", "--provider"), "--provider requires a value"),
             @(@("status", "-sn"), "-sn requires a value"),
             @(@("retire", "-sn", "svc", "--fingerprint", ""), "--fingerprint must not be empty"),
-            @(@("status", "--service-name", ""), "--service-name must not be empty"))) {
+            @(@("status", "--service-name", ""), "--service-name must not be empty"),
+            # A value starting with '-' is a forgotten value, for every flag.
+            @(@("wrap", "-kf", "--force", "-sn", "svc", "--dek-stdin"), "-kf requires a value, but the next argument starts with '-'"),
+            @(@("wrap", "-kf", "a.key", "-sn", "--dek-stdin"), "-sn requires a value, but the next argument starts with '-'"),
+            @(@("provision", "-sn", "-x"), "-sn requires a value, but the next argument starts with '-'"),
+            @(@("protect", "-sn", "svc", "-sid", "db", "-kf", "-f"), "-kf requires a value, but the next argument starts with '-'"),
+            @(@("retire", "-sn", "--corrupt"), "-sn requires a value, but the next argument starts with '-'"))) {
         $r = Invoke-Cli $case[0]
         Check (($r.ExitCode -eq 2) -and ($r.StdErr -match $case[1])) "usage error: $($case[0] -join ' ')"
         if (-not (($r.ExitCode -eq 2) -and ($r.StdErr -match $case[1]))) { Write-Host "    exit $($r.ExitCode); stderr: $($r.StdErr)" }
@@ -729,6 +735,10 @@ try {
 
     $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", $neverProvisionedService, "--dek-file", (Join-Path $workDir "absent.b64"))
     Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "failed to open --dek-file")) "--dek-file: a missing file is refused"
+    # The DEK itself given where its file's path belongs: refused without
+    # printing it (CLI info item of the 2026-12-29 review).
+    $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", $neverProvisionedService, "--dek-file", $validB64)
+    Check (($r.ExitCode -eq 1) -and -not $r.StdErr.Contains($validB64) -and ($r.StdErr -match "not shown in case it is a secret") -and ($r.StdErr -match "takes the path of a file")) "--dek-file: a value that is not a file's path is refused without being printed"
     $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", $neverProvisionedService, "--dek-file", $workDir)
     Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "not a regular file|failed to open")) "--dek-file: a directory is refused"
 

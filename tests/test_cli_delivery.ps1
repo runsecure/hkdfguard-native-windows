@@ -253,6 +253,11 @@ try {
     $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "15m", "--dek-stdin", "--out", (Join-Path $workDir "x.envelope"), "--sign-key", $signPub) -StdIn $dekBytes
     Check (($r.ExitCode -eq 1) -and ($r.Err -match "--sign-key")) "seal-dek refuses a signing key file that is not 32 bytes"
 
+    $dupOut = Join-Path $workDir "dup.unsigned"
+    $dupM = Join-Path $workDir "dup.m"
+    $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "1h", "--dek-stdin", "--out", $dupOut, "--unsigned", "--signer-public-key", $derPub, "--message-out", $dupM, "--mu-out", $dupM) -StdIn $dekBytes
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "three different files") -and -not (Test-Path $dupOut) -and -not (Test-Path $dupM)) "seal-dek --unsigned refuses two outputs at one path, writing nothing"
+
     $unsignedEnv = Join-Path $workDir "two.unsigned"
     $msg = Join-Path $workDir "two.m"
     $mu = Join-Path $workDir "two.mu"

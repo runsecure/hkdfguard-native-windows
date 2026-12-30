@@ -8,9 +8,10 @@
     2. With -Sign, the staged DLL and CLI are Authenticode-signed through
        Azure Artifact Signing (scripts\ArtifactSigning.ps1) *before*
        packaging, so the files the MSI installs are the signed ones. Build-Dist
-       does that signing when it runs; with -SkipBuild, staged binaries that
-       aren't already validly signed and timestamped are signed here. With
-       -RequireSignedBinaries instead, they must already be signed.
+       does that signing when it runs. With -SkipBuild the staged binaries
+       must already be validly signed and timestamped: they skipped
+       Build-Dist.ps1's checks, so nothing here signs them. With
+       -RequireSignedBinaries (and no -Sign), they must be signed too.
     3. Fetches WiX 5.0.2 and its Util extension from nuget.org, pinned by
        version and SHA-256 (the packages are kept in
        %LOCALAPPDATA%\HkdfGuard\wix and re-hashed on every run), then builds
@@ -175,6 +176,9 @@ if ($Sign) {
         # An MSI already built holds its own copies: signing the staged
         # files now would only make them differ from what it installs.
         if ($SignExisting) { throw "-SignExisting: the staged binaries must already be signed: $($unsigned -join ', ')" }
+        # Staged by something else, they skipped Build-Dist.ps1's PE,
+        # dependency and seam checks: signed only by the build that ran them.
+        if ($SkipBuild) { throw "-Sign -SkipBuild: the staged binaries are not signed, and only a build that checked them (run without -SkipBuild) signs them: $($unsigned -join ', ')" }
         Write-Host "Signing $($unsigned.Count) staged binary(ies) that aren't validly signed yet..."
         Invoke-ArtifactSigning -Files $unsigned -Config $signingConfig
     }
@@ -201,6 +205,16 @@ $WixVersion = "5.0.2"
 $WixPackages = [ordered]@{
     "wix"                    = "F30EF0C74E2A986126539C5780BE93AC24E8136EAF723B1937B26272703AE173"
     "wixtoolset.util.wixext" = "DDA1CC1B4D3B2305B1246F167C6AF6FCDED5000BE84B3BBFF3DDA4F442BF4740"
+}
+# The custom-action DLL each MSI embeds (the Binary table), as
+# wixtoolset.util.wixext 5.0.2 ships it: wixext5/WixToolset.Util.wixext.dll,
+# resource WixToolset.Util.util.wixlib, entries wix-ir/utilca.dll-1 (x64) and
+# wix-ir/utilca.dll (ARM64). Pinned beside the signer check, so a DLL WiX
+# signed for another version or purpose is refused too. Update with
+# $WixVersion.
+$WixCaSha256 = @{
+    "Wix4UtilCA_X64" = "7AACD4C18710E9BC4FF2034895A0A0C8F80F21809FB177D520E93F7688216E6D"
+    "Wix4UtilCA_A64" = "7DFD7025EFE11CEA6B5EEEA54F34C8B712492E2B7B689AFFAB292E58ADC1950E"
 }
 
 # The package `Id` at $WixVersion, from a per-user cache (downloaded on first
@@ -554,13 +568,18 @@ try {
     Export-MsiStream -MsiPath $MsiPath -Table Binary -Name $caBinary -OutPath $caPath
     $caSig = Get-AuthenticodeSignature -FilePath $caPath
     $caSigned = $caSig.Status -eq "Valid" -and $caSig.SignerCertificate.Subject -match '^CN=WiX Toolset \(\.NET Foundation\), O=WiX Toolset \(\.NET Foundation\),'
+    $caHash = (Get-FileHash -LiteralPath $caPath -Algorithm SHA256).Hash
+    $caPinned = $caHash -eq $WixCaSha256[$caBinary]
+    if (-not $caPinned) { Write-Host "  $caBinary has SHA-256 $caHash, not the pinned $($WixCaSha256[$caBinary])" }
 } catch {
     $caSigned = $false
+    $caPinned = $false
     Write-Host "  could not read $caBinary from the MSI: $($_.Exception.Message)"
 } finally {
     Remove-Item -Force -ErrorAction SilentlyContinue $caPath
 }
 Expect $caSigned "$caBinary is validly signed by the WiX Toolset (.NET Foundation)"
+Expect $caPinned "$caBinary is the one WiX $WixVersion ships, byte for byte"
 
 # The files the MSI installs are the staged binaries, byte for byte: one
 # cabinet, embedded, holding exactly one file per File row, each named by

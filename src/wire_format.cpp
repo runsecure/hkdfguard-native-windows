@@ -119,10 +119,10 @@ namespace hkdfguard {
     }
 
     namespace {
-    // Validates a caller-supplied buffer really is a well-formed payload of
-    // either version, holding `ciphertext_len` bytes of ciphertext, then
-    // returns a ParsedWrappedDek whose pointer fields alias into that same
-    // buffer (see wire_format.h's comment on ParsedWrappedDek).
+    // Validates that `wrapped` really is a well-formed payload of either
+    // version, holding `ciphertext_len` bytes of ciphertext, then returns a
+    // ParsedWrappedDek whose pointer fields alias into that same buffer
+    // (see wire_format.h's comment on ParsedWrappedDek).
     ParsedWrappedDek Parse(const uint8_t *wrapped, int32_t wrapped_len, size_t ciphertext_len) {
         // The negative check comes first so the cast to size_t cannot wrap.
         if (wrapped == nullptr || wrapped_len < 0 ||
@@ -173,7 +173,7 @@ namespace hkdfguard {
             dek_created_at |= static_cast<uint64_t>(wrapped[kDekCreatedAtOffset + i]) << (8 * i);
         }
 
-        // The pointer fields alias the caller's buffer; nothing is copied.
+        // The pointer fields alias `wrapped`; nothing is copied.
         ParsedWrappedDek parsed{};
         parsed.version = version;
         parsed.provider_type = provider_type;

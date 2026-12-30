@@ -702,8 +702,11 @@ administrators and SYSTEM are trusted anyway. Specifically:
 - **Bypasses:** an administrator with `SeDebugPrivilege` enabled, SYSTEM and
   kernel code all get past it.
 - **Later threads:** a thread created after the call gets the token's
-  default DACL, so its registers are readable by the same account; the
-  process memory is not. The test pins this. The token default DACL is
+  default DACL, so the same account can read its registers and redirect its
+  execution. Redirecting a thread runs that account's code in this process,
+  so the process memory, keys included, is exposed through such a thread
+  even though the process DACL refuses a direct read. The test pins the
+  DACL. Strict mode (below) closes this. The token default DACL is
   deliberately left alone, because it applies to every unnamed object the
   host creates. Hosts should call the function again after starting worker
   threads.
@@ -1468,7 +1471,16 @@ without the checks being run for it. The identity now also holds:
   - its process trust level, user claims, device claims and device groups. **Not
     verified on real tokens:** only a domain controller issues claims, and no token here
     had any. Claims are encoded by content (`EncodeClaims`), tested on buffers built as
-    documented; one it can't interpret fails the call with `HKDFGUARD_ERR_INTERNAL_ERROR`.
+    documented; one it can't interpret fails the call with `HKDFGUARD_ERR_INTERNAL_ERROR`;
+  - its mandatory policy (`TokenMandatoryPolicy`: no-write-up, new-process-min), which
+    decides whether it may write to an object labelled above its integrity level (added
+    from the 2026-12-29 review's info items).
+
+  A session's refresh token is checked against this identity when the session opens: the
+  identity is read before the token is opened, so another thread adjusting the shared
+  process token in between would otherwise cache a session whose refreshes run as
+  another identity. A mismatch fails the open with `HKDFGUARD_ERR_INTERNAL_ERROR`, and the
+  next call reads the identity again.
 
   `test_aead`'s "narrower tokens" checks create the first three and fail if a Windows
   build stops reporting them. If one did, those two tokens would share a session again;

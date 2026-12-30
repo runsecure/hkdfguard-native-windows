@@ -1339,6 +1339,11 @@ int RunTests() {
             {L"S-1-5-1", "create_kek rejects NT AUTHORITY\\DIALUP (S-1-5-1)"},
             {L"S-1-5-1000", "create_kek rejects NT AUTHORITY\\OTHER ORGANIZATION (S-1-5-1000)"},
             {L"S-1-5-64-36", "create_kek rejects NT AUTHORITY\\Cloud Account Authentication (S-1-5-64-36)"},
+            {L"S-1-5-64-32", "create_kek rejects Microsoft account authentication (S-1-5-64-32)"},
+            {L"S-1-18-3", "create_kek rejects Fresh public key identity (S-1-18-3)"},
+            {L"S-1-18-4", "create_kek rejects Key trust identity (S-1-18-4)"},
+            {L"S-1-18-5", "create_kek rejects Key property MFA (S-1-18-5)"},
+            {L"S-1-18-6", "create_kek rejects Key property attestation (S-1-18-6)"},
         };
         for (const BroadPrincipal &p: broad) {
             hkdfguard::SetTestKeyUseGroupsOverride(std::vector<std::wstring>{p.sid});
@@ -1368,8 +1373,11 @@ int RunTests() {
         Check(over_broad(L"S-1-5-21-1-2-3-513") && over_broad(L"S-1-5-21-1-2-3-514") &&
                   over_broad(L"S-1-5-21-1-2-3-515"),
               "IsOverBroadSid: any domain's Users, Guests and Computers (RIDs 513, 514, 515)");
-        Check(!over_broad(L"S-1-5-21-1-2-3-512") && !over_broad(L"S-1-5-21-1-2-3-1001") && !over_broad(L"S-1-18-3"),
-              "IsOverBroadSid: Domain Admins, an ordinary group and S-1-18-3 are not over-broad");
+        Check(over_broad(L"S-1-18-3") && over_broad(L"S-1-18-6") && over_broad(L"S-1-5-64-32"),
+              "IsOverBroadSid: the key-trust identities (S-1-18-3 to -6) and Microsoft account authentication "
+              "(S-1-5-64-32), each every account that logged on that way");
+        Check(!over_broad(L"S-1-5-21-1-2-3-512") && !over_broad(L"S-1-5-21-1-2-3-1001") && !over_broad(L"S-1-18-7"),
+              "IsOverBroadSid: Domain Admins, an ordinary group and an unlisted S-1-18 SID are not over-broad");
     }
 
     // A new KEK's DACL must be exactly what ApplyKeyAcl wrote, as the
@@ -2558,6 +2566,25 @@ int RunTests() {
                           "32 bytes ending in LF, + LF, are a plaintext key (no trimming)");
             expectFailure(fileFor(L"rawsplf.key", with(ends_space, {0x0A})), HKDFGUARD_ERR_FILE_PLAINTEXT_KEY,
                           "32 bytes ending in a space, + LF, are a plaintext key (no trimming)");
+            // A reader holding a byte-range lock can't hide one: the read
+            // that would tell fails, and that is FILE_IO, not TOO_SHORT.
+            {
+                const std::string locked = fileFor(L"rawlocked.key", with(raw_dek, {0x0A}));
+                HANDLE holder = CreateFileA(locked.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                            FILE_ATTRIBUTE_NORMAL, nullptr);
+                OVERLAPPED at{};
+                const bool held = holder != INVALID_HANDLE_VALUE &&
+                                  LockFileEx(holder, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD,
+                                             MAXDWORD, &at);
+                Check(held, "test setup: another handle holds an exclusive lock on a raw DEK + LF");
+                expectFailure(locked, HKDFGUARD_ERR_FILE_IO,
+                              "a plaintext key behind a byte-range lock is FILE_IO, not FILE_TOO_SHORT");
+                if (held) {
+                    OVERLAPPED again{};
+                    UnlockFileEx(holder, 0, MAXDWORD, MAXDWORD, &again);
+                }
+                if (holder != INVALID_HANDLE_VALUE) CloseHandle(holder);
+            }
             expectFailure(fileFor(L"rawcr.key", with(raw_dek, {0x0D})), HKDFGUARD_ERR_FILE_TOO_SHORT,
                           "32 bytes + CR alone (33 bytes) are just too short");
             expectFailure(fileFor(L"rawlflf.key", with(raw_dek, {0x0A, 0x0A})), HKDFGUARD_ERR_FILE_TOO_SHORT,

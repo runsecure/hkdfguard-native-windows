@@ -646,15 +646,18 @@ namespace hkdfguard {
         // Reads a file already known to be no longer than
         // kMaxPlaintextTextLen into a buffer that's wiped afterwards, and
         // reports whether it holds a DEK as text. Nothing read here is ever
-        // copied to the caller. A read error just means "can't tell", and
-        // the caller reports the file as too short, which it is.
+        // copied to the caller. A read error is FILE_IO, not "too short":
+        // an account that can read the file could otherwise hide a plaintext
+        // DEK from the check (and from event 2006) by holding a byte-range
+        // lock on it.
         bool SmallFileLooksLikePlaintextDek(HANDLE file) {
             SecureBuffer<kMaxPlaintextTextLen + 1> contents;
             DWORD total = 0;
             while (total < contents.size()) {
                 DWORD got = 0;
                 if (!ReadFile(file, contents.data() + total, static_cast<DWORD>(contents.size() - total), &got, nullptr)) {
-                    return false;
+                    throw HkdfGuardError(HKDFGUARD_ERR_FILE_IO,
+                                         "a short key file could not be read to check whether it holds a plaintext DEK");
                 }
                 if (got == 0) {
                     break;

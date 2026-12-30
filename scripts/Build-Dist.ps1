@@ -253,8 +253,10 @@ foreach ($bin in $dllPath, $cliPath) {
     }
 }
 if ($offendingDeps) {
-    Write-Host "[WARN] found redistributable-dependent DLL(s); CMAKE_MSVC_RUNTIME_LIBRARY may not have taken effect:" -ForegroundColor Yellow
-    $offendingDeps | ForEach-Object { Write-Host "    $_" -ForegroundColor Yellow }
+    # A failure, not a warning: the binaries must run on a machine with no
+    # Visual C++ redistributable, and the MSI installs none.
+    $offendingDeps | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
+    throw "found redistributable-dependent DLL(s); CMAKE_MSVC_RUNTIME_LIBRARY may not have taken effect"
 } else {
     Write-Ok "no MSVC/UCRT redistributable dependencies - both binaries are self-contained"
 }

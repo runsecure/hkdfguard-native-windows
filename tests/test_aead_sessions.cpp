@@ -867,6 +867,17 @@ void KeyFileErrorChecks() {
               "audit: a re-wrap the CLI did not write is 2005 (error), naming the key file, quoted (spec 17.6 step 7)");
         Check(clean, "audit: no event written for such a path holds a raw line break");
     }
+    // Bidirectional and invisible characters are escaped too, so a path
+    // can't display in Event Viewer as another one.
+    {
+        const std::wstring spoof = L"C:\\keys\\\u202Eyek.ppa\u2066x\u200By\uFEFFz\u061C.key";
+        hkdfguard::LogSessionKeyFileRefused(hkdfguard::AuditOp::Decrypt, spoof, HKDFGUARD_ERR_FILE_UNTRUSTED);
+        const std::vector<CapturedEvent> refused = WithId(TakeEvents(), 2003);
+        const std::wstring want = L"\"C:\\keys\\\\u202eyek.ppa\\u2066x\\u200by\\ufeffz\\u061c.key\"";
+        Check(refused.size() == 1 && Contains(refused[0].text, L"refused key file " + want + L": ") &&
+                  refused[0].text.find_first_of(L"\u202E\u2066\u200B\uFEFF\u061C") == std::wstring::npos,
+              "audit: a key-file path's bidirectional and invisible characters are escaped");
+    }
 
     // The longest path Windows allows, every character of it escaped: the
     // record must stay under ReportEventW's 31,839 characters, or it is lost.

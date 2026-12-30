@@ -207,7 +207,10 @@ namespace hkdfguard {
         // NCRYPT_LENGTH_PROPERTY as 0 for these keys. The software KEK is
         // created with a 256-bit length, which CheckSoftwareKdfImplementation
         // shows gives a 32-byte key; the PCP chooses its HMAC key's size.
-        void VerifyKey(NCRYPT_KEY_HANDLE key, NCRYPT_PROV_HANDLE provider, uint8_t provider_type) {
+        // `acl_must_be_readable`: creation's check, where an ACL this caller
+        // can't read fails (KEK_ACCESS_DENIED) instead of being skipped.
+        void VerifyKey(NCRYPT_KEY_HANDLE key, NCRYPT_PROV_HANDLE provider, uint8_t provider_type,
+                       bool acl_must_be_readable = false) {
             const std::string what = std::string("the version 2 ") + Label(provider_type) + " KEK";
             wchar_t algorithm[64] = {};
             DWORD got = 0;
@@ -255,7 +258,7 @@ namespace hkdfguard {
                 if (e.code() == HKDFGUARD_ERR_KEK_INVALID) {
                     throw KekAccessControlError((what + "'s ACL: " + e.what()).c_str());
                 }
-                if (e.code() != HKDFGUARD_ERR_KEK_ACCESS_DENIED) {
+                if (e.code() != HKDFGUARD_ERR_KEK_ACCESS_DENIED || acl_must_be_readable) {
                     throw;
                 }
             }
@@ -475,11 +478,13 @@ namespace hkdfguard {
             // made leaves its ACL alone, by design.
             const auto verify = [&](NCRYPT_KEY_HANDLE key, bool fresh) {
                 try {
-                    VerifyKey(key, provider.get(), provider_type);
+                    // VerifyKey checks the policy-independent ACL invariants
+                    // once, here with an unreadable ACL failing; a key this
+                    // call created must also hold every group the policy
+                    // names.
+                    VerifyKey(key, provider.get(), provider_type, /*acl_must_be_readable=*/true);
                     if (fresh) {
                         VerifyKeyAcl(key, groups);
-                    } else {
-                        VerifyExistingKeyAcl(key);
                     }
                     uint8_t fingerprint[kFingerprintLen];
                     FingerprintOn(key, provider_type, fingerprint);

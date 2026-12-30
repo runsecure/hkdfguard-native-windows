@@ -141,9 +141,11 @@ namespace hkdfguard {
     // have written a key file (see hkdfguard_open_file in hkdfguard.h).
     //
     //   Production: key files must be owned, and their folders writable,
-    //     only by SYSTEM, Administrators, TrustedInstaller, or a deployer
-    //     group (HkdfGuardDeployers and the DeployerGroups policy) or a
-    //     direct member of one. The calling account's own files are not
+    //     only by SYSTEM, Administrators, TrustedInstaller, or a direct
+    //     member of a deployer group (HkdfGuardDeployers and the
+    //     DeployerGroups policy). A deployer group itself may own nothing; it
+    //     may only create entries in a key folder below the drive root
+    //     (key_file.cpp, TrustedPrincipals). The calling account's own files are not
     //     trusted unless it is such a member - so an application that can
     //     unwrap (and wrap ephemeral keys in memory) cannot persist a key
     //     file its own service will accept.

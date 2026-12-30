@@ -32,8 +32,10 @@ $registry = "INSERT INTO ``Registry`` (``Registry``, ``Root``, ``Key``, ``Name``
 $zeroWidth = [string][char]0x200B
 # Name; the check that must refuse it (the start of its message, or '' for
 # none); the SQL that makes the change; optionally, names to change in the
-# embedded cabinet's directory (old = new, the same length).
+# embedded cabinet's directory (old = new, the same length), or a script
+# block run on the copy as { param($msi, $root) }.
 $cabCheck = "the cabinet's directory names"
+$caBinary = if ($Arch -eq "ARM64") { "Wix4UtilCA_A64" } else { "Wix4UtilCA_X64" }
 $cases = @(
     , @('unchanged', '', @())
     , @('weakens the policy', 'Registry holds', @("$registry ('evil', 2, 'Software\Policies\HkdfGuard', 'SecurityModel', '#1', 'HkdfGuardDll')"))
@@ -57,7 +59,122 @@ $cases = @(
     , @('holds a file twice in the cabinet', $cabCheck, @(), @{ 'HkdfGuardCliFile' = 'HkdfGuardDllFile' })
     , @('puts a path in a cabinet name', $cabCheck, @(), @{ 'HkdfGuardCliFile' = '..\kdfGuardCliFi' })
     , @('renames a cabinet entry', $cabCheck, @(), @{ 'HkdfGuardCliFile' = 'HkdfGuardExeFile' })
+    # The staged CLI changed after the MSI was built: the cabinet no longer
+    # holds the binaries about to be signed.
+    , @('installs another CLI than the staged one', 'installs exactly the staged binaries', @(), {
+        param($msi, $root)
+        $cli = "$root\dist\$dist\hkdfguard.exe"
+        $bytes = [IO.File]::ReadAllBytes($cli)
+        $bytes[$bytes.Length - 1] = $bytes[$bytes.Length - 1] -bxor 0xFF
+        [IO.File]::WriteAllBytes($cli, $bytes)
+    })
+    # A WiX-signed custom-action DLL, but not the one this WiX version
+    # embeds: the x86 build from the same package.
+    , @('replaces the custom-action DLL', "$caBinary is the one WiX", @(), {
+        param($msi, $root)
+        [HkdfGuardGateMsi]::SetStream($msi, 'Binary', $caBinary, (Get-WixX86CustomActionDll $root))
+    })
+    , @('adds a stream', 'embeds only its cabinet', @(), {
+        param($msi, $root)
+        $file = "$root\extra.bin"
+        [IO.File]::WriteAllBytes($file, [byte[]](1..64))
+        [HkdfGuardGateMsi]::AddRow($msi, '_Streams', 'evil', $file)
+    })
+    , @('adds a storage', 'embeds no transform or other storage', @(), {
+        param($msi, $root)
+        # Any compound file will do as a storage: a copy of this MSI.
+        $file = "$root\storage.bin"
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "dist\$msiName") $file
+        [HkdfGuardGateMsi]::AddRow($msi, '_Storages', 'evil', $file)
+    })
+    , @('changes the summary', 'is a compressed', @(), {
+        param($msi, $root)
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $db = $installer.OpenDatabase([string]$msi, 1) # 1 = msiOpenDatabaseModeTransact
+        $summary = $db.SummaryInformation(4)
+        $summary.Property(15) = 0 # source type: uncompressed, short names, no elevation
+        [void]$summary.Persist()
+        [void]$db.Commit()
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary)
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($db)
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+    })
 )
+
+# Writes streams into `msi` in place, through msi.dll: SetStream replaces the
+# data of an existing row of `table`, AddRow inserts a row into _Streams or
+# _Storages.
+Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Runtime.InteropServices;
+public static class HkdfGuardGateMsi {
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiOpenDatabaseW(string path, IntPtr persist, out IntPtr db);
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiDatabaseOpenViewW(IntPtr db, string query, out IntPtr view);
+    [DllImport("msi.dll")] static extern uint MsiViewExecute(IntPtr view, IntPtr record);
+    [DllImport("msi.dll")] static extern uint MsiViewFetch(IntPtr view, out IntPtr record);
+    [DllImport("msi.dll")] static extern uint MsiViewModify(IntPtr view, int mode, IntPtr record);
+    [DllImport("msi.dll")] static extern IntPtr MsiCreateRecord(uint fields);
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiRecordSetStringW(IntPtr record, uint field, string value);
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiRecordSetStreamW(IntPtr record, uint field, string path);
+    [DllImport("msi.dll")] static extern uint MsiDatabaseCommit(IntPtr db);
+    [DllImport("msi.dll")] static extern uint MsiCloseHandle(IntPtr handle);
+    static void Ok(uint rc, string what) { if (rc != 0) throw new IOException(what + " failed: " + rc); }
+    public static void SetStream(string msi, string table, string name, string path) {
+        IntPtr db, view = IntPtr.Zero, record = IntPtr.Zero;
+        Ok(MsiOpenDatabaseW(msi, (IntPtr)1, out db), "MsiOpenDatabase");
+        try {
+            Ok(MsiDatabaseOpenViewW(db, "SELECT `Name`, `Data` FROM `" + table + "` WHERE `Name`='" + name.Replace("'", "") + "'", out view), "MsiDatabaseOpenView");
+            Ok(MsiViewExecute(view, IntPtr.Zero), "MsiViewExecute");
+            Ok(MsiViewFetch(view, out record), "MsiViewFetch");
+            Ok(MsiRecordSetStreamW(record, 2, path), "MsiRecordSetStream");
+            Ok(MsiViewModify(view, 2, record), "MsiViewModify"); // 2 = MSIMODIFY_UPDATE
+            Ok(MsiDatabaseCommit(db), "MsiDatabaseCommit");
+        } finally {
+            if (record != IntPtr.Zero) MsiCloseHandle(record);
+            if (view != IntPtr.Zero) MsiCloseHandle(view);
+            MsiCloseHandle(db);
+        }
+    }
+    public static void AddRow(string msi, string table, string name, string path) {
+        IntPtr db, view = IntPtr.Zero, record = IntPtr.Zero;
+        Ok(MsiOpenDatabaseW(msi, (IntPtr)1, out db), "MsiOpenDatabase");
+        try {
+            Ok(MsiDatabaseOpenViewW(db, "SELECT `Name`, `Data` FROM `" + table + "`", out view), "MsiDatabaseOpenView");
+            Ok(MsiViewExecute(view, IntPtr.Zero), "MsiViewExecute");
+            record = MsiCreateRecord(2);
+            Ok(MsiRecordSetStringW(record, 1, name), "MsiRecordSetString");
+            Ok(MsiRecordSetStreamW(record, 2, path), "MsiRecordSetStream");
+            Ok(MsiViewModify(view, 1, record), "MsiViewModify"); // 1 = MSIMODIFY_INSERT
+            Ok(MsiDatabaseCommit(db), "MsiDatabaseCommit");
+        } finally {
+            if (record != IntPtr.Zero) MsiCloseHandle(record);
+            if (view != IntPtr.Zero) MsiCloseHandle(view);
+            MsiCloseHandle(db);
+        }
+    }
+}
+'@
+
+# The x86 custom-action DLL from the WiX Util extension Build-Msi.ps1 pinned
+# and cached: WiX-signed, but not the one an x64 or ARM64 MSI embeds.
+function Get-WixX86CustomActionDll([string]$Root) {
+    $pkg = Join-Path $env:LOCALAPPDATA "HkdfGuard\wix\wixtoolset.util.wixext.5.0.2.nupkg"
+    if (-not (Test-Path $pkg)) { throw "no cached $pkg; run Build-Msi.ps1 first" }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($pkg)
+    try {
+        $entry = $zip.GetEntry("wixext5/WixToolset.Util.wixext.dll")
+        $stream = $entry.Open(); $bytes = New-Object IO.MemoryStream; $stream.CopyTo($bytes); $stream.Dispose()
+    } finally { $zip.Dispose() }
+    $resource = [Reflection.Assembly]::Load($bytes.ToArray()).GetManifestResourceStream("WixToolset.Util.util.wixlib")
+    $wixlib = New-Object IO.MemoryStream; $resource.CopyTo($wixlib); $resource.Dispose()
+    $lib = New-Object IO.Compression.ZipArchive($wixlib)
+    try {
+        $out = "$Root\utilca-x86.dll"
+        $entry = $lib.GetEntry("wix-ir/utilca.dll-2")
+        $stream = $entry.Open(); $file = [IO.File]::Create($out); $stream.CopyTo($file); $file.Dispose(); $stream.Dispose()
+    } finally { $lib.Dispose() }
+    return $out
+}
 
 # Changes entry names in the embedded cabinet of `msi`, in place. Only the
 # directory (the CFFILE names) is touched; no checksum covers it. Through
@@ -164,7 +281,12 @@ try {
         }
         if ($cases[$n].Count -gt 3) {
             [GC]::Collect(); [GC]::WaitForPendingFinalizers()
-            Edit-CabinetNames "$root\dist\$msiName" $cases[$n][3]
+            if ($cases[$n][3] -is [scriptblock]) {
+                & $cases[$n][3] "$root\dist\$msiName" $root
+                [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+            } else {
+                Edit-CabinetNames "$root\dist\$msiName" $cases[$n][3]
+            }
         }
     }
 

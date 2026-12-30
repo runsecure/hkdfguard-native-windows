@@ -295,12 +295,6 @@ namespace hkdfguard {
             return sid;
         }
 
-        // A path as one double-quoted field: '"', control characters
-        // (C0, DEL, C1) and the Unicode line and paragraph separators are
-        // written as \xNN or \uNNNN, so no path - a caller's key-file path
-        // or this process's own - can end the field early, start a new line
-        // or forge the fields after it. A backslash is left as it is, so a
-        // path stays readable; it can't end the field either.
         // What HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS means, for the 2003 events.
         std::wstring OutsideRootsMeaning() {
             return L"the file is not under a folder the policy allows key files in (KeyRootPaths, "
@@ -308,12 +302,29 @@ namespace hkdfguard {
                    L"opened. Move it under one of those folders, or add its folder to KeyRootPaths";
         }
 
+        // Bidirectional controls and invisible characters: in Event Viewer
+        // they reorder or hide the text around them, so a path holding one
+        // can display as another (U+061C, U+200B-U+200F, U+202A-U+202E,
+        // U+2060-U+2069, U+FEFF).
+        constexpr bool IsBidiOrInvisible(uint32_t u) {
+            return u == 0x061C || (u >= 0x200B && u <= 0x200F) || (u >= 0x202A && u <= 0x202E) ||
+                   (u >= 0x2060 && u <= 0x2069) || u == 0xFEFF;
+        }
+
+        // A path as one double-quoted field: '"', control characters
+        // (C0, DEL, C1), the Unicode line and paragraph separators, and
+        // bidirectional and invisible characters are written as \xNN or
+        // \uNNNN, so no path - a caller's key-file path or this process's
+        // own - can end the field early, start a new line, forge the fields
+        // after it or display as another path. A backslash is left as it
+        // is, so a path stays readable; it can't end the field either.
         std::wstring QuotedWhole(std::wstring_view path) {
             static constexpr wchar_t kHex[] = L"0123456789abcdef";
             std::wstring out = L"\"";
             for (const wchar_t ch : path) {
                 const auto u = static_cast<uint32_t>(ch);
-                const bool escape = u < 0x20 || (u >= 0x7F && u <= 0x9F) || u == 0x2028 || u == 0x2029 || ch == L'"';
+                const bool escape = u < 0x20 || (u >= 0x7F && u <= 0x9F) || u == 0x2028 || u == 0x2029 ||
+                                    IsBidiOrInvisible(u) || ch == L'"';
                 if (!escape) {
                     out.push_back(ch);
                 } else if (u <= 0xFF) {

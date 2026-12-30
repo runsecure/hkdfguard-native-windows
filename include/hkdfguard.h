@@ -687,9 +687,13 @@ HKDFGUARD_API int hkdfguard_key_file_principal_trusted(
  *           The file, and every folder above it up to the drive root,
  *           must be owned by SYSTEM, BUILTIN\Administrators,
  *           TrustedInstaller or - by security model, see
- *           hkdfguard_security_model - a deployer group or a direct member
- *           of one (production, the default) or the account this process
- *           runs as (developer), and
+ *           hkdfguard_security_model - a direct member of a deployer group
+ *           (production, the default) or the account this process runs as
+ *           (developer). A group is never accepted as an owner: Windows
+ *           grants a group's rights to the members of every group nested in
+ *           it. Under production a deployer group may hold one right, to
+ *           create files and folders in a folder below the drive root. And
+ *           the file and its folders
  *           must grant no other account the right to change it: on the
  *           file, write, append, write attributes or extended attributes,
  *           delete, change permissions or take ownership; on a folder,
@@ -823,12 +827,13 @@ HKDFGUARD_API int hkdfguard_open_secret_file(
  * administrators:
  *   - Administrators holding SeDebugPrivilege, SYSTEM, and kernel code
  *     bypass a DACL entirely.
- *   - Threads created after the call keep the default thread DACL; their
- *     registers stay readable, and their execution redirectable, by the
- *     same user (the process's memory does not). A register can hold part
- *     of a key while a thread uses one, and the threads that refresh this
- *     library's encrypt/decrypt sessions start later too. Call again after
- *     starting threads to cover those running then, or pass
+ *   - Threads created after the call keep the default thread DACL, so
+ *     the same user can read their registers and redirect their execution.
+ *     Redirecting a thread is running code in this process, so through
+ *     such a thread the process's memory, keys included, is exposed too:
+ *     the process DACL does not hold against it. The threads that refresh
+ *     this library's encrypt/decrypt sessions start later too. Call again
+ *     after starting threads to cover those running then, or pass
  *     HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE (below), which covers
  *     them for good.
  *   - Handles to the process or its threads opened *before* the call keep
