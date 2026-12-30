@@ -59,6 +59,7 @@ namespace hkdfguard {
     }
 
     void LogKeyFileOutsideRoots(AuditOp /*op*/, const std::wstring & /*path*/, const std::wstring & /*roots*/) noexcept {}
+    void LogKeyFileRefused(AuditOp /*op*/, const std::wstring & /*path*/, int32_t /*code*/) noexcept {}
     void LogPlaintextKeyFile(const std::wstring &path) noexcept {
         Touch(path.data(), path.size() * sizeof(wchar_t));
     }

@@ -3099,6 +3099,27 @@ int RunTests() {
                 Check(false, "test setup: create a directory symbolic link");
             }
 
+            // A hard link is not a reparse point, and its name is inside
+            // this folder, so only the link count gives it away (remediation
+            // KEY-9). Both names are refused while there are two, and the
+            // original opens again once the link is gone.
+            {
+                const std::string original = fileFor(L"linked.key", wrapped);
+                const std::wstring original_w = dir + L"\\linked.key";
+                const std::wstring hard_link = dir + L"\\hardlink.key";
+                if (CreateHardLinkW(hard_link.c_str(), original_w.c_str(), nullptr)) {
+                    expectFailure(ToUtf8(hard_link), HKDFGUARD_ERR_FILE_UNTRUSTED,
+                                  "a hard link to a key file is refused");
+                    expectFailure(original, HKDFGUARD_ERR_FILE_UNTRUSTED,
+                                  "a key file that has a second name (a hard link) is refused by either name");
+                    DeleteFileW(hard_link.c_str());
+                    r = open(original);
+                    Check(r.rc == HKDFGUARD_OK && r.out == wrapped, "the same file opens once the hard link is gone");
+                } else {
+                    Check(false, "test setup: create a hard link");
+                }
+            }
+
             // A SUBST drive aliases a directory; the handle's canonical path
             // is the real directory, so it's refused too.
             DWORD drives = GetLogicalDrives();

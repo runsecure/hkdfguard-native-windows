@@ -31,7 +31,9 @@ if (-not (Test-Path (Join-Path $RepoRoot "dist\$msiName"))) { throw "no MSI at d
 $registry = "INSERT INTO ``Registry`` (``Registry``, ``Root``, ``Key``, ``Name``, ``Value``, ``Component_``) VALUES"
 $zeroWidth = [string][char]0x200B
 # Name; the check that must refuse it (the start of its message, or '' for
-# none); the SQL that makes the change.
+# none); the SQL that makes the change; optionally, names to change in the
+# embedded cabinet's directory (old = new, the same length).
+$cabCheck = "the cabinet's directory names"
 $cases = @(
     , @('unchanged', '', @())
     , @('weakens the policy', 'Registry holds', @("$registry ('evil', 2, 'Software\Policies\HkdfGuard', 'SecurityModel', '#1', 'HkdfGuardDll')"))
@@ -52,7 +54,85 @@ $cases = @(
     , @('ignores a failed action', 'CustomAction holds', @("UPDATE ``CustomAction`` SET ``Type``=3137 WHERE ``Action``='CreateHkdfGuardUsersGroup'"))
     , @('adds a table', 'holds exactly the expected tables', @("CREATE TABLE ``RemoveFile`` (``FileKey`` CHAR(72) NOT NULL PRIMARY KEY ``FileKey``)", "INSERT INTO ``RemoveFile`` (``FileKey``) VALUES ('x')"))
     , @('adds a column', 'Feature has the columns', @("ALTER TABLE ``Feature`` ADD ``Extra`` CHAR(72)"))
+    , @('holds a file twice in the cabinet', $cabCheck, @(), @{ 'HkdfGuardCliFile' = 'HkdfGuardDllFile' })
+    , @('puts a path in a cabinet name', $cabCheck, @(), @{ 'HkdfGuardCliFile' = '..\kdfGuardCliFi' })
+    , @('renames a cabinet entry', $cabCheck, @(), @{ 'HkdfGuardCliFile' = 'HkdfGuardExeFile' })
 )
+
+# Changes entry names in the embedded cabinet of `msi`, in place. Only the
+# directory (the CFFILE names) is touched; no checksum covers it. Through
+# msi.dll: the automation interface can't hand binary data back intact.
+function Edit-CabinetNames([string]$Msi, [hashtable]$Renames) {
+    if (-not ("HkdfGuardGateCab" -as [type])) {
+        Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Text; using System.Runtime.InteropServices;
+public static class HkdfGuardGateCab {
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiOpenDatabaseW(string path, IntPtr persist, out IntPtr db);
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiDatabaseOpenViewW(IntPtr db, string query, out IntPtr view);
+    [DllImport("msi.dll")] static extern uint MsiViewExecute(IntPtr view, IntPtr record);
+    [DllImport("msi.dll")] static extern uint MsiViewFetch(IntPtr view, out IntPtr record);
+    [DllImport("msi.dll")] static extern uint MsiViewModify(IntPtr view, int mode, IntPtr record);
+    [DllImport("msi.dll")] static extern uint MsiRecordReadStream(IntPtr record, uint field, byte[] buffer, ref uint size);
+    [DllImport("msi.dll", CharSet = CharSet.Unicode)] static extern uint MsiRecordSetStreamW(IntPtr record, uint field, string path);
+    [DllImport("msi.dll")] static extern uint MsiDatabaseCommit(IntPtr db);
+    [DllImport("msi.dll")] static extern uint MsiCloseHandle(IntPtr handle);
+    static void Ok(uint rc, string what) { if (rc != 0) throw new IOException(what + " failed: " + rc); }
+    public static void Rename(string msi, string cab, string[] olds, string[] news) {
+        IntPtr db, view = IntPtr.Zero, record = IntPtr.Zero;
+        Ok(MsiOpenDatabaseW(msi, (IntPtr)1, out db), "MsiOpenDatabase"); // 1 = MSIDBOPEN_TRANSACT
+        string tmp = msi + ".cab";
+        try {
+            Ok(MsiDatabaseOpenViewW(db, "SELECT `Name`, `Data` FROM `_Streams` WHERE `Name`='" + cab.Replace("'", "") + "'", out view), "MsiDatabaseOpenView");
+            Ok(MsiViewExecute(view, IntPtr.Zero), "MsiViewExecute");
+            Ok(MsiViewFetch(view, out record), "MsiViewFetch");
+            var all = new MemoryStream();
+            var buffer = new byte[65536];
+            while (true) {
+                uint read = (uint)buffer.Length;
+                Ok(MsiRecordReadStream(record, 2, buffer, ref read), "MsiRecordReadStream");
+                if (read == 0) break;
+                all.Write(buffer, 0, (int)read);
+            }
+            byte[] b = all.ToArray();
+            int coffFiles = BitConverter.ToInt32(b, 16);
+            for (int i = 0; i < olds.Length; i++) {
+                byte[] from = Encoding.ASCII.GetBytes(olds[i] + "\0"), to = Encoding.ASCII.GetBytes(news[i] + "\0");
+                if (from.Length != to.Length) throw new ArgumentException("a new name must be as long as the old");
+                int at = -1;
+                for (int p = coffFiles; p + from.Length <= b.Length && at < 0; p++) {
+                    int k = 0;
+                    while (k < from.Length && b[p + k] == from[k]) k++;
+                    if (k == from.Length) at = p;
+                }
+                if (at < 0) throw new IOException("no entry named " + olds[i] + " in " + cab);
+                Array.Copy(to, 0, b, at, to.Length);
+            }
+            File.WriteAllBytes(tmp, b);
+            Ok(MsiRecordSetStreamW(record, 2, tmp), "MsiRecordSetStream");
+            Ok(MsiViewModify(view, 2, record), "MsiViewModify"); // 2 = MSIMODIFY_UPDATE
+            Ok(MsiDatabaseCommit(db), "MsiDatabaseCommit");
+        } finally {
+            if (record != IntPtr.Zero) MsiCloseHandle(record);
+            if (view != IntPtr.Zero) MsiCloseHandle(view);
+            MsiCloseHandle(db);
+            File.Delete(tmp);
+        }
+    }
+}
+'@
+    }
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $db = $installer.OpenDatabase([string]$Msi, 0) # 0 = msiOpenDatabaseModeReadOnly
+    $view = $db.OpenView("SELECT ``Cabinet`` FROM ``Media``")
+    [void]$view.Execute()
+    $cab = $view.Fetch().StringData(1).TrimStart('#')
+    [void]$view.Close()
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($db)
+    [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+    [HkdfGuardGateCab]::Rename($Msi, $cab, [string[]]@($Renames.Keys), [string[]]@($Renames.Values))
+}
 
 $work = Join-Path ([IO.Path]::GetTempPath()) "hkdfguard-msi-gate-$([guid]::NewGuid().ToString('N'))"
 $running = @()
@@ -81,6 +161,10 @@ try {
             # garbage collection may leave the last ones for later.
             [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($db)
             [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+        }
+        if ($cases[$n].Count -gt 3) {
+            [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+            Edit-CabinetNames "$root\dist\$msiName" $cases[$n][3]
         }
     }
 

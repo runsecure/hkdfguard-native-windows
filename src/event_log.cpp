@@ -674,6 +674,27 @@ namespace hkdfguard {
         }
     }
 
+    void LogKeyFileRefused(AuditOp op, const std::wstring &path, int32_t code) noexcept {
+        try {
+            std::wstring meaning;
+            if (code == HKDFGUARD_ERR_FILE_UNTRUSTED) {
+                meaning = L"the file, or a folder above it, could be written or replaced by an account the security "
+                          L"model does not trust, or the path is a link, a second name (hard link), a short name or "
+                          L"not local; it was not read";
+            } else if (code == HKDFGUARD_ERR_FILE_MALFORMED || code == HKDFGUARD_ERR_FILE_TOO_SHORT ||
+                       code == HKDFGUARD_ERR_FILE_TOO_LONG) {
+                meaning = L"the file is not a well-formed wrapped payload (truncated, corrupted, or tampered with)";
+            } else {
+                return;
+            }
+            Write(EVENTLOG_WARNING_TYPE, kEvtIntegrityFailure,
+                  std::wstring(OpName(op)) + L" refused key file " + QuotedPath(path) + L": " + CodeName(code) +
+                      L" (" + std::to_wstring(code) + L") - " + meaning + L".");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
     void LogDeveloperModeKeyFile() noexcept {
         static std::atomic<bool> logged{false};
         if (logged.exchange(true)) {

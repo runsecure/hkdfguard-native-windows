@@ -224,6 +224,23 @@ namespace {
         return HKDFGUARD_OK;
     }
 
+    // A key file refused for a reason that points at tampering (FILE_UNTRUSTED,
+    // FILE_MALFORMED, FILE_TOO_SHORT, FILE_TOO_LONG): 2003, for either open
+    // call (remediation KEY-10). Never throws, as AuditOutsideRoots.
+    void AuditKeyFileRefused(AuditOp op, const char *path, int32_t code) noexcept {
+        try {
+            std::wstring loggable;
+            try {
+                loggable = KeyFilePathToWide(path); // already succeeded once to get this far
+            } catch (const HkdfGuardError &) {
+                loggable = L"(unprintable path)";
+            }
+            LogKeyFileRefused(op, loggable, code);
+        } catch (...) {
+            // best-effort, as every audit record: the refusal stands either way
+        }
+    }
+
     // A key file outside every root (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS): 2003,
     // for either open call. Never throws: building a string can throw
     // bad_alloc, and an event that can't be built is not written.
@@ -607,12 +624,13 @@ extern "C" HKDFGUARD_API int hkdfguard_open_file(
         return code;
     };
 
-    // Mostly not audited: the event log records failures against a
-    // service's KEK, and a file read involves neither. The exceptions are
-    // a file that looks like an unwrapped DEK (HKDFGUARD_ERR_FILE_PLAINTEXT_KEY) - a possible key
-    // exposure an administrator needs to hear about - and a file outside
-    // every key file root (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, 2003, as on
-    // Linux), logged below.
+    // Audited, as on Linux, are the refusals an administrator needs to hear
+    // about: a file that looks like an unwrapped DEK
+    // (HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, 2006) - a possible key exposure - and
+    // those that point at tampering, 2003: a file outside every key file
+    // root, an untrusted file or path, and a file that isn't a well-formed
+    // payload (remediation KEY-10). A missing or unreadable file is a setup
+    // mistake, reported to the caller alone.
     try {
         // Check order matches the Linux build: capacity, then the path (null, empty,
         // too long or not UTF-8), then the buffer - all before anything is
@@ -656,6 +674,8 @@ extern "C" HKDFGUARD_API int hkdfguard_open_file(
             }
         } else if (code == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) {
             AuditOutsideRoots(AuditOp::OpenFile, path);
+        } else {
+            AuditKeyFileRefused(AuditOp::OpenFile, path, code); // writes only for the tampering codes
         }
         return code;
     } catch (...) {
@@ -696,6 +716,8 @@ extern "C" HKDFGUARD_API int hkdfguard_open_secret_file(
         const int32_t code = fail(e.code());
         if (code == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) {
             AuditOutsideRoots(AuditOp::OpenSecretFile, path);
+        } else {
+            AuditKeyFileRefused(AuditOp::OpenSecretFile, path, code); // writes only for the tampering codes
         }
         return code;
     } catch (...) {

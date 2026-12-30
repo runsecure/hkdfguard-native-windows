@@ -338,6 +338,46 @@ public static class HkdfGuardMsiBinary {
     [HkdfGuardMsiBinary]::Export($MsiPath, $Table, $Name, $OutPath)
 }
 
+# Reads a cabinet's directory (MS-CAB: the CFHEADER, then one CFFILE per
+# entry) without extracting anything, and returns why it is not exactly one
+# entry per key in $Keys, each named by its key, or $null if it is. Run
+# before expand.exe, so what expand.exe writes is never the judge (REL-5):
+#   - a duplicate name would leave one file on disk while the cabinet holds
+#     two, and nothing says which one Windows Installer installs;
+#   - a name with a path in it could make expand.exe write outside the
+#     folder it was given, in a job that can sign.
+# A File key is an identifier (letters, digits, '_', '.'), so a name that
+# isn't one is refused before it is compared.
+function Test-CabinetDirectory([string]$Path, [string[]]$Keys) {
+    $b = [IO.File]::ReadAllBytes($Path)
+    if ($b.Length -lt 36 -or [Text.Encoding]::ASCII.GetString($b, 0, 4) -cne 'MSCF') { return "the cabinet has no MSCF header" }
+    $cbCabinet = [BitConverter]::ToUInt32($b, 8)
+    $coffFiles = [BitConverter]::ToUInt32($b, 16)
+    $cFolders = [BitConverter]::ToUInt16($b, 26)
+    $cFiles = [BitConverter]::ToUInt16($b, 28)
+    $flags = [BitConverter]::ToUInt16($b, 30)
+    if ($cbCabinet -ne $b.Length) { return "the cabinet header says $cbCabinet bytes; the stream is $($b.Length)" }
+    if ($flags -band 0x0003) { return "the cabinet is one of a set (flags 0x$($flags.ToString('x4')))" }
+    if ($cFiles -ne $Keys.Count) { return "the cabinet holds $cFiles entries; the File table has $($Keys.Count) rows" }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $at = [long]$coffFiles
+    for ($i = 0; $i -lt $cFiles; $i++) {
+        if ($at + 16 -ge $b.Length) { return "the cabinet's directory runs past its end" }
+        $iFolder = [BitConverter]::ToUInt16($b, [int]$at + 8)
+        $attribs = [BitConverter]::ToUInt16($b, [int]$at + 14)
+        $end = [Array]::IndexOf($b, [byte]0, [int]$at + 16)
+        if ($end -lt 0) { return "a name in the cabinet's directory has no end" }
+        $name = [Text.Encoding]::ASCII.GetString($b, [int]$at + 16, $end - ([int]$at + 16))
+        $at = $end + 1
+        if ($iFolder -ge $cFolders) { return "entry $i is in folder $iFolder of $cFolders (or continues across cabinets)" }
+        if ($attribs -band 0x80) { return "entry $i has a UTF-8 name" }
+        if ($name -cnotmatch '^[A-Za-z_][A-Za-z0-9_.]*$') { return "entry $i is named '$name', which is no File key" }
+        if (-not $seen.Add($name)) { return "the cabinet holds '$name' more than once" }
+        if ($Keys -cnotcontains $name) { return "the cabinet holds '$name', which is not a File key" }
+    }
+    return $null
+}
+
 $failures = 0
 function Expect($cond, $what) {
     if ($cond) { Write-Ok $what } else { Write-Host "[FAIL] $what" -ForegroundColor Red; $script:failures++ }
@@ -529,6 +569,7 @@ Expect $caSigned "$caBinary is validly signed by the WiX Toolset (.NET Foundatio
 # is what ties the signature about to be made to the signed binaries.
 $media = Get-Rows "SELECT ``DiskId``, ``Cabinet`` FROM ``Media``" 2
 $fileRows = Get-Rows "SELECT ``File``, ``FileName`` FROM ``File``" 2
+$cabDirOk = $false
 $cabOk = $false
 $cabDir = Join-Path ([IO.Path]::GetTempPath()) "hkdfguard-msi-cab-$([guid]::NewGuid().ToString('N'))"
 try {
@@ -538,6 +579,9 @@ try {
         New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
         $cabPath = Join-Path $cabDir $cabStream
         Export-MsiStream -MsiPath $MsiPath -Table _Streams -Name $cabStream -OutPath $cabPath
+        $cabProblem = Test-CabinetDirectory -Path $cabPath -Keys @($fileRows | ForEach-Object { $_[0] })
+        if ($cabProblem) { throw $cabProblem }
+        $cabDirOk = $true
         & "$env:SystemRoot\System32\expand.exe" $cabPath "-F:*" $extractDir | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "expand.exe failed (exit $LASTEXITCODE)" }
         $cabOk = @(Get-ChildItem -File -LiteralPath $extractDir).Count -eq $fileRows.Count
@@ -561,7 +605,9 @@ try {
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $cabDir
 }
-Expect $cabOk "installs exactly the staged binaries, byte for byte"
+Expect $cabDirOk "the cabinet's directory names each File key once, and nothing else"
+# Judged only on a cabinet whose directory passed: otherwise it wasn't extracted.
+if ($cabDirOk) { Expect $cabOk "installs exactly the staged binaries, byte for byte" }
 
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
 [System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer) | Out-Null

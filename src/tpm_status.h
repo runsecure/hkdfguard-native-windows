@@ -46,4 +46,29 @@ namespace hkdfguard {
                 return false;
         }
     }
+
+    // Whether `status`, from opening the Platform Crypto Provider or a key
+    // on it, means this machine has no TPM device. The provider reports that
+    // in more than one way (NTE_DEVICE_NOT_READY among them, which a TPM that
+    // is there but not ready gives too), so a status that doesn't say so by
+    // itself is settled by asking TPM Base Services. False if that can't say.
+    inline bool MeansNoTpmDevice(long status) noexcept {
+        if (status == TBS_E_TPM_NOT_FOUND || status == NTE_DEVICE_NOT_FOUND) {
+            return true;
+        }
+        // Loaded by name from System32 rather than linked: it is needed only
+        // when the Platform Crypto Provider can't be opened.
+        HMODULE tbs = LoadLibraryExW(L"tbs.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (tbs == nullptr) {
+            return false;
+        }
+        using GetDeviceInfo = UINT32(WINAPI *)(UINT32 size, PVOID info);
+        // Through void*: a direct cast between function types draws C4191.
+        const auto query = reinterpret_cast<GetDeviceInfo>(reinterpret_cast<void *>(GetProcAddress(tbs, "Tbsi_GetDeviceInfo")));
+        UINT32 info[4] = {}; // TPM_DEVICE_INFO: structVersion, tpmVersion, tpmInterfaceType, tpmImpRevision
+        const bool none = query != nullptr &&
+                          query(sizeof(info), info) == static_cast<UINT32>(TBS_E_TPM_NOT_FOUND);
+        FreeLibrary(tbs);
+        return none;
+    }
 } // namespace hkdfguard

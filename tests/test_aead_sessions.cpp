@@ -1050,6 +1050,30 @@ void KeyFileRootsChecks() {
               Contains(events[0].text, L"Roots in force: \"" + keys + L"\""),
           "audit: hkdfguard_open_file's 2003 names the file and the roots in force");
 
+    // The other refusals that point at tampering are 2003 too, from either
+    // open call, as Linux's key_file_refused (remediation KEY-10); a setup
+    // mistake writes nothing.
+    for (const auto& [code, says] : std::vector<std::pair<int32_t, std::wstring>>{
+             {HKDFGUARD_ERR_FILE_UNTRUSTED, L"could be written or replaced"},
+             {HKDFGUARD_ERR_FILE_MALFORMED, L"not a well-formed wrapped payload"},
+             {HKDFGUARD_ERR_FILE_TOO_SHORT, L"not a well-formed wrapped payload"},
+             {HKDFGUARD_ERR_FILE_TOO_LONG, L"not a well-formed wrapped payload"}}) {
+        for (const auto& [op, name] : {std::pair{hkdfguard::AuditOp::OpenFile, L"hkdfguard_open_file"},
+                                       std::pair{hkdfguard::AuditOp::OpenSecretFile, L"hkdfguard_open_secret_file"}}) {
+            hkdfguard::LogKeyFileRefused(op, outside + L"\\a.key", code);
+            events = WithId(TakeEvents(), 2003);
+            Check(events.size() == 1 && events[0].type == EVENTLOG_WARNING_TYPE &&
+                      Contains(events[0].text, std::wstring(name) + L" refused key file \"" + outside + L"\\a.key\": ") &&
+                      Contains(events[0].text, L"(" + std::to_wstring(code) + L")") && Contains(events[0].text, says),
+                  "audit: " + Utf8(name) + " writes 2003 for a key file refused with" + Code(code));
+        }
+    }
+    for (const int32_t code : {HKDFGUARD_ERR_FILE_NOT_FOUND, HKDFGUARD_ERR_FILE_ACCESS_DENIED, HKDFGUARD_ERR_FILE_IO,
+                               HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS}) {
+        hkdfguard::LogKeyFileRefused(hkdfguard::AuditOp::OpenFile, outside + L"\\a.key", code);
+        Check(TakeEvents().empty(), "audit: LogKeyFileRefused writes nothing for" + Code(code));
+    }
+
     hkdfguard::SetTestKeyFileRootsOverride(Roots{TestKeyRoot()});
     hkdfguard::SetTestSecurityModelOverride(std::nullopt);
     TakeEvents();

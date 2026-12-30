@@ -31,6 +31,7 @@
 //   7. Creating a version 2 KEK is refused (KEK_ACCESS_DENIED).
 #include "hkdfguard.h"
 #include "hkdf_errors.h"
+#include "tpm_status.h" // TBS_E_SERVICE_DISABLED
 #include "kek_v2.h"
 #include "policy.h"
 #include "sp800_108.h"
@@ -455,6 +456,45 @@ void ElevatedChecks() {
         Check(DeleteV2Kek(fb_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId), "fallback: test KEK removed");
     });
     hkdfguard::SetTestV2TpmUnusable(std::nullopt);
+    hkdfguard::SetTestPolicyOverride(std::nullopt);
+
+    // A Platform Crypto Provider that can't be opened is "no usable TPM" -
+    // so PreferTpm may fall back - only for a status that says so, or when
+    // TPM Base Services find no device. A TPM that is merely not ready must
+    // fail the create and the wrap, never leave a software KEK beside its own
+    // (remediation KEK-9). The open is simulated; whether a device is there
+    // is asked of this machine's TBS, so the expectation follows HasTpm().
+    const std::wstring open_service = L"hkdfguardwin.test.v2.openfault";
+    Guarded("6. the provider open fails", [&] {
+        DeleteV2Kek(open_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId);
+        hkdfguard::SetTestPolicyOverride(hkdfguard::KeyStoragePolicy::PreferTpm);
+        hkdfguard::SetTestV2TpmOpenStatus(NTE_DEVICE_NOT_READY);
+        const int code = CodeOf([&] { hkdfguard::CreateV2Kek(open_service); });
+        const bool software = hkdfguard::InspectV2Kek(open_service, hkdfguard::kProviderTypeSoftware).state == State::Valid;
+        if (HasTpm()) {
+            Check(code == HKDFGUARD_ERR_PROVIDER_ERROR && !software,
+                  "KEK-9: PreferTpm, TPM present but its provider not ready: create fails with PROVIDER_ERROR and "
+                  "makes no software KEK (code " + std::to_string(code) + ")");
+        } else {
+            Check(code == HKDFGUARD_OK && software,
+                  "KEK-9: PreferTpm, no TPM device (TBS confirms), provider open failing: create falls back to "
+                  "software (code " + std::to_string(code) + ")");
+        }
+        hkdfguard::SetTestV2TpmOpenStatus(TBS_E_SERVICE_DISABLED);
+        Check(CodeOf([&] { hkdfguard::CreateV2Kek(open_service); }) == HKDFGUARD_OK &&
+                  hkdfguard::InspectV2Kek(open_service, hkdfguard::kProviderTypeSoftware).state == State::Valid,
+              "KEK-9: PreferTpm, TPM Base Services disabled: create falls back to software");
+        if (HasTpm()) {
+            hkdfguard::SetTestV2TpmOpenStatus(NTE_DEVICE_NOT_READY);
+            Check(CodeOf([&] { hkdfguard::OpenV2KekForWrap(open_service); }) == HKDFGUARD_ERR_PROVIDER_ERROR,
+                  "KEK-9: PreferTpm, TPM present but not ready: wrap fails rather than using the software KEK");
+        }
+        hkdfguard::SetTestV2TpmOpenStatus(std::nullopt);
+        hkdfguard::SetTestPolicyOverride(std::nullopt);
+        Check(DeleteV2Kek(open_service, hkdfguard::kProviderTypeSoftware, hkdfguard::kCurrentKeyId),
+              "KEK-9: test KEK removed");
+    });
+    hkdfguard::SetTestV2TpmOpenStatus(std::nullopt);
     hkdfguard::SetTestPolicyOverride(std::nullopt);
 
     // With a TPM KEK in place, PreferTpm's create re-verifies it. A provider

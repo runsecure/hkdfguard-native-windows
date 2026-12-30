@@ -1010,6 +1010,17 @@ namespace hkdfguard {
         if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_IO, "path is a directory");
         }
+        // Nor may it have a second name. A hard link is not a reparse point,
+        // and GetFinalPathNameByHandle reports the name the handle was opened
+        // by, so neither the walk nor the roots check can see one: a link
+        // made inside a key root to a key file kept elsewhere on the volume -
+        // an old one, or one outside KeyRootPaths - would be judged by that
+        // file's own, trusted security and read as if it lived here
+        // (remediation KEY-9). A key file never legitimately has two names,
+        // and the CLI refuses to write over one that does.
+        if (info.nNumberOfLinks != 1) {
+            throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED, "path has more than one name (a hard link)");
+        }
         // And the file's own name. Short names are refused rather than
         // accepted: they are a second, auto-generated name for the same file,
         // and a check that matches one spelling can miss the other.

@@ -8,12 +8,14 @@
 #include "policy.h"   // LoadSecurityModel
 
 #include <windows.h>
+#include <aclapi.h> // SetSecurityInfo - resetting the key-management lock's DACL
 #include <bcrypt.h> // BCryptGenRandom - temporary file names
 #include <sddl.h>   // ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertSidToStringSidW
 
 #include <winternl.h> // IO_STATUS_BLOCK, FILE_INFORMATION_CLASS, RtlNtStatusToDosError
 
 #include <cstring>
+#include <memory>
 #include <thread>
 
 // ntdll's, documented (ntifs.h) but not declared by winternl.h: the rename
@@ -55,6 +57,31 @@ namespace hkdfguard::delivery {
         std::string HowToCreate() {
             return "Repair HkdfGuard, which creates both, or run `hkdfguard setup-delivery-dirs` from an elevated "
                    "prompt";
+        }
+
+        // OpenRelative for an existing file someone else can read, so could
+        // hold an oplock on: a deployer can read the delivery key files and
+        // everything in state\. FILE_COMPLETE_IF_OPLOCKED makes an oplock
+        // break the holder never acknowledges a sharing violation instead of
+        // a wait that lasts as long as they like, and a sharing violation is
+        // retried briefly, for a backup or scanning tool that has the file
+        // open for a moment, as key_file.cpp does for key files (remediation
+        // DEL-4, KEY-3). So a deployer can make an administrator's command
+        // fail, never hang. The error is the last open's.
+        bool OpenUnheld(HANDLE parent, const std::wstring &name, ACCESS_MASK access, ULONG share, ULONG disposition,
+                        ULONG options, PSECURITY_DESCRIPTOR sd, Handle &out, DWORD &error) {
+            constexpr int kSharingRetries = 3;
+            constexpr auto kSharingRetryDelay = std::chrono::milliseconds(50);
+            for (int attempt = 0;; ++attempt) {
+                if (OpenRelative(parent, name, access, share, disposition, options | FILE_COMPLETE_IF_OPLOCKED, sd, out,
+                                 error)) {
+                    return true;
+                }
+                if (error != ERROR_SHARING_VIOLATION || attempt == kSharingRetries) {
+                    return false;
+                }
+                std::this_thread::sleep_for(kSharingRetryDelay);
+            }
         }
 
         // `handle` is a regular file, not a folder and not a reparse point
@@ -147,6 +174,13 @@ namespace hkdfguard::delivery {
                 why = "it could not be put in place: " + Win32Text(error);
                 return error;
             }
+            // Flushed again now that it has its final name, so the rename
+            // itself reaches storage, as spec 5.3 asks ("fsync of the
+            // directory"; on NTFS the handle's flush commits the metadata
+            // change too). Best effort: the file is already in place, and
+            // reporting failure now would say a delivery wasn't recorded when
+            // it was (remediation DEL-6).
+            static_cast<void>(FlushFileBuffers(file.get()));
             return ERROR_SUCCESS;
         }
 
@@ -155,8 +189,8 @@ namespace hkdfguard::delivery {
         bool RemoveChild(HANDLE folder, const std::wstring &name, std::string &why) {
             Handle file;
             DWORD error = 0;
-            if (!OpenRelative(folder, name, DELETE, kShareAll, FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr, file,
-                              error)) {
+            if (!OpenUnheld(folder, name, DELETE, kShareAll, FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr, file,
+                            error)) {
                 if (NotFound(error)) {
                     return false;
                 }
@@ -345,8 +379,8 @@ namespace hkdfguard::delivery {
         const std::string what = "delivery key file " + Utf8(path_ + L"\\" + name);
         Handle file;
         DWORD error = 0;
-        if (!OpenRelative(chain_.parent(), name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
-                          FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
+        if (!OpenUnheld(chain_.parent(), name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
+                        FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
             if (NotFound(error)) {
                 return std::nullopt;
             }
@@ -404,27 +438,46 @@ namespace hkdfguard::delivery {
 
     FileLock DeliveryDir::LockKeyManagement() const {
         const std::wstring path = path_ + L"\\" + kKeyManagementLockName;
+        const std::string what = "the key-management lock " + Utf8(path);
         const std::wstring sddl = KeyManagementLockSddl();
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        PSECURITY_DESCRIPTOR raw_sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &raw_sd, nullptr)) {
             Fail(HKDFGUARD_ERR_INTERNAL_ERROR, "the lock file's security descriptor could not be built");
+        }
+        const std::unique_ptr<void, decltype(&LocalFree)> sd(raw_sd, &LocalFree);
+        BOOL present = FALSE;
+        BOOL defaulted = FALSE;
+        PACL dacl = nullptr;
+        if (!GetSecurityDescriptorDacl(sd.get(), &present, &dacl, &defaulted) || !present || dacl == nullptr) {
+            Fail(HKDFGUARD_ERR_INTERNAL_ERROR, "the lock file's security descriptor has no DACL");
         }
         Handle file;
         DWORD error = 0;
-        const bool opened = OpenRelative(chain_.parent(), kKeyManagementLockName, GENERIC_READ, kShareAll, FILE_OPEN_IF,
-                                         FILE_NON_DIRECTORY_FILE, sd, file, error);
-        LocalFree(sd);
-        if (!opened) {
+        if (!OpenUnheld(chain_.parent(), kKeyManagementLockName, GENERIC_READ | READ_CONTROL | WRITE_DAC, kShareAll,
+                        FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, sd.get(), file, error)) {
             if (error == ERROR_ACCESS_DENIED) {
                 Fail(HKDFGUARD_ERR_KEK_ACCESS_DENIED,
                      "the delivery directory's key-management lock " + Utf8(path) +
                          " can't be opened by this account: only an elevated administrator manages delivery keys");
             }
-            Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "the key-management lock " + Utf8(path) + ": " + Win32Text(error));
+            Fail(HKDFGUARD_ERR_PROVIDER_ERROR, what + ": " + Win32Text(error));
         }
-        const std::string what = "the key-management lock " + Utf8(path);
         RequireRegularFile(file.get(), what);
         CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::KekAdmins, what + " can't be trusted: it");
+        // The descriptor above applies only when this call creates the file.
+        // One that was already there - restored from a backup, or copied -
+        // can carry the directory's inherited ACL, which lets deployers read
+        // it, and a read handle is all LockFileEx needs to hold the lock
+        // against every administrator. CheckObjectTrust looks at writers
+        // only, so the DACL is set again here, on the handle, every time
+        // (remediation DEL-5). A handle opened before this keeps its access,
+        // so a lock already held this way still times out, once.
+        const DWORD set = SetSecurityInfo(file.get(), SE_FILE_OBJECT,
+                                          DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+                                          nullptr, dacl, nullptr);
+        if (set != ERROR_SUCCESS) {
+            Fail(HKDFGUARD_ERR_PROVIDER_ERROR, what + ": its permissions could not be reset: " + Win32Text(set));
+        }
         return Acquire(std::move(file), path, "the delivery directory's key-management lock");
     }
 
@@ -478,8 +531,8 @@ namespace hkdfguard::delivery {
         const std::string what = "replay state file " + Utf8(path_ + L"\\" + name);
         Handle file;
         DWORD error = 0;
-        if (!OpenRelative(handle_.get(), name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
-                          FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
+        if (!OpenUnheld(handle_.get(), name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
+                        FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
             if (NotFound(error)) {
                 return std::nullopt;
             }
@@ -515,8 +568,8 @@ namespace hkdfguard::delivery {
         const std::string what = "delivery lock file " + Utf8(path);
         Handle file;
         DWORD error = 0;
-        if (!OpenRelative(handle_.get(), name, GENERIC_READ, kShareAll, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, nullptr,
-                          file, error)) {
+        if (!OpenUnheld(handle_.get(), name, GENERIC_READ, kShareAll, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, nullptr,
+                        file, error)) {
             if (error == ERROR_ACCESS_DENIED) {
                 Fail(HKDFGUARD_ERR_FILE_ACCESS_DENIED,
                      what + " can't be opened by this account. Whoever delivers an envelope must be able to write "

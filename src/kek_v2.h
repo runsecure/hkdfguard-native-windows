@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tpm_status.h" // MeansNoTpmDevice
 #include "secure_buffer.h" // SecureBuffer<N>
 #include "sp800_108.h"     // kWrapLabel
 #include "wire_format.h"   // kFingerprintLen, kHeaderLen
@@ -150,7 +151,7 @@ namespace hkdfguard {
     // in more than one way (NTE_DEVICE_NOT_READY among them, which a TPM that
     // is there but not ready gives too), so a status that doesn't say so by
     // itself is settled by asking TPM Base Services. False if that can't say.
-    bool MeansNoTpmDevice(long status) noexcept;
+    // Defined in tpm_status.h, which version 1 shares.
 
     // The names of the service's version 2 KEKs: in the Platform Crypto
     // Provider, and in the Microsoft Software KSP. Version 1's name with a
@@ -180,6 +181,12 @@ namespace hkdfguard {
     // open from now on (counting from 1) fails as if the TPM were unusable;
     // every other open is real. std::nullopt clears it.
     void SetTestV2TpmFailOpenAt(std::optional<int> nth);
+
+    // Test-only seam, same scope: while set, every Platform Crypto Provider
+    // open reports `status` (a SECURITY_STATUS) instead of opening, judged as
+    // a real one is: unusable, so PreferTpm may fall back, only for a "no
+    // usable TPM" status (remediation KEK-9). std::nullopt clears it.
+    void SetTestV2TpmOpenStatus(std::optional<long> status);
 
     // Test-only seam, same scope: while set, creating a TPM KEK doesn't
     // call NCryptFinalizeKey but reports `status` (a SECURITY_STATUS) in

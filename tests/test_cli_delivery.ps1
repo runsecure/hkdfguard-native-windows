@@ -185,6 +185,7 @@ try {
     [System.IO.File]::WriteAllBytes($derPub, (From-Hex $vectors.signer.public_key_der))
     $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $rawPub)
     Check (($r.ExitCode -eq 0) -and ($r.Out.Trim() -eq $vectors.signer.fingerprint)) "delivery-signer fingerprint of the raw key is the vectors' fingerprint, alone on stdout"
+    Check ($r.Err -match "compare this fingerprint with the one the pipeline's owner gave you") "and stderr tells the operator to compare it out of band (CLI-8)"
     $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $derPub)
     Check (($r.ExitCode -eq 0) -and ($r.Out.Trim() -eq $vectors.signer.fingerprint)) "and of the DER SubjectPublicKeyInfo the same"
     $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $derPub, "-sn", "Com.Company.Orders")

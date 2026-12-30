@@ -88,3 +88,19 @@ hkdfguard_add_version_resource(hkdfguard-cli "HkdfGuard provisioning tool" "hkdf
 # Same hardening as the DLL (see hkdfguard_apply_hardening in the root
 # CMakeLists.txt): this tool runs elevated and handles the plaintext DEK.
 hkdfguard_apply_hardening(hkdfguard-cli)
+
+# Its static imports load from its own folder (HkdfGuard.dll) and System32
+# only (LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32),
+# never from the current folder or PATH: it runs elevated and as SYSTEM,
+# often from a folder others can write (remediation CLI-7). wmain then
+# restricts later loads to System32. Not for an ASan build, whose binaries
+# import the ASan runtime from the toolset's folder. scripts/Build-Dist.ps1
+# checks the released tool carries it.
+if(MSVC AND NOT HKDFGUARD_ENABLE_ASAN)
+    target_link_options(hkdfguard-cli PRIVATE /DEPENDENTLOADFLAG:0xA00)
+    # So, as in a release, HkdfGuard.dll sits beside the tool in the build
+    # tree: the tool no longer finds it on PATH.
+    add_custom_command(TARGET hkdfguard-cli POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:hkdfguard> $<TARGET_FILE_DIR:hkdfguard-cli>
+        VERBATIM)
+endif()

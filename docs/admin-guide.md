@@ -90,12 +90,12 @@ Get-Content "$msi.sha256"
 ```
 
 Each release also carries a build provenance attestation, which shows that the file was
-built by this repository's release workflow. If you have the GitHub CLI installed, you can
+built by this repository's signing workflow (`sign.yml`, which the release workflow calls). If you have the GitHub CLI installed, you can
 check it with:
 
 ```powershell
 gh attestation verify $msi --repo runsecure/hkdfguard-native-windows `
-    --signer-workflow runsecure/hkdfguard-native-windows/.github/workflows/release.yml `
+    --signer-workflow runsecure/hkdfguard-native-windows/.github/workflows/sign.yml `
     --source-ref refs/tags/<tag>
 ```
 
@@ -614,13 +614,21 @@ $exe = "C:\Program Files\HkdfGuard\v1\hkdfguard.exe"
 to the pipeline; neither is secret. Running `create` again returns the existing key.
 `delivery-key show` writes it out again at any time.
 
-Pin the pipeline's signer key: the pipeline gives you its fingerprint, or its public key
-file, for which `delivery-signer fingerprint` prints the command:
+Pin the pipeline's signer key. The pin is the only thing that makes this machine trust the
+signer, so get the fingerprint from the pipeline's owner over a channel you already trust
+(not alongside the public key file). If you have the public key file,
+`delivery-signer fingerprint` prints the command; compare the fingerprint in it with the
+one the pipeline gave you before you run it. A public key file proves nothing by itself:
+anyone who could change it, or the folder it is in, would choose whom you pin.
 
 ```powershell
 & $exe delivery-signer fingerprint --public-key signer.pub -sn myapp
-reg add HKLM\Software\Policies\HkdfGuard\PinnedSigners /v myapp /t REG_MULTI_SZ /d <fingerprint> /f
+reg add HKLM\Software\Policies\HkdfGuard\PinnedSigners /v myapp /t REG_MULTI_SZ /d <fingerprint>
 ```
+
+The command has no `/f`. If the service already pins a signer, `reg` asks before it
+replaces the value. Answer no, and add the new fingerprint to the existing list instead
+(for example with `regedit`, or `reg add` with every fingerprint, separated by `\0`).
 
 ### In the pipeline
 
@@ -1137,7 +1145,7 @@ User field is the calling account.
 | 1005 | Warning | A process read a key file under the **developer** security model, which trusts the caller's own key files. Logged once per process. **Investigate** on any production machine and remove `SecurityModel`. |
 | 2000 | Warning | Access denied: an unauthorized account used a KEK, or provisioning ran without elevation. |
 | 2002 | Error | An existing KEK has an access list this library would never create. **Investigate.** |
-| 2003 | Warning | Unwrap rejected a tampered, corrupted or misdirected payload, or one of the payload version this machine doesn't use. Also: a key file was refused as outside every [`KeyRootPaths`](#keyrootpaths) folder (`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`, naming the file and the roots), or by a session as untrusted or malformed. |
+| 2003 | Warning | Unwrap rejected a tampered, corrupted or misdirected payload, or one of the payload version this machine doesn't use. Also: a key file was refused as outside every [`KeyRootPaths`](#keyrootpaths) folder (`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`, naming the file and the roots), or as untrusted or malformed by a session, `hkdfguard_open_file` or `hkdfguard_open_secret_file` (for those two, also as too short or too long to be a payload). A key file refused as untrusted can mean someone replaced it, or changed the permissions of its folder. |
 | 2004 | Error | Policy is misconfigured (`KeyStoragePolicy`, `ClassicalMode`, `SecurityModel`, `KeyUseGroups` or a `Session*` value), so calls fail. |
 | 2005 | Error | The key store or cryptography layer failed. Also: a session's keys couldn't be locked into RAM (raise the working set - see [Locked memory and the working set](#locked-memory-and-the-working-set)), or `SessionUseVbsEnclave` is `1`. |
 | 2006 | Error | An application asked the library to read a key file that looks like an *unwrapped* key (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so it may be a plaintext key on disk. The event names the file; none of its contents are logged. **Investigate**, remove the file and re-mint that DEK. |

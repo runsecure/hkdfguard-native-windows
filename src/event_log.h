@@ -111,6 +111,18 @@ namespace hkdfguard {
     // KeyRootPaths. The file was not opened.
     void LogKeyFileOutsideRoots(AuditOp op, const std::wstring &path, const std::wstring &roots) noexcept;
 
+    // `op` - OpenFile or OpenSecretFile - refused `path` for a reason that
+    // points at tampering rather than a setup mistake: 2003, warning, for
+    // HKDFGUARD_ERR_FILE_UNTRUSTED (someone the security model doesn't trust
+    // could have written or replaced it, or the path is a link, a second
+    // name, a short name or not local) and for a file that isn't a
+    // well-formed payload (FILE_MALFORMED, FILE_TOO_SHORT, FILE_TOO_LONG),
+    // as Linux's key_file_refused writes them (remediation KEY-10). Other
+    // codes write nothing here: FILE_PLAINTEXT_KEY has LogPlaintextKeyFile,
+    // FILE_OUTSIDE_ROOTS LogKeyFileOutsideRoots, and a missing or unreadable
+    // file is a setup mistake. Names the file; none of its contents are logged.
+    void LogKeyFileRefused(AuditOp op, const std::wstring &path, int32_t code) noexcept;
+
     // This process has just made its (`calls` + 1)th setup call
     // (hkdfguard_create_kek / hkdfguard_kek_exists), each held to at least
     // `floor_ms`: the signature of a caller looping on them. Logged once

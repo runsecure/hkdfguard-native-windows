@@ -216,16 +216,20 @@ foreach ($bin in $dllPath, $cliPath) {
         $missing += "EH continuation table (/guard:ehcont)"
     }
     # The DLL's own imports load from System32 only (/DEPENDENTLOADFLAG:0x800,
-    # LOAD_LIBRARY_SEARCH_SYSTEM32), never from its host's folder. Not the
-    # CLI, which loads HkdfGuard.dll from its own folder.
+    # LOAD_LIBRARY_SEARCH_SYSTEM32), never from its host's folder. The CLI's
+    # from its own folder and System32 (0xA00), since it loads HkdfGuard.dll
+    # from its own folder; never from the current folder or PATH (CLI-7).
     $isDll = $bin -eq $dllPath
     if ($isDll -and $loadConfig -notmatch "0800 Dependent Load Flag") {
         $missing += "dependent load flag 0x800 (/DEPENDENTLOADFLAG, imports from System32 only)"
     }
+    if (-not $isDll -and $loadConfig -notmatch "0A00 Dependent Load Flag") {
+        $missing += "dependent load flag 0xA00 (/DEPENDENTLOADFLAG, imports from its own folder and System32 only)"
+    }
     if ($missing.Count -gt 0) {
         throw "$name is missing exploit mitigations: $($missing -join ', ')"
     }
-    Write-Ok "$name has: $($requiredHeaderMarks -join ', ')$(if ($Arch -eq 'x64') { ', EH continuation table' })$(if ($isDll) { ', imports from System32 only' })"
+    Write-Ok "$name has: $($requiredHeaderMarks -join ', ')$(if ($Arch -eq 'x64') { ', EH continuation table' })$(if ($isDll) { ', imports from System32 only' } else { ', imports from its own folder and System32 only' })"
 }
 
 # ---- Stage the dist folder --------------------------------------------------

@@ -1,6 +1,7 @@
 #include "ecdh_hkdf.h"
 #include "hkdf_errors.h"
 #include "hash_to_curve.h" // PayloadEcdhPoint - H(salt)
+#include "ct_classify.h"   // CtAllZero
 #include "reveal_staging.h" // Staging, StackStaging, HKDFGUARD_REVEAL_PROBE
 #include <windows.h>
 #include <bcrypt.h>
@@ -141,6 +142,14 @@ namespace hkdfguard {
                 out.data(), static_cast<DWORD>(out.size()), &result_len, 0);
             if (status != ERROR_SUCCESS || result_len != out.size()) {
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "NCryptDeriveKey(raw secret) failed");
+            }
+            // At most two points of P-256 have an x-coordinate of zero, so a
+            // genuine Z is zero with negligible chance: a zero Z is a provider
+            // that reported success without writing - and a key derived from
+            // it would be computable from the payload alone (remediation
+            // KEK-10).
+            if (ct::CtAllZero(out.data(), out.size())) {
+                throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "NCryptDeriveKey(raw secret) returned no output");
             }
         }
 

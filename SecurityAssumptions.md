@@ -256,9 +256,11 @@ administrator.
   have their own gate.
 - The default `PreferTpm` fallback to software is a **design decision**:
   the policy is the administrator's to set. It falls back only when the TPM
-  is provably unusable for the service: the TPM provider cannot be opened,
-  the TPM reports no device (`TBS_E_TPM_NOT_FOUND`, `NTE_DEVICE_NOT_FOUND`),
-  or the TPM key was confirmed absent (`NTE_BAD_KEYSET`) and creating it
+  is provably unusable for the service: the TPM provider cannot be opened
+  with a status from the same allow-list (below), or TPM Base Services
+  confirm there is no TPM device (`Tbsi_GetDeviceInfo`); the TPM reports no
+  device (`TBS_E_TPM_NOT_FOUND`, `NTE_DEVICE_NOT_FOUND`); or the TPM key was
+  confirmed absent (`NTE_BAD_KEYSET`) and creating it
   failed, with the partly-created key successfully deleted. Creating it
   counts only when the failing step's status says the TPM can't hold the KEK
   at all (`src/tpm_status.h`: `NTE_NOT_SUPPORTED`, `NTE_BAD_ALGID`, the two
@@ -268,7 +270,12 @@ administrator.
   hardware backed). A busy, locked-out or not-ready TPM while creating, or a
   property it couldn't report, fails the create with
   `HKDFGUARD_ERR_PROVIDER_ERROR` instead of leaving a permanent software KEK
-  (remediation KEK-8; owner decision, 2026-12-18). Internally these
+  (remediation KEK-8; owner decision, 2026-12-18). The same holds for a
+  provider that can't be opened at all: a TPM that is there but not ready,
+  TBS still starting, or any other status off the allow-list fails the
+  create, the wrap and the existence check with
+  `HKDFGUARD_ERR_PROVIDER_ERROR` (remediation KEK-9), in both payload
+  versions. Internally these
   are the only failures thrown as `TpmUnusableError`; the public code is
   still `HKDFGUARD_ERR_PROVIDER_ERROR`. Everything else propagates, including an
   *existing* TPM KEK that fails property verification, any other error while
@@ -543,7 +550,12 @@ use) are still granted by *name*, now restricted to local groups.
   (2026-10-07: the same source gains speculation barriers in the linked
   runtime on both). The workflow's install branch has not yet run on a
   hosted runner. ARM64 builds still get no shadow-stack or EH-continuation
-  equivalent.
+  equivalent. DLL search: `HkdfGuard.dll` imports from System32 only
+  (`/DEPENDENTLOADFLAG:0x800`), and `hkdfguard.exe` from its own folder and
+  System32 only (`0xA00`), then restricts every later load to System32
+  (`SetDefaultDllDirectories`) before it reads its arguments, so neither
+  loads a DLL from the current folder or `PATH` (remediation BLD-1, CLI-7).
+  `Build-Dist.ps1` checks both flags.
 - Only one TPM vendor/firmware has been exercised (section 4); other
   Platform Crypto Provider backends may exhibit different quirks. Payload
   version 2's TPM KEK (section 17), an HMAC-SHA-256 key in the Platform
@@ -558,9 +570,13 @@ use) are still granted by *name*, now restricted to local groups.
   (`tests/v2_provider_probe.cpp`) and the suites on one before relying on it
   there.
 - Release binaries and MSIs are Authenticode-signed through Azure Artifact
-  Signing (`scripts/ArtifactSigning.ps1`), by a release-workflow job in the
-  "release" environment that signs in to Azure over OIDC: no signing
-  certificate or password is stored in the repository. There is no unsigned
+  Signing (`scripts/ArtifactSigning.ps1`), by a job of
+  `.github/workflows/sign.yml` in the "release" environment that signs in to
+  Azure over OIDC: no signing certificate or password is stored in the
+  repository. `release.yml` runs as the tagged commit holds it, so it calls
+  `sign.yml` at the default branch, which holds the tag-signature check, and
+  Azure's federated credential matches only `sign.yml` at `main`
+  (`job_workflow_ref`), so no other workflow can obtain a signing token. There is no unsigned
   fallback - a release whose signing fails is not published. Every release
   also gets a GitHub build provenance attestation for the signed files
   (`gh attestation verify` with `--signer-workflow` and `--source-ref`, as the
@@ -969,8 +985,11 @@ a KEK.
 
 - **What isn't checked.** Folders that intermediate links point into are not
   walked: links anywhere in the path are refused outright, before anything
-  is opened through them. Neither are hard-link siblings: they share the
-  file's own ACL, which is checked.
+  is opened through them. A file with more than one name (a hard link) is
+  refused as `HKDFGUARD_ERR_FILE_UNTRUSTED` (remediation KEY-9): a link made
+  inside a key root to a key file kept elsewhere on the volume shares that
+  file's trusted ACL, and its name is inside the root, so no other check
+  would see it.
 - **Links to shares, verified 2026-10-19.** On this machine an unprivileged
   junction to `\??\UNC\...` or `\??\GLOBALROOT\Device\Mup\...` is stored by
   NTFS but refused by Windows on every open (`ERROR_INVALID_REPARSE_DATA`).
@@ -1137,6 +1156,14 @@ payload format change is needed.
   group can create files and folders in a key folder. They are owned by that member,
   who is not trusted, so they are refused; it lets them clutter the folder, not
   substitute a key file.
+- **Nested members can hold the key folder's writer lock.** `.hkdfguard.lock` grants
+  read to each deployer group, which is all `LockFileEx` needs, and Windows grants a
+  group's ACE to members of nested groups too. Such a member can hold the lock, so every
+  `wrap --force` and `rewrap` in that folder fails after 30 seconds for as long as they
+  keep it. Nothing can be substituted that way. Accepted (owner decision, 2026-12-29,
+  remediation CLI-6): granting the resolved direct members instead would need the lock
+  rebuilt whenever membership changes. `setup-key-dir` creates the lock as
+  Administrators, and a lock anyone else can open is refused.
 - **The delivery state directory** still trusts the deployer groups fully, as its
   installer ACL grants them Modify. A member of a nested group could delete or rewrite
   a service's replay state there. That is tracked separately from KEY-1.
@@ -1568,6 +1595,14 @@ seams, so a broken search can't pass.
 
 **Residual risk.**
 
+- **Session limits are per process, not per caller.** `SessionMaxSessions` and
+  `SessionMaxWrappedSessions` count every identity's sessions together. In a service
+  that impersonates its clients, one authorised client can hold every slot by calling
+  once per `SessionIdleSeconds`, and each network logon of the same user is a new
+  identity, so a new session. Other callers then get
+  `HKDFGUARD_ERR_SESSION_LIMIT_REACHED` until a slot is free. Accepted (owner decision,
+  2026-12-29): a per-identity cap would diverge from the shared spec. A service exposed
+  to many clients should raise the limits or open sessions under its own identity.
 - **A cached DEK is in memory for the life of its session**, by design (ADR-0003). Locked
   pages keep it out of the page file, but not out of hibernation files, and not from the
   kernel, SYSTEM or an administrator. The VBS enclave mode that would (spec §7.5) is not

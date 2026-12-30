@@ -7,6 +7,7 @@
 #include "reveal_staging.h" // HKDFGUARD_REVEAL_PROBE
 #include "sp800_108.h"
 #include "tpm_status.h"    // IsNoUsableTpmStatus
+#include "ct_classify.h"    // CtAllZero
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -33,6 +34,7 @@ namespace hkdfguard {
         std::optional<int> g_test_tpm_fail_open_at;
         int g_test_tpm_opens = 0;
         std::optional<SECURITY_STATUS> g_test_tpm_finalize_status;
+        std::optional<SECURITY_STATUS> g_test_tpm_open_status;
         TestV2KekOpener g_test_kek_opener;
 #endif
 
@@ -131,10 +133,29 @@ namespace hkdfguard {
                     }
                 }
 #endif
-                const SECURITY_STATUS status = NCryptOpenStorageProvider(provider.put(), MS_PLATFORM_CRYPTO_PROVIDER, 0);
+                SECURITY_STATUS status = ERROR_SUCCESS;
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+                if (g_test_tpm_open_status) {
+                    status = *g_test_tpm_open_status;
+                } else
+#endif
+                {
+                    status = NCryptOpenStorageProvider(provider.put(), MS_PLATFORM_CRYPTO_PROVIDER, 0);
+                }
                 if (status != ERROR_SUCCESS) {
-                    throw V2TpmUnusable("the Platform Crypto Provider can't be opened (" + Hex32(status) + ")",
-                                        MeansNoTpmDevice(status));
+                    // Unusable - so PreferTpm may fall back to software - only
+                    // when the status says this machine has no TPM that can
+                    // hold a KEK, the creation allow-list's rule (tpm_status.h,
+                    // KEK-8). Anything else - a TPM not ready yet, TBS
+                    // starting, low memory - fails: a software KEK made then
+                    // would sit beside a TPM KEK for good, and a wrap would
+                    // quietly use it (remediation KEK-9).
+                    const bool no_device = MeansNoTpmDevice(status);
+                    if (!no_device && !IsNoUsableTpmStatus(status)) {
+                        throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR,
+                                             ("the Platform Crypto Provider can't be opened (" + Hex32(status) + ")").c_str());
+                    }
+                    throw V2TpmUnusable("the Platform Crypto Provider can't be opened (" + Hex32(status) + ")", no_device);
                 }
                 return;
             }
@@ -264,6 +285,12 @@ namespace hkdfguard {
                 SecureZeroMemory(out, kPrfLen);
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "the software KEK's key derivation failed");
             }
+            // 32 zero bytes are what a derivation that reported success but
+            // wrote nothing leaves behind; as a key they would round-trip
+            // (remediation KEK-10). A real output is zero with chance 2^-256.
+            if (ct::CtAllZero(out, kPrfLen)) {
+                throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "the software KEK's key derivation returned no output");
+            }
         }
 
         // The TPM KEK's PRF: NCryptSignHash with the PCP's HMAC key is
@@ -282,6 +309,16 @@ namespace hkdfguard {
             if (status != ERROR_SUCCESS || got != kPrfLen) {
                 SecureZeroMemory(out, kPrfLen);
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, ("the TPM's HMAC failed (" + Hex32(status) + ")").c_str());
+            }
+            // The PCP has been seen to report success and 32 bytes without
+            // writing them (above). If it ever did so with a full buffer, the
+            // wrapping key and the fingerprint would both be zeros, and wrap,
+            // unwrap and the fingerprint check would all still agree - so
+            // anyone with the key file could unwrap it (remediation KEK-10).
+            // The destinations are zeroed before the call, so that is what an
+            // unwritten result looks like.
+            if (ct::CtAllZero(out, kPrfLen)) {
+                throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "the TPM's HMAC returned no output");
             }
         }
 
@@ -799,26 +836,6 @@ namespace hkdfguard {
         return OpenKek(service, kProviderTypeSoftware);
     }
 
-    bool MeansNoTpmDevice(long status) noexcept {
-        if (status == TBS_E_TPM_NOT_FOUND || status == NTE_DEVICE_NOT_FOUND) {
-            return true;
-        }
-        // Loaded by name from System32 rather than linked: HkdfGuard.dll
-        // compiles this file and never needs it.
-        HMODULE tbs = LoadLibraryExW(L"tbs.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (tbs == nullptr) {
-            return false;
-        }
-        using GetDeviceInfo = UINT32(WINAPI *)(UINT32 size, PVOID info);
-        // Through void*: a direct cast between function types draws C4191.
-        const auto query = reinterpret_cast<GetDeviceInfo>(reinterpret_cast<void *>(GetProcAddress(tbs, "Tbsi_GetDeviceInfo")));
-        UINT32 info[4] = {}; // TPM_DEVICE_INFO: structVersion, tpmVersion, tpmInterfaceType, tpmImpRevision
-        const bool none = query != nullptr &&
-                          query(sizeof(info), info) == static_cast<UINT32>(TBS_E_TPM_NOT_FOUND);
-        FreeLibrary(tbs);
-        return none;
-    }
-
     bool DeleteV2Kek(const std::wstring &service, uint8_t provider_type, uint32_t key_id) {
         if (provider_type != kProviderTypeTpm && provider_type != kProviderTypeSoftware) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "unknown provider type");
@@ -903,6 +920,10 @@ namespace hkdfguard {
     void SetTestV2TpmUnusable(std::optional<std::string> reason, bool no_device) {
         g_test_tpm_unusable = std::move(reason);
         g_test_tpm_no_device = no_device;
+    }
+
+    void SetTestV2TpmOpenStatus(std::optional<long> status) {
+        g_test_tpm_open_status = status;
     }
 
     void SetTestV2TpmFailOpenAt(std::optional<int> nth) {

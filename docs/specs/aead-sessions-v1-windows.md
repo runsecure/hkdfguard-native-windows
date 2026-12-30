@@ -237,14 +237,18 @@ describes. The seam that lowers the limits also clears the table.
 
 ### 6.4 Age limits on open sessions (spec §17.4)
 
-- Deadlines are stored after every refresh attempt that read the policy, whatever its
-  outcome.
+- Deadlines are stored as soon as a refresh attempt reads the policy, whatever its
+  outcome, and before it reaches the key file or the provider. An attempt that times out
+  or never returns has therefore already applied them.
+- A tick that counts an attempt as timed out reads the age policy itself, since no other
+  attempt starts while that one is out. A limit tightened meanwhile applies to the next
+  call, and a DEK past `PayloadMaxAgeSeconds` ends the session (remediation AEAD-10).
 - The age verdict comes before the key file is read, so a DEK past
   `PayloadMaxAgeSeconds` ends the session even when the key file or provider fails.
 - A session's idle clock starts when it is published, not when its open began. A slow
   open therefore cannot be ended as idle by its own first refresh (remediation AEAD-4).
 
-*Status:* implemented (remediation AEAD-3, §10).
+*Status:* implemented (remediation AEAD-3, AEAD-10, §10).
 
 ### 6.5 Key file roots (spec §10)
 
@@ -400,7 +404,7 @@ In order:
 | §5.1 | Relative paths keyed by working-directory identity | Done | AEAD-2 (with AEAD-5) |
 | §8, §16.9 | Budget entries created at first encryption, removed below 2^16 with their count carried | Done | AEAD-1 |
 | §17.1 | `dek_created_at` read only from authenticated bytes | Done | ABI-1 |
-| §17.4 | Age deadlines from every policy read; max age ends a failing session | Done | AEAD-3 |
+| §17.4 | Age deadlines from every policy read; max age ends a failing session | Done, including attempts that time out | AEAD-3, AEAD-10 |
 | §17.6 | `rewrap --fingerprint`, no-op refusal, 1016 after replacement, failure event | Done | Linux F1, F9 (not in the Windows brief) |
 | §17.6 | Mode rule | Done: the Windows equivalent in §8 item 8, with the exact-shape check | CLI-5 |
 | §17.7 | `old_provider` and Warning severity in 1016; the lower-provider warning (§7) | Done (1018) | Linux F7 (not in the Windows brief) |
@@ -413,6 +417,12 @@ the code.
 ---
 
 ## 11. Decisions
+
+Decided 2026-12-29 and recorded in `docs/agents/security-review-2026-12-29-remediation.md`:
+
+- **Session limits:** `SessionMaxSessions` and `SessionMaxWrappedSessions` stay
+  per process, across every identity, as the shared spec has them. No per-identity cap.
+  The consequence for impersonating services is in SecurityAssumptions §18.
 
 Decided 2026-12-18 and recorded in `docs/agents/security-review-2026-12-remediation.md`:
 

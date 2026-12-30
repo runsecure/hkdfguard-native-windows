@@ -5851,6 +5851,15 @@ namespace {
         } else {
             Printf(stdout, "%s\n", fingerprint.c_str());
         }
+        // Here the output is the trust anchor, and nothing authenticates the
+        // file it came from (ReadPublicFile checks no owner or DACL: a
+        // world-readable public key is normal). So the operator is told to
+        // check it against the value the pipeline gave out of band. On
+        // stderr, so stdout stays the fingerprint or command alone.
+        Printf(stderr,
+               "note: before pinning, compare this fingerprint with the one the pipeline's owner gave you "
+               "over a channel you trust; %s proves nothing by itself\n",
+               args.publicKey.c_str());
     }
 
     void RunSignerKey(SignerKeyArgs &args) {
@@ -6043,6 +6052,20 @@ namespace {
 // above. Never defined in the tool's own build.
 #ifndef HKDFGUARD_CLI_NO_WMAIN
 int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): process entry point
+    // First of all: every DLL loaded from now on - by this tool, or by a
+    // system component on its behalf (a key storage provider, netapi32,
+    // shell32) - comes from System32 alone, never from the current folder or
+    // PATH. This tool runs elevated and as SYSTEM, often from a folder other
+    // accounts can write, and the legacy search order would load a DLL
+    // planted there. HkdfGuard.dll, this tool's one import from its own
+    // folder, is already loaded (remediation CLI-7). The link flag
+    // /DEPENDENTLOADFLAG:0xA00 covers the static imports.
+    if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        Printf(stderr, "error: the DLL search path could not be restricted to System32 (%lu); refusing to run\n",
+               GetLastError());
+        return 1;
+    }
+
     // Before anything is read: this process holds a plaintext DEK (wrap), or
     // a secret (protect) or
     // a decrypted secret (decrypt), so it
