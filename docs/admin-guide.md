@@ -389,7 +389,9 @@ in it. The folder has its permissions from the moment it exists: owned by Admini
 nothing inherited, SYSTEM and Administrators full control, Users read, and
 `HkdfGuardDeployers` read and create files and folders (to write key files with `wrap`) in
 this folder and every subfolder, not on files - each key file `wrap` writes carries its own
-ACL.
+ACL. The `HkdfGuardDeployers` entry is added only under the production security model.
+The developer model doesn't trust a deployer group in a key folder, so there the group gets
+no access, and `setup-key-dir` says so.
 
 **It refuses a folder that already exists, and so should you.** Any local account can create
 `C:\HkdfGuardKeys` before you do. It then owns the folder, can leave key files in it, and

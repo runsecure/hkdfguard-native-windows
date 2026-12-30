@@ -494,8 +494,9 @@ namespace {
             L"                 made, changing nothing.\n"
             L"setup-key-dir    (host, elevated) creates a folder for key files, such as\n"
             L"                 C:\\HkdfGuardKeys, then one inside it for each application: owned by\n"
-            L"                 Administrators, read by Users, and HkdfGuardDeployers may create files\n"
-            L"                 in it. The folder above must exist. Refuses one that already exists.\n"
+            L"                 Administrators, read by Users, and (under the production security model)\n"
+            L"                 HkdfGuardDeployers may create files in it. The folder above must exist.\n"
+            L"                 Refuses one that already exists.\n"
             L"\n"
             L"The DEK is base64 of exactly 32 bytes, read from stdin or a file -- never\n"
             L"from a command-line argument or an environment variable, both of which are\n"
@@ -2327,16 +2328,19 @@ namespace {
                    "(see \"Where to keep key files\" in docs/admin-guide.md)";
         }
         // Never /setowner: taking over a folder another account made only
-        // makes it, and what that account left in it, look trusted.
+        // makes it, and what that account left in it, look trusted. The
+        // deployer group only under the production model, the only one that
+        // trusts it in a key folder.
+        const bool production = hkdfguard::LoadSecurityModel() == hkdfguard::SecurityModel::Production;
         return "; if another account made this folder, or could have put files in it, delete it and create it again "
                "with `" + std::string(kProgramNameNarrow) + " setup-key-dir --path \"" + folder + "\"`. If only its "
                "permissions are wrong, remove every other account's rights to it, from an elevated prompt:\n" +
                (explicitSid.empty() ? std::string()
                                     : "  icacls \"" + folder + "\" /remove:g " + explicitSid + "\n") +
                "  icacls \"" + folder + "\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "
-               "*S-1-5-32-545:(OI)(CI)RX HkdfGuardDeployers:(CI)(RX,WD,AD)\n"
-               "then check that `icacls \"" + folder + "\"` lists only SYSTEM, Administrators, Users (RX) and "
-               "HkdfGuardDeployers (RX,WD,AD), and "
+               "*S-1-5-32-545:(OI)(CI)RX" + (production ? " HkdfGuardDeployers:(CI)(RX,WD,AD)" : "") + "\n"
+               "then check that `icacls \"" + folder + "\"` lists only SYSTEM, Administrators" +
+               (production ? ", Users (RX) and HkdfGuardDeployers (RX,WD,AD)" : " and Users (RX)") + ", and "
                "that every folder above it passes too (see \"Where to keep key files\" in docs/admin-guide.md)";
     }
 
@@ -5726,6 +5730,9 @@ namespace {
         if (!deployers) {
             Printf(stderr, "note: this machine has no HkdfGuardDeployers group, so only administrators can write key "
                            "files there\n");
+        } else if (hkdfguard::LoadSecurityModel() != hkdfguard::SecurityModel::Production) {
+            Printf(stderr, "note: under the developer security model HkdfGuardDeployers is not trusted in a key "
+                           "folder, so it was given no access; only administrators can write key files there\n");
         }
     }
 

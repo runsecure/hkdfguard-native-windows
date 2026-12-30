@@ -58,7 +58,9 @@ namespace hkdfguard::delivery {
     // however right it looks: whoever made it may still hold a handle that
     // can change its permissions, or have left files in it. The folder above
     // must exist and pass the check the library makes of a folder above a key
-    // file. `deployers`: the HkdfGuardDeployers group's SID, or null.
+    // file. `deployers`: the HkdfGuardDeployers group's SID, or null; it is
+    // granted only under the production security model, the only one that
+    // trusts a deployer group in a key folder.
     // Throws HkdfGuardError as SetUpDeliveryDirs does, and FILE_UNTRUSTED if
     // `dir` exists.
     void CreateKeyDir(const std::wstring &dir, PSID deployers);

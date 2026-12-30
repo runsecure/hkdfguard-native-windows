@@ -389,9 +389,19 @@ try {
         $keyDir = Join-Path $testRoot "SetupKeys"
         $r = Run-Cli @("setup-key-dir", "--path", $keyDir)
         HostCheck (($r.ExitCode -eq 0) -and $r.Out.Contains("$keyDir`: created")) "host: setup-key-dir creates a key folder"
+        # The key files below are written there, so it is a key root too.
+        Set-TestKeyRootPaths -Roots @($workDir, (Join-Path $testRoot "Keys"), $keyDir)
         $keySddl = (Get-Acl -LiteralPath $keyDir).Sddl
         $keyLock = Join-Path $keyDir ".hkdfguard.lock"
         HostCheck ($keySddl.StartsWith("O:BA") -and $keySddl.Contains("D:P") -and $keySddl.Contains("(A;OICI;0x1200a9;;;BU)")) "host: it is owned by Administrators, protected, and Users may only read it (got $keySddl)"
+        if ($hasDeployers) {
+            # Granted to HkdfGuardDeployers only under the production model,
+            # which alone trusts the group in a key folder; under the
+            # developer model a grant would make the folder refuse its own
+            # key files, and the CLI says the group was left out.
+            $leftOut = $r.Err -match "under the developer security model HkdfGuardDeployers is not trusted"
+            HostCheck (($leftOut -and -not $keySddl.Contains(";0x1200af;")) -or (-not $leftOut -and $keySddl.Contains("(A;CI;0x1200af;"))) "host: HkdfGuardDeployers may create key files there only under the production model (got $keySddl)"
+        }
         HostCheck ((Test-Path -LiteralPath $keyLock) -and ((Get-Acl -LiteralPath $keyLock).Sddl -notmatch ";;;(WD|AU|BU|IU)\)")) "host: its writer lock is there, closed to every broad group"
         $r = Run-Cli @("setup-key-dir", "--path", $keyDir)
         HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "already exists") -and ((Get-Acl -LiteralPath $keyDir).Sddl -eq $keySddl)) "host: run again, it refuses the existing folder and changes nothing"

@@ -5,6 +5,7 @@
 #include "hkdf_errors.h"
 #include "key_file.h" // CheckObjectTrust, CheckKeyFileMedia, TrustScope
 #include "no_follow_open.h"
+#include "policy.h"   // LoadSecurityModel
 
 #include <windows.h>
 #include <aclapi.h> // GetSecurityInfo
@@ -474,6 +475,13 @@ namespace hkdfguard::delivery {
 
     void CreateKeyDir(const std::wstring &dir, PSID deployers) {
         const std::string shown = Utf8(dir);
+        // Only the production model trusts a deployer group to create key
+        // files (key_file.cpp, TrustedPrincipals); under the developer model
+        // a folder granting it would be refused by the very check below and
+        // by every read of a key file in it.
+        if (LoadSecurityModel() != SecurityModel::Production) {
+            deployers = nullptr;
+        }
         const std::wstring sddl = KeyDirSddl(deployers != nullptr ? SidText(deployers) : std::wstring());
         const LocalSd sd = SdFromSddl(sddl);
         FolderChain chain;

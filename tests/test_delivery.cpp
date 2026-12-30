@@ -1829,19 +1829,57 @@ namespace {
             RemoveDirectoryW(dir.c_str());
         }
 
-        // The key folder: made with its permissions, or not at all.
+        // The key folder: made with its permissions, or not at all. Under
+        // the developer model (in force here) the deployer group is given
+        // nothing: that model doesn't trust it in a key folder, so a folder
+        // granting it would refuse its own key files.
         {
             const std::wstring keys = root + L"\\Keys";
             const auto create = [&] { return CodeOf([&] { d::CreateKeyDir(keys, group); }); };
-            Check(create() == HKDFGUARD_OK && HasSecurity(keys, d::KeyDirSddl(group_sid), why),
-                  "a key folder is created with exactly its owner and permissions " + why);
-            Check(create() == HKDFGUARD_ERR_FILE_UNTRUSTED && HasSecurity(keys, d::KeyDirSddl(group_sid), why),
+            Check(create() == HKDFGUARD_OK && HasSecurity(keys, d::KeyDirSddl(L""), why),
+                  "a key folder is created with exactly its owner and permissions, and, under the developer model, "
+                  "no deployer group " + why);
+            Check(create() == HKDFGUARD_ERR_FILE_UNTRUSTED && HasSecurity(keys, d::KeyDirSddl(L""), why),
                   "one that exists is never adopted, even with the right permissions");
-            Check(CodeOf([&] { d::CreateKeyDir(keys + L"\\app", nullptr); }) == HKDFGUARD_OK &&
+            Check(CodeOf([&] { d::CreateKeyDir(keys + L"\\app", group); }) == HKDFGUARD_OK &&
                       HasSecurity(keys + L"\\app", d::KeyDirSddl(L""), why),
-                  "a folder inside it, with no deployer group, grants none " + why);
+                  "a folder inside it passes the check of the folder above " + why);
             RemoveDirectoryW((keys + L"\\app").c_str());
             RemoveDirectoryW(keys.c_str());
+            // Under the production model, with the real group (the only one
+            // that model trusts to create entries): granted, and a folder
+            // inside one that grants it still passes the check above it.
+            // Not under %TEMP%: the production model trusts no folder this
+            // account owns, and the profile is one. A folder at the drive
+            // root instead, owned by Administrators with nothing inherited.
+            if (deployers) {
+                const std::wstring prod_root = L"C:\\hkdfguard-setup-prod-" + std::to_wstring(GetCurrentProcessId());
+                const std::wstring prod_keys = prod_root + L"\\Keys";
+                PSECURITY_DESCRIPTOR prod_sd = nullptr;
+                bool made = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                                L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &prod_sd, nullptr) != FALSE;
+                if (made) {
+                    SECURITY_ATTRIBUTES attributes{sizeof(attributes), prod_sd, FALSE};
+                    made = CreateDirectoryW(prod_root.c_str(), &attributes) != FALSE;
+                    LocalFree(prod_sd);
+                }
+                Check(made, "test setup: a protected folder at the drive root for the production key folder");
+                hkdfguard::SetTestSecurityModelOverride(hkdfguard::SecurityModel::Production);
+                int prod_code = CodeOf([&] { d::CreateKeyDir(prod_keys, group); });
+                Check(prod_code == HKDFGUARD_OK && HasSecurity(prod_keys, d::KeyDirSddl(group_sid), why),
+                      "production: the key folder grants HkdfGuardDeployers create rights" + Code(prod_code) + " " +
+                          why);
+                prod_code = CodeOf([&] { d::CreateKeyDir(prod_keys + L"\\app", nullptr); });
+                Check(prod_code == HKDFGUARD_OK && HasSecurity(prod_keys + L"\\app", d::KeyDirSddl(L""), why),
+                      "production: a folder inside it, with no deployer group, grants none, and passes the check "
+                      "of the folder above" + Code(prod_code) + " " + why);
+                hkdfguard::SetTestSecurityModelOverride(hkdfguard::SecurityModel::Developer);
+                RemoveDirectoryW((prod_keys + L"\\app").c_str());
+                RemoveDirectoryW(prod_keys.c_str());
+                RemoveDirectoryW(prod_root.c_str());
+            } else {
+                std::printf("  skip  production key folder: no HkdfGuardDeployers group on this machine\n");
+            }
             Check(CodeOf([&] { d::CreateKeyDir(root + L"\\missing\\Keys", group); }) != HKDFGUARD_OK &&
                       !Exists(root + L"\\missing"),
                   "a missing folder above it is an error, not created");
