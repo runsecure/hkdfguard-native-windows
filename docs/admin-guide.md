@@ -491,6 +491,9 @@ any other key under the service's name: in the key store the `KeyStoragePolicy` 
 select, or of the other payload version. It never changes anything. It exits `0` when it
 got an answer and `1` when it couldn't tell, for example because access was denied.
 
+If the TPM, or Windows' TPM Base Services, is turned off, `status` still reports the software
+key store. It adds a note that the TPM could not be checked: a KEK may still be on it.
+
 ### Re-wrap key files under a new KEK
 
 `rewrap` moves a key file's DEK to the service's **current** KEK, with a new salt and
@@ -570,6 +573,10 @@ one: the library has no delete function.
   again.
 - If the service has a key in both the TPM and the software key store, `retire` won't
   choose between them. Run `status`, then add `--provider tpm` or `--provider software`.
+- If the TPM is turned off, `retire --fingerprint` still retires a matching KEK in the software
+  key store, and notes that the TPM could not be checked. `retire --corrupt` needs
+  `--provider software` as well. The service's delivery files are kept, because a KEK on the
+  TPM may still need them.
 - `retire` acts on the KEK of this machine's payload version. Add `--version 1` or
   `--version 2` to retire the other version's KEK, which `status` lists as unused.
 

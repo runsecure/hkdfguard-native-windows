@@ -16,6 +16,7 @@
 
 #include <cstring>
 #include <memory>
+#include <system_error>
 #include <thread>
 
 // ntdll's, documented (ntifs.h) but not declared by winternl.h: the rename
@@ -35,6 +36,9 @@ namespace hkdfguard::delivery {
         constexpr wchar_t kKeyManagementLockName[] = L".lock";
         constexpr std::chrono::milliseconds kLockWait{30'000};
         constexpr std::chrono::milliseconds kLockPoll{50};
+        // How long a replacing rename may wait for an oplock (SetRenameInformation).
+        // A holder that means to give it up does so in milliseconds.
+        constexpr DWORD kRenameWaitMs = 1'000;
         constexpr ULONG kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
@@ -296,11 +300,39 @@ namespace hkdfguard::delivery {
         info->RootDirectory = folder;
         info->FileNameLength = static_cast<DWORD>(name_bytes);
         std::memcpy(info->FileName, name.data(), name_bytes);
-        IO_STATUS_BLOCK io{};
-        const NTSTATUS status =
-            NtSetInformationFile(handle, &io, info, static_cast<ULONG>(buffer.size()),
-                                 static_cast<FILE_INFORMATION_CLASS>(kFileRenameInformation));
-        return status < 0 ? RtlNtStatusToDosError(status) : ERROR_SUCCESS;
+        return SetRenameInformation(handle, info, static_cast<ULONG>(buffer.size()), kFileRenameInformation);
+    }
+
+    DWORD SetRenameInformation(HANDLE handle, void *info, ULONG length, ULONG information_class) {
+        // The handle is synchronous, so the call itself blocks. It runs on a
+        // thread of its own, which this one can cancel.
+        NTSTATUS status = 0;
+        std::thread worker;
+        try {
+            worker = std::thread([&status, handle, info, length, information_class] {
+                IO_STATUS_BLOCK io{};
+                status = NtSetInformationFile(handle, &io, info, length,
+                                              static_cast<FILE_INFORMATION_CLASS>(information_class));
+            });
+        } catch (const std::system_error &) {
+            return ERROR_NOT_ENOUGH_MEMORY; // no thread: nothing was renamed
+        }
+        const HANDLE thread = worker.native_handle();
+        DWORD wait = kRenameWaitMs;
+        while (WaitForSingleObject(thread, wait) == WAIT_TIMEOUT) {
+            // Asked again until the thread ends: a request made while it
+            // isn't waiting in the rename finds nothing to cancel.
+            static_cast<void>(CancelSynchronousIo(thread));
+            wait = 50;
+        }
+        worker.join();
+        // The rename may still have won the race with the cancel, so only its
+        // own status says what happened.
+        if (status >= 0) {
+            return ERROR_SUCCESS;
+        }
+        const DWORD error = RtlNtStatusToDosError(status);
+        return error == ERROR_OPERATION_ABORTED ? ERROR_SHARING_VIOLATION : error;
     }
 
     std::chrono::milliseconds LockWait() {

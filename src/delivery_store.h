@@ -136,8 +136,20 @@ namespace hkdfguard::delivery {
     // `folder`, replacing an existing file when `replace` is set, through
     // NtSetInformationFile(FileRenameInformation) with `folder` as
     // RootDirectory: nothing is looked up by path. Returns the Win32 error.
-    // Shared with the CLI's `rewrap`.
+    // Waits for an oplock on the replaced file only as SetRenameInformation
+    // does. Shared with the CLI's `rewrap`.
     DWORD RenameThroughHandle(HANDLE handle, HANDLE folder, const std::wstring &name, bool replace);
+
+    // NtSetInformationFile for a rename: `info`, `length` bytes, is the
+    // FILE_RENAME_INFORMATION (or its Ex form) that `information_class`
+    // names. Returns the Win32 error.
+    //
+    // A replacing rename waits until whoever holds an oplock on the replaced
+    // file gives it up, and anyone who can read the file can hold one. Unlike
+    // an open, a rename has no FILE_COMPLETE_IF_OPLOCKED, so one still
+    // waiting after a second is cancelled: ERROR_SHARING_VIOLATION, as a
+    // refused open gives, with both files as they were (review finding W-2).
+    DWORD SetRenameInformation(HANDLE handle, void *info, ULONG length, ULONG information_class);
 
     // Removes a service's delivery files - both key files, the replay state
     // of its DEK and of its secrets, and its delivery lock - after its KEK was retired. Takes no lock.

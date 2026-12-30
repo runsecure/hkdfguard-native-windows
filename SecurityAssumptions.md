@@ -1009,6 +1009,12 @@ a KEK.
   handle the payload is read through. Restricting read access to the key file
   (`wrap --group`) and its folder limits who can do it. Test 24c checks that
   an unacknowledged batch oplock is refused within a bounded time.
+- **Replacing a held file (2026-12-30).** The same reader can make `wrap --force`,
+  `rewrap` and the delivery store fail to replace the file, but never hang. A
+  replacing rename waits for an oplock break and has no
+  `FILE_COMPLETE_IF_OPLOCKED`, so it is cancelled after one second
+  (`SetRenameInformation`) and reported as a sharing violation, with the old
+  file left whole. `test_cli_unit` checks it.
 - **Window between check and read.** A folder's ACL could in principle be
   widened between the check and the read, but only by someone who already
   holds `WRITE_DAC` on it, which is what was just checked for.

@@ -210,6 +210,26 @@ set_tests_properties(delivery_unsupported PROPERTIES
     TIMEOUT 600
 )
 
+# test_cli_unit compiles hkdfguard_cli.cpp into itself, with the same src/
+# files as the tool, to check what running hkdfguard.exe can't reach (see the
+# comment at the top of the .cpp).
+get_target_property(HKDFGUARD_CLI_SOURCES hkdfguard-cli SOURCES)
+list(FILTER HKDFGUARD_CLI_SOURCES INCLUDE REGEX "/src/[a-z0-9_]+\\.cpp$")
+add_executable(test_cli_unit test_cli_unit.cpp ${HKDFGUARD_CLI_SOURCES})
+target_include_directories(test_cli_unit PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+)
+target_compile_definitions(test_cli_unit PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
+target_link_libraries(test_cli_unit PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib
+    wer.lib shell32.lib ole32.lib)
+hkdfguard_apply_warnings(test_cli_unit)
+add_test(NAME cli_unit COMMAND test_cli_unit)
+set_tests_properties(cli_unit PROPERTIES
+    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+    TIMEOUT 300
+)
+
 # test_no_seams.ps1: none of the test seams (spec 11.3) is in HkdfGuard.dll
 # or hkdfguard.exe, checked against binaries built with them - which between
 # them hold every seam family's marker - so the search can't pass vacuously.

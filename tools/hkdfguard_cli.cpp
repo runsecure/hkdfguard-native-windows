@@ -141,7 +141,7 @@
 #include "delivery_policy.h" // EffectiveDeliveryKeyDir - setup-delivery-dirs
 #include "delivery_seal.h"   // SealUnsigned, SignEnvelope, AttachSignature
 #include "delivery_setup.h"  // SetUpDeliveryDirs - setup-delivery-dirs
-#include "delivery_store.h"  // RenameThroughHandle - rewrap's replacement of the key file
+#include "delivery_store.h"  // RenameThroughHandle, SetRenameInformation - replacing a key file
 #include "service_name.h"    // NormalizeService
 #include "status_names.h"    // StatusCodeName - decrypt's messages name the code
 #include "wire_format.h"     // kTotalLen
@@ -185,11 +185,6 @@
 #pragma comment(lib, "advapi32.lib")
 
 
-// ntdll's, documented (ntifs.h) but not declared by winternl.h: wrap
-// --force's replacing rename (RenameReplacingPosix).
-extern "C" NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock,
-                                                        PVOID FileInformation, ULONG Length,
-                                                        FILE_INFORMATION_CLASS FileInformationClass);
 namespace {
     constexpr wchar_t kProgramName[] = L"hkdfguard";
     // Narrow twin of kProgramName, for the tool's narrow (std::string)
@@ -249,6 +244,15 @@ namespace {
 
         explicit CliError(std::string m) : message(std::move(m)) {
         }
+    };
+
+    // The TPM can't be searched for a KEK because it, or TPM Base Services,
+    // is turned off (tpm_status.h's IsNoUsableTpmStatus): a lasting state, in
+    // which the library uses the software key store under PreferTpm. A KEK may
+    // still be on the TPM, so this is never "absent": FindKeks and FindV2Keks
+    // pass it on unless their caller says what it does about it.
+    struct TpmTurnedOffError : CliError {
+        using CliError::CliError;
     };
 
     // Renders a Win32 error code (from GetLastError(), or an NTSTATUS cast to
@@ -2523,7 +2527,8 @@ namespace {
     // FILE_RENAME_POSIX_SEMANTICS): the replaced file is unlinked, but a
     // handle already open on it - opened sharing delete - stays valid, so
     // its old contents can still be overwritten afterwards. A Win32 error,
-    // or ERROR_SUCCESS.
+    // or ERROR_SUCCESS; ERROR_SHARING_VIOLATION if someone holds an oplock on
+    // the replaced file and won't give it up (SetRenameInformation).
     DWORD RenameReplacingPosix(HANDLE staged, HANDLE folder, const std::wstring &name) {
         constexpr ULONG kFileRenameInformationEx = 65; // FILE_INFORMATION_CLASS, ntifs.h
         constexpr ULONG kReplaceIfExists = 0x00000001;  // FILE_RENAME_REPLACE_IF_EXISTS
@@ -2541,10 +2546,8 @@ namespace {
         info->RootDirectory = folder;
         info->FileNameLength = static_cast<ULONG>(name_bytes);
         std::memcpy(info->FileName, name.data(), name_bytes);
-        IO_STATUS_BLOCK io{};
-        const NTSTATUS status = NtSetInformationFile(staged, &io, info, static_cast<ULONG>(buffer.size()),
-                                                     static_cast<FILE_INFORMATION_CLASS>(kFileRenameInformationEx));
-        return status < 0 ? RtlNtStatusToDosError(status) : ERROR_SUCCESS;
+        return hkdfguard::delivery::SetRenameInformation(staged, info, static_cast<ULONG>(buffer.size()),
+                                                         kFileRenameInformationEx);
     }
 
     // Overwrites the first `size` bytes of the file open as `file` -
@@ -2857,8 +2860,9 @@ namespace {
         }
 
         // 3. Renamed over the old one. A reader that has the old file open
-        // without sharing delete (hkdfguard_open_file, for a moment) makes
-        // the rename fail; it is retried briefly. A volume without POSIX
+        // without sharing delete (hkdfguard_open_file, for a moment), or
+        // holds an oplock on it, makes the rename fail; it is retried
+        // briefly, never waited on for as long as they like. A volume without POSIX
         // rename semantics gets a plain replacing rename, which needs the
         // old file's handle closed first, so its contents can't be
         // overwritten afterwards.
@@ -3209,7 +3213,8 @@ namespace {
     // (NTE_BAD_KEYSET), or - TPM only - this machine has no TPM device, so
     // nothing can be stored on it. Anything else (access denied, a TPM that is
     // busy, errors or can't be opened) throws: a key may well
-    // be there, and "can't tell" must never be reported as "absent".
+    // be there, and "can't tell" must never be reported as "absent". A TPM
+    // that is turned off throws TpmTurnedOffError.
     std::optional<OpenedKek> OpenKekDirect(const std::string &service, KekProvider provider) {
         OpenedKek result{provider, {}, {}};
         SECURITY_STATUS status = NCryptOpenStorageProvider(
@@ -3218,8 +3223,12 @@ namespace {
             if (provider == KekProvider::Tpm && hkdfguard::MeansNoTpmDevice(status)) {
                 return std::nullopt;
             }
-            throw CliError(
-                std::string("cannot open the ") + ProviderLabel(provider) + ": " + NCryptErrorText(status));
+            const std::string message =
+                std::string("cannot open the ") + ProviderLabel(provider) + ": " + NCryptErrorText(status);
+            if (provider == KekProvider::Tpm && hkdfguard::IsNoUsableTpmStatus(status)) {
+                throw TpmTurnedOffError(message);
+            }
+            throw CliError(message);
         }
 
         std::wstring name = KekKeyName(service);
@@ -3321,19 +3330,30 @@ namespace {
     }
 
     // Every persisted key under `service`'s name, on both providers, in that
-    // order, each opened and inspected. `only` restricts it to one.
+    // order, each opened and inspected. `only` restricts it to one. With
+    // `tpmTurnedOff`, a TPM that is turned off is passed over and the reason
+    // stored there, for the caller to report; without it, that throws.
     struct FoundKek {
         OpenedKek opened;
         KeyInspection inspection;
     };
 
-    std::vector<FoundKek> FindKeks(const std::string &service, std::optional<KekProvider> only = std::nullopt) {
+    std::vector<FoundKek> FindKeks(const std::string &service, std::optional<KekProvider> only = std::nullopt,
+                                   std::optional<std::string> *tpmTurnedOff = nullptr) {
         std::vector<FoundKek> found;
         for (KekProvider p : {KekProvider::Tpm, KekProvider::Software}) {
             if (only && *only != p) {
                 continue;
             }
-            std::optional<OpenedKek> opened = OpenKekDirect(service, p);
+            std::optional<OpenedKek> opened;
+            try {
+                opened = OpenKekDirect(service, p);
+            } catch (const TpmTurnedOffError &e) {
+                if (tpmTurnedOff == nullptr) {
+                    throw;
+                }
+                *tpmTurnedOff = e.message;
+            }
             if (!opened) {
                 continue;
             }
@@ -3348,6 +3368,27 @@ namespace {
         return std::string(ProviderFlag(k.opened.provider)) + ": " +
                (k.inspection.isP256Ecdh ? "fingerprint " + HexString(k.inspection.fingerprint)
                                         : k.inspection.description);
+    }
+
+    // retire with no --provider on a host whose TPM is turned off: the KEK
+    // may be there, or a second one, so it says so, and goes on only with a
+    // software KEK the operator named by fingerprint. --corrupt names no
+    // key, so there it needs --provider.
+    void RequireUnambiguousWithoutTpm(const RetireArgs &args, const std::string &service, bool foundAny,
+                                      const std::optional<std::string> &tpmTurnedOff) {
+        if (!tpmTurnedOff) {
+            return;
+        }
+        if (!foundAny) {
+            throw CliError("no KEK for service \"" + service + "\" is in the software key store, and the TPM could not "
+                           "be checked: " + *tpmTurnedOff + "; nothing was deleted");
+        }
+        if (!args.fingerprint) {
+            throw CliError("the TPM could not be checked for a KEK for service \"" + service + "\": " + *tpmTurnedOff +
+                           "; nothing was deleted. To retire the corrupt key in the software key store, pass "
+                           "--provider software");
+        }
+        Printf(stderr, "note: the TPM could not be checked for a KEK under this name: %s\n", tpmTurnedOff->c_str());
     }
 
     bool ProcessIsElevated() {
@@ -3451,8 +3492,9 @@ namespace {
     // is accepted - a provider that can't be judged (access denied, a busy
     // TPM, one that can't be opened) throws, so "can't tell" is never reported
     // as "absent". A host with no TPM device holds no TPM KEK, so it is absent
-    // there.
-    std::vector<FoundV2Kek> FindV2Keks(const std::string &service, std::optional<KekProvider> only = std::nullopt) {
+    // there. `tpmTurnedOff` is as FindKeks's.
+    std::vector<FoundV2Kek> FindV2Keks(const std::string &service, std::optional<KekProvider> only = std::nullopt,
+                                       std::optional<std::string> *tpmTurnedOff = nullptr) {
         std::vector<FoundV2Kek> found;
         for (KekProvider p : {KekProvider::Tpm, KekProvider::Software}) {
             if (only && *only != p) {
@@ -3462,6 +3504,15 @@ namespace {
             try {
                 inspection = hkdfguard::InspectV2Kek(Utf8ToWide(service), V2ProviderType(p));
             } catch (const hkdfguard::HkdfGuardError &e) {
+                // InspectV2Kek's code for a TPM that is turned off, and only
+                // for that (kek_v2.h).
+                if (p == KekProvider::Tpm && e.code() == HKDFGUARD_ERR_PROVIDER_UNAVAILABLE) {
+                    if (tpmTurnedOff == nullptr) {
+                        throw TpmTurnedOffError(e.what());
+                    }
+                    *tpmTurnedOff = e.what();
+                    continue;
+                }
                 throw CliError(
                     "cannot inspect the payload version 2 KEK for service \"" + service + "\" on the " +
                     V2ProviderLabel(p) + ": " + e.what() + " (" + DescribeStatus(e.code()) + ")");
@@ -3544,13 +3595,14 @@ namespace {
     // provider error), so scripts can tell "no key" from "can't tell".
     // The version 1 part of status: the KEK the KeyStoragePolicy selects,
     // and any other version 1 key under the service's name.
-    void RunStatusV1(const std::string &service) {
+    // `tpmTurnedOff` is FindKeks's: RunStatus reports it.
+    void RunStatusV1(const std::string &service, std::optional<std::string> &tpmTurnedOff) {
         int32_t exists = 0;
         int32_t rc = hkdfguard_kek_exists(service.c_str(), &exists);
         if (rc != HKDFGUARD_OK) {
             throw CliError("could not determine the KEK state for service \"" + service + "\": " + DescribeStatus(rc));
         }
-        std::vector<FoundKek> found = FindKeks(service);
+        std::vector<FoundKek> found = FindKeks(service, std::nullopt, &tpmTurnedOff);
 
         if (exists == 0) {
             Printf(stdout, "kek: absent\n");
@@ -3603,7 +3655,7 @@ namespace {
     // The version 2 part of status, in the same shape: the KEK the
     // KeyStoragePolicy selects (through the library's ABI), then every other
     // version 2 KEK under the service's name.
-    void RunStatusV2(const std::string &service) {
+    void RunStatusV2(const std::string &service, std::optional<std::string> &tpmTurnedOff) {
         int32_t exists = 0;
         int32_t rc = hkdfguard_kek_exists(service.c_str(), &exists);
         if (rc == HKDFGUARD_ERR_KEK_INVALID) {
@@ -3612,7 +3664,7 @@ namespace {
             // there - as version 1's status does for a corrupt key - but a
             // key whose only fault is its access list is not corrupt, and
             // its remedy is the opposite one.
-            const std::vector<FoundV2Kek> found = FindV2Keks(service);
+            const std::vector<FoundV2Kek> found = FindV2Keks(service, std::nullopt, &tpmTurnedOff);
             const bool any_corrupt = std::ranges::any_of(found, [](const FoundV2Kek &k) {
                 return k.inspection.state == hkdfguard::V2KekInspection::State::Invalid;
             });
@@ -3631,7 +3683,7 @@ namespace {
         if (rc != HKDFGUARD_OK) {
             throw CliError("could not determine the KEK state for service \"" + service + "\": " + DescribeStatus(rc));
         }
-        std::vector<FoundV2Kek> found = FindV2Keks(service);
+        std::vector<FoundV2Kek> found = FindV2Keks(service, std::nullopt, &tpmTurnedOff);
 
         if (exists == 0) {
             Printf(stdout, "kek: absent\n");
@@ -3682,10 +3734,11 @@ namespace {
         const int version = HostPayloadVersion();
         Printf(stdout, "payload version: %s\n", PayloadVersionDescription(version));
 
+        std::optional<std::string> tpmTurnedOff;
         if (version == 2) {
-            RunStatusV2(service);
+            RunStatusV2(service, tpmTurnedOff);
         } else {
-            RunStatusV1(service);
+            RunStatusV1(service, tpmTurnedOff);
         }
 
         // A KEK of the other payload version is never used on this host -
@@ -3694,12 +3747,12 @@ namespace {
         // is only a note.
         try {
             if (version == 2) {
-                for (const FoundKek &k : FindKeks(service)) {
+                for (const FoundKek &k : FindKeks(service, std::nullopt, &tpmTurnedOff)) {
                     Printf(stdout, "other key under this name (payload version 1, unused while ClassicalMode is absent or 0): %s\n",
                             DescribeFound(k).c_str());
                 }
             } else {
-                for (const FoundV2Kek &k : FindV2Keks(service)) {
+                for (const FoundV2Kek &k : FindV2Keks(service, std::nullopt, &tpmTurnedOff)) {
                     Printf(stdout, "other key under this name (payload version 2, unused while ClassicalMode is 1): %s\n",
                             DescribeFoundV2(k).c_str());
                 }
@@ -3707,6 +3760,9 @@ namespace {
         } catch (const CliError &e) {
             Printf(stdout, "note: could not check for payload version %d keys under this name: %s\n",
                     version == 2 ? 1 : 2, e.message.c_str());
+        }
+        if (tpmTurnedOff) {
+            Printf(stdout, "note: the TPM could not be checked for keys under this name: %s\n", tpmTurnedOff->c_str());
         }
     }
 
@@ -3774,7 +3830,10 @@ namespace {
     // again; replacing it in that window takes administrator rights, which
     // retire's caller has anyway.
     void RunRetireV2(const RetireArgs &args, const std::string &service) {
-        std::vector<FoundV2Kek> found = FindV2Keks(service, args.provider);
+        std::optional<std::string> tpmTurnedOff;
+        std::vector<FoundV2Kek> found =
+            FindV2Keks(service, args.provider, args.provider ? nullptr : &tpmTurnedOff);
+        RequireUnambiguousWithoutTpm(args, service, !found.empty(), tpmTurnedOff);
         if (found.empty()) {
             throw CliError(
                 "no payload version 2 KEK exists for service \"" + service + "\"" +
@@ -3895,7 +3954,9 @@ namespace {
             return;
         }
 
-        std::vector<FoundKek> found = FindKeks(service, args.provider);
+        std::optional<std::string> tpmTurnedOff;
+        std::vector<FoundKek> found = FindKeks(service, args.provider, args.provider ? nullptr : &tpmTurnedOff);
+        RequireUnambiguousWithoutTpm(args, service, !found.empty(), tpmTurnedOff);
         if (found.empty()) {
             throw CliError(
                 "no KEK exists for service \"" + service + "\"" +
