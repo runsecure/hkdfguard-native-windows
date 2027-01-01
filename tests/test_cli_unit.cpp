@@ -149,6 +149,9 @@ namespace {
             return;
         }
         hkdfguard::SetTestKeyFileRootsOverride(std::vector<std::wstring>{dir});
+        // The folder is in this account's own profile, which only the
+        // developer model trusts; don't depend on the machine's setting.
+        hkdfguard::SetTestSecurityModelOverride(hkdfguard::SecurityModel::Developer);
         const std::wstring wide = dir + L"\\app.key";
         const std::string path = WideToUtf8(wide);
         const KeyFileSecurity security(GetProcessOwnerSid(), std::nullopt);
@@ -214,6 +217,7 @@ namespace {
             Check(!closed && FirstByte(wide) == "A",
                   "a lock file only its writers can open is used" + (closed ? " (" + *closed + ")" : std::string()));
         }
+        hkdfguard::SetTestSecurityModelOverride(std::nullopt);
         hkdfguard::SetTestKeyFileRootsOverride(std::nullopt);
         DeleteFileW(wide.c_str());
         DeleteFileW((dir + L"\\.hkdfguard.lock").c_str());

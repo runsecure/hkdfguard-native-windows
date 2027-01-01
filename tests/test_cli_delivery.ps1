@@ -37,6 +37,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "KeyRootPaths.ps1") # Set-TestKeyRootPaths, Restore-TestKeyRootPaths
+. (Join-Path $PSScriptRoot "CliProcess.ps1") # Start-ProcessWithRawStdIn
 $failures = 0
 function Check([bool]$Condition, [string]$What) {
     if ($Condition) { Write-Host "[PASS] $What" } else { Write-Host "[FAIL] $What"; $script:failures++ }
@@ -52,7 +53,7 @@ function Run-Cli([string[]]$Arguments, [byte[]]$StdIn = $null) {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    $p = [System.Diagnostics.Process]::Start($psi)
+    $p = Start-ProcessWithRawStdIn $psi
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
     try {
