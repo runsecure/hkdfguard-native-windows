@@ -210,8 +210,8 @@ try {
 }
 $refusalText = $refusal -join "`n"
 $refusal | Set-Content -Path "$Out\chain-wrap-programdata.log"
-Check ($refusalExit -eq 1 -and $refusalText -match "create files or folders in it" -and $refusalText -match "/inheritance:r" -and
-       $refusalText -notmatch "not valid base64") "installed CLI refuses to wrap into a default C:\ProgramData subfolder, before reading the DEK, with the icacls fix"
+Check ($refusalExit -eq 1 -and $refusalText -match "create files or folders in it" -and $refusalText -match "setup-key-dir --path" -and
+       $refusalText -notmatch "not valid base64") "installed CLI refuses to wrap into a default C:\ProgramData subfolder, before reading the DEK, with the setup-key-dir fix"
 Check (-not (Test-Path $defaultKey)) "the refused wrap wrote nothing under C:\ProgramData"
 # A copy of the good key file there, for the probe: hkdfguard_open_file must
 # refuse it (-39) because of the folders, not the file.
