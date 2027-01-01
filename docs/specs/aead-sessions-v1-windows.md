@@ -224,7 +224,8 @@ is copied once per call, and the lookup, the open and the publish all use that c
 
 ### 6.3 Encryption budget (spec §8, §16.9)
 
-The registry and its keep threshold (2^16) are as spec §8 describes.
+The registry, its keep threshold (2^16) and its table of carried counts are as spec §8
+describes. The seam that lowers the limits also clears the table.
 - A session takes its entry at its first encryption with an algorithm, and gives it back
   when the session object is destroyed. That happens after it ends and after the last
   call inside it has returned.
@@ -236,14 +237,18 @@ The registry and its keep threshold (2^16) are as spec §8 describes.
 
 ### 6.4 Age limits on open sessions (spec §17.4)
 
-- Deadlines are stored after every refresh attempt that read the policy, whatever its
-  outcome.
+- Deadlines are stored as soon as a refresh attempt reads the policy, whatever its
+  outcome, and before it reaches the key file or the provider. An attempt that times out
+  or never returns has therefore already applied them.
+- A tick that counts an attempt as timed out reads the age policy itself, since no other
+  attempt starts while that one is out. A limit tightened meanwhile applies to the next
+  call, and a DEK past `PayloadMaxAgeSeconds` ends the session (remediation AEAD-10).
 - The age verdict comes before the key file is read, so a DEK past
   `PayloadMaxAgeSeconds` ends the session even when the key file or provider fails.
 - A session's idle clock starts when it is published, not when its open began. A slow
   open therefore cannot be ended as idle by its own first refresh (remediation AEAD-4).
 
-*Status:* implemented (remediation AEAD-3, §10).
+*Status:* implemented (remediation AEAD-3, AEAD-10, §10).
 
 ### 6.5 Key file roots (spec §10)
 
@@ -295,17 +300,18 @@ re-wrapping a Software KSP payload moves it to the TPM.
 
 **Lower-provider warning.**
 - Windows has no flag like Linux's to key a migration warning to. Instead it writes event
-  **1017** (Warning) once per process, the first time a Software KSP payload is unwrapped
+  **1018** (Warning) once per process, the first time a Software KSP payload is unwrapped
   or re-wrapped for a service that also has a TPM KEK.
 - It adds no policy that blocks such payloads, so `PreferTpm` hosts keep working (decided
   2026-12-18).
 - The check runs only under `PreferTpm`, and only after a Software KSP payload has opened,
   with the unwrap's transient secrets already wiped.
 - It costs one Platform Crypto Provider open per service. So each service is probed at most
-  once per process, for at most 256 services, and never again once 1017 is written.
+  once per process, for at most 256 services, and never again once 1018 is written.
 - A TPM that can't answer (access denied, busy) leaves the warning unwritten. The unwrap
   is never failed.
-- 1017 is Windows-only. Linux numbers its own events after this table, and logs its
+- 1018 is Windows-only. It was 1017 until that number went to sealed secrets, on every
+  platform ([secret-delivery-v1](secret-delivery-v1.md) §11). Linux numbers its own events after this table, and logs its
   warning outside the event table.
 
 *Status:* implemented (§10).
@@ -380,7 +386,7 @@ In order:
   and `key_file` when the CLI re-wrapped a key file. Information, or Warning when the two
   providers differ (§7). `hkdfguard_rewrap_dek` writes it at once. The CLI writes it after
   the key file is replaced, and 2005 naming the key file when it isn't (§8).
-- **1017, lower-provider payload** (Windows only): Warning, with `service`. Written once per
+- **1018, lower-provider payload** (Windows only): Warning, with `service`. Written once per
   process (§7).
 - **2003, key file refused:** `FILE_OUTSIDE_ROOTS` from `hkdfguard_open_file` (the file
   and the roots in force) or a session; `FILE_UNTRUSTED` and `FILE_MALFORMED` from a
@@ -396,12 +402,12 @@ In order:
 | Spec section | Amendment | Windows status | Remediation ID |
 |---|---|---|---|
 | §5.1 | Relative paths keyed by working-directory identity | Done | AEAD-2 (with AEAD-5) |
-| §8, §16.9 | Budget entries created at first encryption, dropped below 2^16 | Done | AEAD-1 |
+| §8, §16.9 | Budget entries created at first encryption, removed below 2^16 with their count carried | Done | AEAD-1 |
 | §17.1 | `dek_created_at` read only from authenticated bytes | Done | ABI-1 |
-| §17.4 | Age deadlines from every policy read; max age ends a failing session | Done | AEAD-3 |
+| §17.4 | Age deadlines from every policy read; max age ends a failing session | Done, including attempts that time out | AEAD-3, AEAD-10 |
 | §17.6 | `rewrap --fingerprint`, no-op refusal, 1016 after replacement, failure event | Done | Linux F1, F9 (not in the Windows brief) |
 | §17.6 | Mode rule | Done: the Windows equivalent in §8 item 8, with the exact-shape check | CLI-5 |
-| §17.7 | `old_provider` and Warning severity in 1016; the lower-provider warning (§7) | Done (1017) | Linux F7 (not in the Windows brief) |
+| §17.7 | `old_provider` and Warning severity in 1016; the lower-provider warning (§7) | Done (1018) | Linux F7 (not in the Windows brief) |
 | `dek-delivery-v1.md` §5.3 | Refuse an envelope older than the newest accepted | Done | DEL-1 |
 | §10 | 2003 for `FILE_OUTSIDE_ROOTS`: key file roots (`KeyRootPaths`, §6.5) | Done | Linux `key_files.roots` (#74; not in the Windows brief) |
 
@@ -411,6 +417,12 @@ the code.
 ---
 
 ## 11. Decisions
+
+Decided 2026-12-29 and recorded in `docs/agents/security-review-2026-12-29-remediation.md`:
+
+- **Session limits:** `SessionMaxSessions` and `SessionMaxWrappedSessions` stay
+  per process, across every identity, as the shared spec has them. No per-identity cap.
+  The consequence for impersonating services is in SecurityAssumptions §18.
 
 Decided 2026-12-18 and recorded in `docs/agents/security-review-2026-12-remediation.md`:
 

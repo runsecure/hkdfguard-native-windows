@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -41,7 +42,7 @@ namespace hkdfguard {
         // section 7; spec 17.7): PreferTpm accepts a Software KSP payload
         // for a service whose KEK has since moved to the TPM, so services
         // keep working while their key files are re-wrapped. The first such
-        // payload this process opens is reported once (event 1017). Finding
+        // payload this process opens is reported once (event 1018). Finding
         // out costs a TPM open, so each service is probed at most once per
         // process, and only the first kMaxLowerProviderProbes services are.
         constexpr size_t kMaxLowerProviderProbes = 256;
@@ -106,16 +107,20 @@ namespace hkdfguard {
         }
     }
 
-    // UnwrapCore's work, before the lower-provider note: its own frame
-    // holds the wrapping key's staging, released when it returns.
+    // UnwrapCore's and UnwrapSecretCore's work, before the lower-provider
+    // note: its own frame holds the wrapping key's staging, released when it
+    // returns. `Revealed` is RevealedPayload or RevealedSecret; `parse` its
+    // format's parser, `label` what the wrapping key is derived under, `out`
+    // as long as the ciphertext.
     namespace {
-    RevealedPayload UnwrapAndAuthenticate(
+    template <typename Revealed>
+    Revealed UnwrapAndAuthenticate(
         const std::string &normalized_service,
+        std::string_view label,
+        ParsedWrappedDek (*parse)(const uint8_t *, int32_t),
         std::span<const uint8_t> payload,
         Staging &staging,
-        std::span<uint8_t, HKDFGUARD_DEK_LEN> out_dek) {
-        HKDFGUARD_REVEAL_PROBE(out_dek.data(), out_dek.size(), "DEK");
-
+        std::span<uint8_t> out) {
         std::wstring service_name = ServiceToWide(normalized_service);
 
         // The caller's bytes, read once (remediation ABI-1): every field
@@ -125,18 +130,18 @@ namespace hkdfguard {
         // whose fields are returned. A payload of any other length is
         // refused by the parse, as before, with nothing copied. A span too
         // long for an int is clamped, which is still the wrong length.
-        RevealedPayload revealed;
-        if (payload.size() != kTotalLen) {
-            (void)ParseWrappedDek(payload.data(), static_cast<int32_t>((std::min<size_t>)(payload.size(), INT32_MAX)));
-            throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "payload is not kTotalLen bytes"); // the parse threw
+        Revealed revealed;
+        if (payload.size() != revealed.bytes.size()) {
+            (void)parse(payload.data(), static_cast<int32_t>((std::min<size_t>)(payload.size(), INT32_MAX)));
+            throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "payload has the wrong length"); // the parse threw
         }
-        std::memcpy(revealed.bytes.data(), payload.data(), kTotalLen);
+        std::memcpy(revealed.bytes.data(), payload.data(), revealed.bytes.size());
 
         // Validates the copy's shape/version and hands back pointers into
         // it for each field (see wire_format.h/.cpp) - throws
         // HKDFGUARD_ERR_PAYLOAD_MALFORMED on anything that doesn't look like
         // a genuine payload of either version.
-        const ParsedWrappedDek parsed = ParseWrappedDek(revealed.bytes.data(), static_cast<int32_t>(kTotalLen));
+        const ParsedWrappedDek parsed = parse(revealed.bytes.data(), static_cast<int32_t>(revealed.bytes.size()));
 
         // The one version this host accepts (ClassicalMode), checked before
         // any key is opened: a payload of the other version is refused
@@ -200,32 +205,36 @@ namespace hkdfguard {
         // 1's ECDH(KEK private key, H(salt)) + HKDF-SHA512 - either possibly
         // inside a TPM/vTPM. Each writes it straight into staging.
         if (version == kFormatVersion2) {
-            v2_kek->WrappingKey(normalized_service, parsed.header, wrapping_key);
+            v2_kek->LabeledKey(label, normalized_service, parsed.header, wrapping_key);
         } else {
             const ResolvedKek &kek = OpenedV1Kek(v1_kek);
             DeriveWrappingKey(kek.provider.get(), kek.key.get(), normalized_service, authenticated, staging,
-                              wrapping_key);
+                              wrapping_key, label);
         }
 
-        // Decrypt directly into `out_dek` - no intermediate plaintext buffer
+        // Decrypt directly into `out` - no intermediate plaintext buffer
         // - with CNG's AES key object in staging too. The AAD must match
         // what AesGcmEncrypt used at wrap time, and the key binds the
         // normalized service name, as in wrap. ParsedWrappedDek holds raw
         // pointers into the copy; the fixed extents restate the sizes
-        // ParseWrappedDek checked.
+        // `parse` checked.
         AesGcmDecrypt(
             wrapping_key,
             std::span<const uint8_t, kNonceLen>(parsed.nonce, kNonceLen),
-            std::span(parsed.ciphertext, kCiphertextLen),
+            std::span(parsed.ciphertext, parsed.ciphertext_len),
             authenticated,
             std::span<const uint8_t, kTagLen>(parsed.tag, kTagLen),
-            out_dek,
+            out,
             staging);
 
         revealed.version = parsed.version;
         revealed.provider_type = parsed.provider_type;
         revealed.key_id = parsed.key_id;
-        revealed.dek_created_at = parsed.dek_created_at;
+        if constexpr (std::is_same_v<Revealed, RevealedSecret>) {
+            revealed.created_at = parsed.dek_created_at;
+        } else {
+            revealed.dek_created_at = parsed.dek_created_at;
+        }
         std::memcpy(revealed.fingerprint.data(), expected_fingerprint, kFingerprintLen);
         return revealed;
     } // wrapping_key is wiped here, after the AES key object.
@@ -236,8 +245,30 @@ namespace hkdfguard {
         std::span<const uint8_t> payload,
         Staging &staging,
         std::span<uint8_t, HKDFGUARD_DEK_LEN> out_dek) {
-        RevealedPayload revealed = UnwrapAndAuthenticate(normalized_service, payload, staging, out_dek);
+        HKDFGUARD_REVEAL_PROBE(out_dek.data(), out_dek.size(), "DEK");
+        RevealedPayload revealed = UnwrapAndAuthenticate<RevealedPayload>(normalized_service, kWrapLabel,
+                                                                          ParseWrappedDek, payload, staging, out_dek);
         // After the transient secrets are gone: a TPM probe can be slow.
+        NoteLowerProviderPayload(normalized_service, revealed.version, revealed.provider_type);
+        return revealed;
+    }
+
+    RevealedSecret UnwrapSecretCore(
+        const std::string &normalized_service,
+        std::string_view secret_name,
+        std::span<const uint8_t> payload,
+        Staging &staging,
+        std::span<uint8_t, kSecretBlockLen> out_block) {
+        HKDFGUARD_REVEAL_PROBE(out_block.data(), out_block.size(), "secret block");
+        RevealedSecret revealed = UnwrapAndAuthenticate<RevealedSecret>(
+            normalized_service, SecretWrapLabel(secret_name), ParseWrappedSecret, payload, staging, out_block);
+        const std::optional<size_t> secret_len = SecretLengthOfBlock(out_block);
+        if (!secret_len.has_value()) {
+            // It authenticated, so whoever wrapped it had the KEK, and wrote
+            // a block this library never does. Says nothing of the block.
+            throw HkdfGuardError(HKDFGUARD_ERR_PAYLOAD_MALFORMED, "the payload does not hold a padded secret");
+        }
+        revealed.secret_len = *secret_len;
         NoteLowerProviderPayload(normalized_service, revealed.version, revealed.provider_type);
         return revealed;
     }

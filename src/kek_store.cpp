@@ -2,11 +2,12 @@
 #include "hkdf_errors.h"
 #include "event_log.h"
 #include <cstdio> // snprintf
+#include <cwchar> // wcscmp
 #include <optional>
 #include <string>
 #include "policy.h"
 #include "key_acl.h"
-#include "tpm_status.h" // IsNoUsableTpmStatus
+#include "tpm_status.h" // IsNoUsableTpmStatus, MeansNoTpmDevice
 
 namespace hkdfguard {
     namespace {
@@ -185,14 +186,26 @@ namespace hkdfguard {
 #define TBS_E_TPM_NOT_FOUND ((SECURITY_STATUS)0x8028400FL)
 #endif
 
-        // Thrown when NCryptOpenStorageProvider fails. Eligible for the
-        // PreferTpm fallback (see TpmUnusableError); harmless on the software
-        // provider, where nothing catches the distinction.
-        [[noreturn]] void ThrowProviderOpenFailure()
+        // Thrown when NCryptOpenStorageProvider fails with `status`. On the
+        // Platform Crypto Provider, eligible for the PreferTpm fallback (see
+        // TpmUnusableError) only when the status says this machine has no TPM
+        // that can hold a KEK - the creation allow-list (tpm_status.h, KEK-8),
+        // or no TPM device at all, as TPM Base Services confirm. Anything else
+        // - a TPM not ready yet, TBS starting - fails, so a passing fault
+        // can't leave a software KEK beside the TPM's (remediation KEK-9). On
+        // the software provider nothing catches the distinction.
+        [[noreturn]] void ThrowProviderOpenFailure(
+            LPCWSTR providerName,
+            SECURITY_STATUS status)
         {
-            throw TpmUnusableError(
-                HKDFGUARD_ERR_PROVIDER_ERROR,
-                "NCryptOpenStorageProvider failed");
+            char what[96];
+            std::snprintf(what, sizeof what, "NCryptOpenStorageProvider failed (0x%08X)", static_cast<unsigned>(status));
+            if (std::wcscmp(providerName, MS_PLATFORM_CRYPTO_PROVIDER) == 0 && !IsNoUsableTpmStatus(status) &&
+                !MeansNoTpmDevice(status))
+            {
+                throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR, what);
+            }
+            throw TpmUnusableError(HKDFGUARD_ERR_PROVIDER_ERROR, what);
         }
 
         // Throws the most specific HkdfGuardError an NCrypt failure
@@ -263,9 +276,10 @@ namespace hkdfguard {
             LPCWSTR providerName,
             ScopedNCryptProv& provider)
         {
-            if (NCryptOpenStorageProvider(provider.put(), providerName, 0) != ERROR_SUCCESS)
+            const SECURITY_STATUS status = NCryptOpenStorageProvider(provider.put(), providerName, 0);
+            if (status != ERROR_SUCCESS)
             {
-                ThrowProviderOpenFailure();
+                ThrowProviderOpenFailure(providerName, status);
             }
         }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tpm_status.h" // MeansNoTpmDevice
 #include "secure_buffer.h" // SecureBuffer<N>
 #include "sp800_108.h"     // kWrapLabel
 #include "wire_format.h"   // kFingerprintLen, kHeaderLen
@@ -111,7 +112,8 @@ namespace hkdfguard {
     // Deletes the service's version 2 KEK on `provider_type`, if present -
     // whether or not it would pass its checks, so a corrupt one can be
     // removed too. Returns whether anything was deleted: false on a TPM that
-    // can't be used for version 2 at all, as InspectV2Kek. For the CLI's
+    // machine without a TPM device; a TPM that is there but can't be opened
+    // throws, as InspectV2Kek does. For the CLI's
     // retire and the tests; needs an elevated caller. Never compiled into
     // a path HkdfGuard.dll's ABI can reach: the library itself can't delete.
     bool DeleteV2Kek(const std::wstring &service, uint8_t provider_type, uint32_t key_id);
@@ -138,10 +140,18 @@ namespace hkdfguard {
     // kProviderTypeSoftware). Only a definite answer is returned: anything
     // that leaves the state unknown - access denied, a TPM that is busy, a
     // provider error - throws, so a KEK that merely can't be checked right
-    // now is never reported absent or corrupt. A TPM that can't be used for
-    // version 2 at all (no Platform Crypto Provider, no TPM device) is
-    // Absent: no KEK can be in use there, as CreateV2Kek's fallback assumes.
+    // now is never reported absent or corrupt. Only a machine with no TPM
+    // device is Absent without being asked for the key: no KEK can be in use
+    // there. A Platform Crypto Provider that can't be opened for another
+    // reason throws HKDFGUARD_ERR_PROVIDER_UNAVAILABLE - a KEK may be behind it.
     V2KekInspection InspectV2Kek(const std::wstring &service, uint8_t provider_type);
+
+    // Whether `status`, from opening the Platform Crypto Provider or a key
+    // on it, means this machine has no TPM device. The provider reports that
+    // in more than one way (NTE_DEVICE_NOT_READY among them, which a TPM that
+    // is there but not ready gives too), so a status that doesn't say so by
+    // itself is settled by asking TPM Base Services. False if that can't say.
+    // Defined in tpm_status.h, which version 1 shares.
 
     // The names of the service's version 2 KEKs: in the Platform Crypto
     // Provider, and in the Microsoft Software KSP. Version 1's name with a
@@ -163,13 +173,20 @@ namespace hkdfguard {
     // HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE (never in HkdfGuard.dll); not
     // thread-safe. A TPM that reports itself unusable for version 2, with
     // `reason`, so PreferTpm's fallback and RequireTpm's refusal can be
-    // tested on a machine whose TPM works. std::nullopt clears it.
-    void SetTestV2TpmUnusable(std::optional<std::string> reason);
+    // tested on a machine whose TPM works. `no_device`: whether it is
+    // unusable because there is none. std::nullopt clears it.
+    void SetTestV2TpmUnusable(std::optional<std::string> reason, bool no_device = true);
 
     // Test-only seam, same scope: only the `nth` Platform Crypto Provider
     // open from now on (counting from 1) fails as if the TPM were unusable;
     // every other open is real. std::nullopt clears it.
     void SetTestV2TpmFailOpenAt(std::optional<int> nth);
+
+    // Test-only seam, same scope: while set, every Platform Crypto Provider
+    // open reports `status` (a SECURITY_STATUS) instead of opening, judged as
+    // a real one is: unusable, so PreferTpm may fall back, only for a "no
+    // usable TPM" status (remediation KEK-9). std::nullopt clears it.
+    void SetTestV2TpmOpenStatus(std::optional<long> status);
 
     // Test-only seam, same scope: while set, creating a TPM KEK doesn't
     // call NCryptFinalizeKey but reports `status` (a SECURITY_STATUS) in

@@ -2,7 +2,8 @@
 .SYNOPSIS
     hkdfguard.exe's envelope delivery commands (docs/specs/dek-delivery-v1.md
     section 8): wrap --dek-envelope-*, delivery-key, delivery-signer,
-    signer-key, seal-dek and attach-signature.
+    signer-key, seal-dek and attach-signature; and protect, which wraps a
+    secret, plaintext or sealed (docs/specs/secret-delivery-v1.md section 8.2).
 
 .DESCRIPTION
     Part 1 runs at any privilege level: the pipeline commands - which need no
@@ -16,7 +17,10 @@
     service is provisioned; its delivery key created, shown and rotated; a
     signer pinned; an envelope sealed, wrapped, and refused the second time;
     a plaintext DEK refused by RequireSignedDelivery; the previous key
-    retired; and the service's delivery files removed with its KEK. The
+    retired; and the service's delivery files removed with its KEK. protect
+    is run with plaintext secrets, and with the vectors' sealed ones as far as
+    their refusals: this Windows makes no sealed secret, so accepting one is
+    test_delivery's to check. The
     delivery directory and the key files are in a fresh folder under the
     system drive's root (DeliveryKeyDir points into it), and every policy
     value touched is restored afterwards.
@@ -27,11 +31,13 @@
 #>
 param(
     [Parameter(Mandatory = $true)][string]$CliExePath,
-    [Parameter(Mandatory = $true)][string]$VectorsPath
+    [Parameter(Mandatory = $true)][string]$VectorsPath,
+    [Parameter(Mandatory = $true)][string]$SecretVectorsPath
 )
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "KeyRootPaths.ps1") # Set-TestKeyRootPaths, Restore-TestKeyRootPaths
+. (Join-Path $PSScriptRoot "CliProcess.ps1") # Start-ProcessWithRawStdIn
 $failures = 0
 function Check([bool]$Condition, [string]$What) {
     if ($Condition) { Write-Host "[PASS] $What" } else { Write-Host "[FAIL] $What"; $script:failures++ }
@@ -47,7 +53,7 @@ function Run-Cli([string[]]$Arguments, [byte[]]$StdIn = $null) {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    $p = [System.Diagnostics.Process]::Start($psi)
+    $p = Start-ProcessWithRawStdIn $psi
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
     try {
@@ -81,6 +87,7 @@ function Grantees([string]$Path) {
 }
 
 $vectors = Get-Content -Raw -LiteralPath $VectorsPath | ConvertFrom-Json
+$secretVectors = Get-Content -Raw -LiteralPath $SecretVectorsPath | ConvertFrom-Json
 $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("hkdfguard-cli-delivery-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $workDir | Out-Null
 $dekB64 = [Convert]::ToBase64String((From-Hex $vectors.dek))
@@ -108,6 +115,36 @@ try {
     Check ($r.ExitCode -eq 2) "wrap: two envelope sources is a usage error"
     $r = Run-Cli @("wrap", "-kf", (Join-Path $workDir "k.bin"), "-sn", "svc")
     Check (($r.ExitCode -eq 2) -and ($r.Err -match "--dek-envelope-stdin or --dek-envelope-file")) "wrap: no DEK source names the envelope sources too"
+    $r = Run-Cli @("wrap", "-kf", (Join-Path $workDir "k.bin"), "-sn", "svc", "--dek-stdin", "-fp", "abc")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "--fingerprint must be exactly 64 hex characters")) "wrap: a --fingerprint that is not 64 hex characters is a usage error"
+    $r = Run-Cli @("wrap", "-kf", (Join-Path $workDir "k.bin"), "-sn", "svc", "--dek-stdin", "-fp", ("00" * 32), "--fingerprint", ("00" * 32))
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "give --fingerprint at most once")) "wrap: --fingerprint twice is a usage error"
+
+    # ---- protect's usage: exactly one source, exactly one output. ----
+    $protect = @("protect", "-sn", "svc", "-sid", "db.password")
+    $kf = Join-Path $workDir "p.pass"
+    foreach ($case in @(
+            @{ Args = @("protect", "-sid", "a", "--secret-stdin", "--stdout"); Match = "missing required --service-name" },
+            @{ Args = @("protect", "-sn", "svc", "--secret-stdin", "--stdout"); Match = "missing required --secret-name" },
+            @{ Args = $protect + @("--stdout"); Match = "missing required --secret-stdin or --secret-file <path>.*--secret-envelope-file" },
+            @{ Args = $protect + @("--secret-stdin"); Match = "missing required --key-file-path\|-kf <path> or --stdout" },
+            @{ Args = $protect + @("--secret-stdin", "--stdout", "-kf", $kf); Match = "exactly one of --key-file-path or --stdout" },
+            @{ Args = $protect + @("--secret-stdin", "--secret-file", "x", "--stdout"); Match = "exactly one of --secret-stdin or --secret-file" },
+            @{ Args = $protect + @("--secret-stdin", "--secret-envelope-stdin", "--stdout"); Match = "exactly one of --secret-stdin, --secret-file, --secret-envelope-stdin or --secret-envelope-file" },
+            @{ Args = $protect + @("--secret-envelope-file", "x", "--base64", "--stdout"); Match = "--base64 applies only to --secret-stdin and --secret-file" },
+            @{ Args = $protect + @("--secret-stdin", "--stdout", "--force"); Match = "--force and --group apply only to --key-file-path" },
+            @{ Args = $protect + @("--secret-stdin", "--stdout", "-g", "x"); Match = "--force and --group apply only to --key-file-path" },
+            @{ Args = $protect + @("--secret-stdin", "--stdout", "--stdout"); Match = "give --stdout at most once" },
+            @{ Args = $protect + @("-sid", "b", "--secret-stdin", "--stdout"); Match = "give --secret-name at most once" },
+            @{ Args = $protect + @("--secret-stdin", "--stdout", "-fp", "abc"); Match = "--fingerprint must be exactly 64 hex characters" },
+            @{ Args = $protect + @("--dek-stdin", "--stdout"); Match = "--dek-stdin is not valid for ``protect``" },
+            @{ Args = $protect + @("hunter2 is my password", "--stdout"); Match = "not shown in case it is a secret" })) {
+        $r = Run-Cli $case.Args
+        Check (($r.ExitCode -eq 2) -and ($r.Err -match $case.Match) -and ($r.Out -eq "")) "protect usage error: $($case.Match)"
+    }
+    $r = Run-Cli @("protect", "-sn", "svc", "-sid", "Db.Password", "--secret-stdin", "--stdout")
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "--secret-name") -and ($r.Out -eq "")) "protect refuses a secret name with upper-case letters"
+
     $r = Run-Cli @("delivery-key")
     Check (($r.ExitCode -eq 2) -and ($r.Err -match "delivery-key: missing action")) "delivery-key with no action is a usage error"
     $r = Run-Cli @("delivery-key", "destroy", "-sn", "svc")
@@ -128,6 +165,10 @@ try {
     Check (($r.ExitCode -eq 2) -and ($r.Err -match "a delivery command \(``delivery-key``")) "the unknown-subcommand message names the delivery commands"
     # The installer runs it as SYSTEM: nothing on its command line may steer
     # it (INST-1).
+    $r = Run-Cli @("setup-key-dir")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "missing required --path")) "setup-key-dir without --path is a usage error"
+    $r = Run-Cli @("setup-key-dir", "--force", "--path", "C:\Windows")
+    Check (($r.ExitCode -eq 2) -and ($r.Err -match "unrecognized argument")) "setup-key-dir has no --force"
     $r = Run-Cli @("setup-delivery-dirs", "C:\Windows")
     Check (($r.ExitCode -eq 2) -and ($r.Err -match "takes no arguments")) "setup-delivery-dirs takes no arguments: a path is a usage error"
 
@@ -145,6 +186,7 @@ try {
     [System.IO.File]::WriteAllBytes($derPub, (From-Hex $vectors.signer.public_key_der))
     $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $rawPub)
     Check (($r.ExitCode -eq 0) -and ($r.Out.Trim() -eq $vectors.signer.fingerprint)) "delivery-signer fingerprint of the raw key is the vectors' fingerprint, alone on stdout"
+    Check ($r.Err -match "compare this fingerprint with the one the pipeline's owner gave you") "and stderr tells the operator to compare it out of band (CLI-8)"
     $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $derPub)
     Check (($r.ExitCode -eq 0) -and ($r.Out.Trim() -eq $vectors.signer.fingerprint)) "and of the DER SubjectPublicKeyInfo the same"
     $r = Run-Cli @("delivery-signer", "fingerprint", "--public-key", $derPub, "-sn", "Com.Company.Orders")
@@ -212,6 +254,11 @@ try {
     $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "15m", "--dek-stdin", "--out", (Join-Path $workDir "x.envelope"), "--sign-key", $signPub) -StdIn $dekBytes
     Check (($r.ExitCode -eq 1) -and ($r.Err -match "--sign-key")) "seal-dek refuses a signing key file that is not 32 bytes"
 
+    $dupOut = Join-Path $workDir "dup.unsigned"
+    $dupM = Join-Path $workDir "dup.m"
+    $r = Run-Cli @("seal-dek", "-sn", "svc", "--to", $ekPath, "--to-fingerprint", $ekFp, "--expires-in", "1h", "--dek-stdin", "--out", $dupOut, "--unsigned", "--signer-public-key", $derPub, "--message-out", $dupM, "--mu-out", $dupM) -StdIn $dekBytes
+    Check (($r.ExitCode -eq 1) -and ($r.Err -match "three different files") -and -not (Test-Path $dupOut) -and -not (Test-Path $dupM)) "seal-dek --unsigned refuses two outputs at one path, writing nothing"
+
     $unsignedEnv = Join-Path $workDir "two.unsigned"
     $msg = Join-Path $workDir "two.m"
     $mu = Join-Path $workDir "two.mu"
@@ -249,7 +296,7 @@ try {
 
     $policyKey = "HKLM:\Software\Policies\HkdfGuard"
     $pinKey = "$policyKey\PinnedSigners"
-    $names = "ClassicalMode", "KeyStoragePolicy", "DeliveryKeyDir", "RequireSignedDelivery"
+    $names = "ClassicalMode", "KeyStoragePolicy", "DeliveryKeyDir", "RequireSignedDelivery", "DeliveryRequireSignedSecrets", "RequireSignedSecrets"
     $saved = @{}
     if (-not (Test-Path $policyKey)) { New-Item -Path $policyKey -Force | Out-Null }
     foreach ($name in $names) {
@@ -343,6 +390,28 @@ try {
         } catch {
             $hasDeployers = $false
         }
+        # setup-key-dir: the folder and its writer lock, both made by
+        # Administrators; an existing folder is refused.
+        $keyDir = Join-Path $testRoot "SetupKeys"
+        $r = Run-Cli @("setup-key-dir", "--path", $keyDir)
+        HostCheck (($r.ExitCode -eq 0) -and $r.Out.Contains("$keyDir`: created")) "host: setup-key-dir creates a key folder"
+        # The key files below are written there, so it is a key root too.
+        Set-TestKeyRootPaths -Roots @($workDir, (Join-Path $testRoot "Keys"), $keyDir)
+        $keySddl = (Get-Acl -LiteralPath $keyDir).Sddl
+        $keyLock = Join-Path $keyDir ".hkdfguard.lock"
+        HostCheck ($keySddl.StartsWith("O:BA") -and $keySddl.Contains("D:P") -and $keySddl.Contains("(A;OICI;0x1200a9;;;BU)")) "host: it is owned by Administrators, protected, and Users may only read it (got $keySddl)"
+        if ($hasDeployers) {
+            # Granted to HkdfGuardDeployers only under the production model,
+            # which alone trusts the group in a key folder; under the
+            # developer model a grant would make the folder refuse its own
+            # key files, and the CLI says the group was left out.
+            $leftOut = $r.Err -match "under the developer security model HkdfGuardDeployers is not trusted"
+            HostCheck (($leftOut -and -not $keySddl.Contains(";0x1200af;")) -or (-not $leftOut -and $keySddl.Contains("(A;CI;0x1200af;"))) "host: HkdfGuardDeployers may create key files there only under the production model (got $keySddl)"
+        }
+        HostCheck ((Test-Path -LiteralPath $keyLock) -and ((Get-Acl -LiteralPath $keyLock).Sddl -notmatch ";;;(WD|AU|BU|IU)\)")) "host: its writer lock is there, closed to every broad group"
+        $r = Run-Cli @("setup-key-dir", "--path", $keyDir)
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "already exists") -and ((Get-Acl -LiteralPath $keyDir).Sddl -eq $keySddl)) "host: run again, it refuses the existing folder and changes nothing"
+
         $r = Run-Cli @("setup-delivery-dirs")
         if (-not $hasDeployers) {
             HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "HkdfGuardDeployers does not exist")) "host: setup-delivery-dirs needs the HkdfGuardDeployers group"
@@ -390,8 +459,12 @@ try {
         HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_SIGNER_UNTRUSTED") -and -not (Test-Path $hostKey)) "host: an envelope from a signer not pinned is refused, nothing written"
         if (-not (Test-Path $pinKey)) { New-Item -Path $pinKey -Force | Out-Null }
         New-ItemProperty -Path $pinKey -Name $service -PropertyType MultiString -Value @($signerFp) -Force | Out-Null
-        $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed)
-        HostCheck (($r.ExitCode -eq 0) -and ($r.Out -match "wrapped key written") -and ($r.Out -match "delivered in envelope [0-9a-f]{32}, signed by $signerFp")) "host: pinned, the envelope is wrapped into the key file"
+        # Another KEK's --fingerprint: nothing written or recorded, so the
+        # same envelope is accepted next.
+        $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed, "-fp", ("00" * 32))
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "fingerprint mismatch") -and ($r.Err -match "the DEK was NOT committed to that key") -and -not (Test-Path $hostKey) -and -not (Test-Path (Join-Path $deliveryDir "state\$service.state"))) "host: another KEK's --fingerprint: the envelope's DEK is not written, and the envelope not recorded"
+        $r = Run-Cli @("wrap", "-kf", $hostKey, "-sn", $service, "--dek-envelope-file", $sealed, "-fp", $kekFp)
+        HostCheck (($r.ExitCode -eq 0) -and ($r.Out -match "wrapped key written") -and $r.Out.Contains("fingerprint: $kekFp (confirmed)") -and ($r.Out -match "delivered in envelope [0-9a-f]{32}, signed by $signerFp")) "host: pinned, the envelope is wrapped into the key file"
         HostCheck (Test-Path (Join-Path $deliveryDir "state\$service.state")) "host: the envelope is recorded in the replay state"
         $r = Run-Cli @("wrap", "-kf", (Join-Path $keyDir "again.key"), "-sn", $service, "--dek-envelope-file", $sealed)
         HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_REPLAYED")) "host: the same envelope again is ENVELOPE_REPLAYED"
@@ -399,12 +472,81 @@ try {
         # The plaintext path still works, until the policy refuses it.
         $plainKey = Join-Path $keyDir "plain.key"
         $r = Run-Cli @("wrap", "-kf", $plainKey, "-sn", $service, "--dek-stdin") -StdIn $dekBytes
-        HostCheck ($r.ExitCode -eq 0) "host: a plaintext DEK still wraps when the policy allows it"
+        HostCheck (($r.ExitCode -eq 0) -and $r.Out.Contains("fingerprint: $kekFp -- confirm")) "host: a plaintext DEK still wraps when the policy allows it, naming the KEK"
+        $plainBefore = [System.IO.File]::ReadAllBytes($plainKey)
+        $r = Run-Cli @("wrap", "-kf", $plainKey, "-sn", $service, "--dek-stdin", "--force", "-fp", ("00" * 32)) -StdIn $dekBytes
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "fingerprint mismatch") -and (Same-Bytes $plainBefore ([System.IO.File]::ReadAllBytes($plainKey)))) "host: another KEK's --fingerprint leaves the key file --force would replace as it was"
         New-ItemProperty -Path $policyKey -Name RequireSignedDelivery -PropertyType MultiString -Value @($service) -Force | Out-Null
         $refused = Join-Path $keyDir "refused.key"
         $r = Run-Cli @("wrap", "-kf", $refused, "-sn", $service, "--dek-file", (Join-Path $workDir "no-such-dek-file"))
         HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "SIGNED_DELIVERY_REQUIRED") -and -not (Test-Path $refused)) "host: RequireSignedDelivery refuses a plaintext DEK before reading it"
         Remove-ItemProperty -Path $policyKey -Name RequireSignedDelivery
+
+        # A misspelled setting is refused, never ignored.
+        New-ItemProperty -Path $policyKey -Name RequireSignedSecrets -PropertyType DWord -Value 1 -Force | Out-Null
+        $r = Run-Cli @("wrap", "-kf", $refused, "-sn", $service, "--dek-stdin") -StdIn $dekBytes
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "POLICY_INVALID") -and ($r.Err -match '"RequireSignedSecrets" is not a setting') -and -not (Test-Path $refused)) "host: a misspelled policy value makes the policy invalid, naming it"
+        Remove-ItemProperty -Path $policyKey -Name RequireSignedSecrets
+        New-Item -Path "$pinKey\$service" -Force | Out-Null
+        $r = Run-Cli @("wrap", "-kf", $refused, "-sn", $service, "--dek-stdin") -StdIn $dekBytes
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "POLICY_INVALID") -and -not (Test-Path $refused)) "host: a key, not a value, for a service under PinnedSigners is refused too"
+        Remove-Item -Path "$pinKey\$service"
+
+        # ---- protect: a plaintext secret, to a key file and to stdout. ----
+        $secretFile = Join-Path $keyDir "db.pass"
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $secretBytes = $utf8.GetBytes("hunter2`r`n")
+        $r = Run-Cli @("protect", "-sn", $service, "-sid", "db.password", "--secret-stdin", "-kf", $secretFile, "-fp", $kekFp) -StdIn $secretBytes
+        HostCheck (($r.ExitCode -eq 0) -and ($r.Out -match "protected secret written to") -and $r.Out.Contains("fingerprint: $kekFp (confirmed)") -and ((Get-Item $secretFile).Length -eq 366)) "host: protect writes a secret's key file of 366 bytes, naming the KEK"
+        HostCheck (-not ($r.Out + $r.Err).Contains("hunter2")) "host: and prints nothing of the secret"
+        $r = Run-Cli @("protect", "-sn", $service, "-sid", "db.password", "--secret-stdin", "-kf", $secretFile) -StdIn $secretBytes
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "already exists; pass --force")) "host: protect replaces no key file without --force"
+        $before = [System.IO.File]::ReadAllBytes($secretFile)
+        $r = Run-Cli @("protect", "-sn", $service, "-sid", "db.password", "--secret-stdin", "-kf", $secretFile, "--force") -StdIn $secretBytes
+        HostCheck (($r.ExitCode -eq 0) -and -not (Same-Bytes $before ([System.IO.File]::ReadAllBytes($secretFile)))) "host: with --force it does"
+        $r = Run-Cli @("protect", "-sn", $service, "-sid", "db.password", "--secret-stdin", "--stdout") -StdIn $secretBytes
+        HostCheck (($r.ExitCode -eq 0) -and ([Convert]::FromBase64String($r.Out.Trim()).Length -eq 366) -and ($r.Err -match "protected secret printed as base64")) "host: --stdout prints the payload alone, as base64"
+        $r = Run-Cli @("protect", "-sn", $service, "-sid", "db.password", "--secret-stdin", "--stdout", "-fp", ("00" * 32)) -StdIn $secretBytes
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "NOT committed to that key") -and ($r.Out -eq "")) "host: another KEK's --fingerprint: nothing is printed"
+        $r = Run-Cli @("protect", "-sn", $service, "-sid", "db.password", "--secret-stdin", "--base64", "--stdout") -StdIn ($utf8.GetBytes("AAEC/w=="))
+        HostCheck ($r.ExitCode -eq 0) "host: --base64 takes a binary secret"
+        foreach ($case in @(
+                @{ Bytes = $utf8.GetBytes("`n"); Args = @(); Match = "the secret input is empty"; What = "an empty secret" },
+                @{ Bytes = $utf8.GetBytes("x" * 257); Args = @(); Match = "must be 1 to 256 bytes, got 257"; What = "a secret of 257 bytes" },
+                @{ Bytes = $utf8.GetBytes("x" * 400); Args = @(); Match = "is longer than \d+ bytes"; What = "far too long a secret" },
+                @{ Bytes = $utf8.GetBytes("not base64!"); Args = @("--base64"); Match = "the secret input is not valid base64"; What = "bad base64" },
+                @{ Bytes = [byte[]](0xFF, 0xFE, 0x61, 0x00); Args = @(); Match = "UTF-16"; What = "UTF-16" })) {
+            $r = Run-Cli (@("protect", "-sn", $service, "-sid", "db.password", "--secret-stdin", "--stdout") + $case.Args) -StdIn $case.Bytes
+            HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match $case.Match) -and ($r.Out -eq "")) "host: protect refuses $($case.What)"
+        }
+
+        # Sealed secrets: the refusals that come before any key.
+        $sv = $secretVectors.valid | Where-Object { $_.name -eq "signed-from-mu" }
+        $sealedSecret = Join-Path $workDir "vector.secret"
+        [System.IO.File]::WriteAllBytes($sealedSecret, (From-Hex $sv.envelope))
+        $r = Run-Cli @("protect", "-sn", "other.service", "-sid", $sv.secret_name, "--secret-envelope-file", $sealedSecret, "--stdout")
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "the sealed secret was not accepted.*ENVELOPE_WRONG_SERVICE") -and ($r.Out -eq "")) "host: a sealed secret for another service is ENVELOPE_WRONG_SERVICE"
+        $r = Run-Cli @("protect", "-sn", $sv.service, "-sid", "another.name", "--secret-envelope-file", $sealedSecret, "--stdout")
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_WRONG_SECRET") -and ($r.Out -eq "")) "host: under another secret name, ENVELOPE_WRONG_SECRET"
+        $r = Run-Cli @("protect", "-sn", $sv.service, "-sid", $sv.secret_name, "--secret-envelope-stdin", "--stdout") -StdIn ((From-Hex $sv.envelope) + [byte[]](0))
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED")) "host: a sealed secret on stdin with a byte too many is ENVELOPE_MALFORMED"
+        $r = Run-Cli @("protect", "-sn", $service, "-sid", "db.password", "--secret-envelope-file", $sealed, "--stdout")
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED") -and ($r.Err -match "wrap --dek-envelope-file")) "host: protect given a DEK envelope names wrap"
+        $r = Run-Cli @("wrap", "-sn", $service, "-kf", (Join-Path $keyDir "never2.key"), "--dek-envelope-file", $sealedSecret)
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "ENVELOPE_MALFORMED") -and ($r.Err -match "protect --secret-envelope-file")) "host: wrap given a sealed secret names protect"
+
+        New-ItemProperty -Path $policyKey -Name DeliveryRequireSignedSecrets -PropertyType MultiString -Value @($service) -Force | Out-Null
+        $r = Run-Cli @("protect", "-sn", $service, "-sid", "db.password", "--secret-file", (Join-Path $workDir "no-such-secret"), "--stdout")
+        HostCheck (($r.ExitCode -eq 1) -and ($r.Err -match "DeliveryRequireSignedSecrets") -and ($r.Err -match "SIGNED_DELIVERY_REQUIRED") -and ($r.Err -match "--secret-envelope-file") -and ($r.Out -eq "")) "host: DeliveryRequireSignedSecrets refuses a plaintext secret before reading it, for --stdout too"
+        $r = Run-Cli @("wrap", "-kf", $plainKey, "-sn", $service, "--dek-stdin", "--force") -StdIn $dekBytes
+        HostCheck ($r.ExitCode -eq 0) "host: and says nothing of a plaintext DEK"
+        Remove-ItemProperty -Path $policyKey -Name DeliveryRequireSignedSecrets
+        # Two secrets' replay states, one of them another service's, for
+        # retire below.
+        $myState = Join-Path $deliveryDir "state\$service@db.password.state"
+        $otherState = Join-Path $deliveryDir "state\${service}x@db.password.state"
+        [System.IO.File]::WriteAllBytes($myState, [byte[]](1))
+        [System.IO.File]::WriteAllBytes($otherState, [byte[]](1))
 
         # Rotation.
         $rotated = Join-Path $workDir "host-rotated.ek"
@@ -422,6 +564,7 @@ try {
         $r = Run-Cli @("retire", "-sn", $service, "-fp", $kekFp)
         HostCheck ($r.ExitCode -eq 0) "host: retire the KEK"
         HostCheck (-not (Test-Path (Join-Path $deliveryDir "$service.dk")) -and -not (Test-Path (Join-Path $deliveryDir "state\$service.state"))) "host: and the service's delivery files go with it"
+        HostCheck (-not (Test-Path -LiteralPath $myState) -and (Test-Path -LiteralPath $otherState)) "host: its secrets' replay states too, and no other service's"
         $kekFp = $null
     } finally {
         if ($kekFp) { Run-Cli @("retire", "-sn", $service, "-fp", $kekFp) | Out-Null }
@@ -434,6 +577,7 @@ try {
         }
         if ($pinKeyExisted) {
             Remove-ItemProperty -Path $pinKey -Name $service -ErrorAction SilentlyContinue
+            Remove-Item -Path "$pinKey\$service" -ErrorAction SilentlyContinue
         } else {
             Remove-Item -Path $pinKey -Recurse -ErrorAction SilentlyContinue
         }

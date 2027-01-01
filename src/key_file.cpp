@@ -646,15 +646,18 @@ namespace hkdfguard {
         // Reads a file already known to be no longer than
         // kMaxPlaintextTextLen into a buffer that's wiped afterwards, and
         // reports whether it holds a DEK as text. Nothing read here is ever
-        // copied to the caller. A read error just means "can't tell", and
-        // the caller reports the file as too short, which it is.
+        // copied to the caller. A read error is FILE_IO, not "too short":
+        // an account that can read the file could otherwise hide a plaintext
+        // DEK from the check (and from event 2006) by holding a byte-range
+        // lock on it.
         bool SmallFileLooksLikePlaintextDek(HANDLE file) {
             SecureBuffer<kMaxPlaintextTextLen + 1> contents;
             DWORD total = 0;
             while (total < contents.size()) {
                 DWORD got = 0;
                 if (!ReadFile(file, contents.data() + total, static_cast<DWORD>(contents.size() - total), &got, nullptr)) {
-                    return false;
+                    throw HkdfGuardError(HKDFGUARD_ERR_FILE_IO,
+                                         "a short key file could not be read to check whether it holds a plaintext DEK");
                 }
                 if (got == 0) {
                     break;
@@ -872,7 +875,12 @@ namespace hkdfguard {
         return result;
     }
 
-    void ReadWrappedKeyFile(const std::wstring &wide_path, uint8_t *out, FILE_ID_INFO *file_id) {
+    namespace {
+    // Both kinds of file: a wrapped DEK's, or with `secret` a wrapped
+    // secret's, which differ in their size, in what a short file may be and
+    // in the parser that has the last word.
+    void ReadPayloadFile(const std::wstring &wide_path, bool secret, uint8_t *out, FILE_ID_INFO *file_id) {
+        const size_t payload_len = secret ? kSecretTotalLen : kTotalLen;
         std::wstring expected = StripExtendedPrefix(ExpectedFullPath(wide_path));
         RequireLocalDrivePath(expected);
 
@@ -1005,6 +1013,17 @@ namespace hkdfguard {
         if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_IO, "path is a directory");
         }
+        // Nor may it have a second name. A hard link is not a reparse point,
+        // and GetFinalPathNameByHandle reports the name the handle was opened
+        // by, so neither the walk nor the roots check can see one: a link
+        // made inside a key root to a key file kept elsewhere on the volume -
+        // an old one, or one outside KeyRootPaths - would be judged by that
+        // file's own, trusted security and read as if it lived here
+        // (remediation KEY-9). A key file never legitimately has two names,
+        // and the CLI refuses to write over one that does.
+        if (info.nNumberOfLinks != 1) {
+            throw HkdfGuardError(HKDFGUARD_ERR_FILE_UNTRUSTED, "path has more than one name (a hard link)");
+        }
         // And the file's own name. Short names are refused rather than
         // accepted: they are a second, auto-generated name for the same file,
         // and a check that matches one spelling can miss the other.
@@ -1049,26 +1068,26 @@ namespace hkdfguard {
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_IO, "GetFileSizeEx failed");
         }
         const auto size = std::bit_cast<LONGLONG>(size_field); // the whole union, not one member
-        if (size == HKDFGUARD_DEK_LEN) {
+        if (!secret && size == HKDFGUARD_DEK_LEN) {
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, "file is the size of a plaintext DEK");
         }
-        if (std::cmp_less(size, kTotalLen)) {
-            if (std::cmp_less_equal(size, kMaxPlaintextTextLen) &&
+        if (std::cmp_less(size, payload_len)) {
+            if (!secret && std::cmp_less_equal(size, kMaxPlaintextTextLen) &&
                 SmallFileLooksLikePlaintextDek(file)) {
                 throw HkdfGuardError(HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, "file holds a DEK as text, or raw with a line ending");
             }
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_TOO_SHORT, "file is shorter than a wrapped payload");
         }
-        if (std::cmp_greater(size, kTotalLen)) {
+        if (std::cmp_greater(size, payload_len)) {
             throw HkdfGuardError(HKDFGUARD_ERR_FILE_TOO_LONG, "file is longer than a wrapped payload");
         }
 
         // ReadFile may return fewer bytes than asked for, so loop until the
         // payload is complete or the file runs out.
         DWORD total = 0;
-        while (total < kTotalLen) {
+        while (total < payload_len) {
             DWORD got = 0;
-            if (!ReadFile(file, out + total, static_cast<DWORD>(kTotalLen - total), &got, nullptr)) {
+            if (!ReadFile(file, out + total, static_cast<DWORD>(payload_len - total), &got, nullptr)) {
                 throw HkdfGuardError(HKDFGUARD_ERR_FILE_IO, "ReadFile failed");
             }
             if (got == 0) {
@@ -1078,7 +1097,7 @@ namespace hkdfguard {
         }
         // The size was checked above and nobody can write while this handle
         // is open, so this should always hit end of file - confirmed rather
-        // than assumed, so "exactly kTotalLen bytes" is a fact about what was
+        // than assumed, so "exactly payload_len bytes" is a fact about what was
         // read, not just about what GetFileSizeEx reported.
         uint8_t extra = 0;
         DWORD got_extra = 0;
@@ -1101,7 +1120,11 @@ namespace hkdfguard {
         // other platforms' builds of this ABI report for a malformed key
         // file, unknown version included.
         try {
-            ParseWrappedDek(out, static_cast<int32_t>(kTotalLen));
+            if (secret) {
+                ParseWrappedSecret(out, static_cast<int32_t>(payload_len));
+            } else {
+                ParseWrappedDek(out, static_cast<int32_t>(payload_len));
+            }
         } catch (const HkdfGuardError &e) {
             if (e.code() == HKDFGUARD_ERR_PAYLOAD_MALFORMED || e.code() == HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED) {
                 throw HkdfGuardError(HKDFGUARD_ERR_FILE_MALFORMED, e.what());
@@ -1128,6 +1151,15 @@ namespace hkdfguard {
                 std::memcpy(file_id->FileId.Identifier, index, sizeof(index));
             }
         }
+    }
+    } // namespace
+
+    void ReadWrappedKeyFile(const std::wstring &path, uint8_t *out, FILE_ID_INFO *file_id) {
+        ReadPayloadFile(path, false, out, file_id);
+    }
+
+    void ReadWrappedSecretFile(const char *path, uint8_t *out) {
+        ReadPayloadFile(PathToWide(path), true, out, nullptr);
     }
 
 } // namespace hkdfguard

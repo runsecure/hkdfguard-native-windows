@@ -56,6 +56,11 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
+# What CI's build job requires of a release (build.yml): the Spectre-
+# mitigated libraries, or the build fails instead of warning. Inherited by
+# every Build-Dist.ps1 and Build-Msi.ps1 this script runs.
+$env:HKDFGUARD_REQUIRE_SPECTRE_LIBS = "1"
+
 function Write-Section($title) {
     Write-Host ""
     Write-Host "==== $title ====" -ForegroundColor Cyan

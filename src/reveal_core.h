@@ -13,6 +13,7 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace hkdfguard {
     class Staging;
@@ -38,6 +39,18 @@ namespace hkdfguard {
         std::array<uint8_t, kFingerprintLen> fingerprint{}; // the opened KEK's, which the payload's matched
     };
 
+    // The same for UnwrapSecretCore, with the length of the secret in the
+    // block it authenticated.
+    struct RevealedSecret {
+        std::array<uint8_t, kSecretTotalLen> bytes{};
+        uint8_t version = 0;
+        uint8_t provider_type = 0;
+        uint32_t key_id = 0;
+        uint64_t created_at = 0; // when the secret was wrapped; authenticated
+        std::array<uint8_t, kFingerprintLen> fingerprint{};
+        size_t secret_len = 0; // 1 to kSecretMaxLen: `out_block` + 2 on
+    };
+
     // Recovers the DEK from `payload` into `out_dek`, for the already
     // normalized `normalized_service` (service_name.h). In order: parses
     // the payload (PAYLOAD_MALFORMED / PAYLOAD_UNSUPPORTED); refuses a
@@ -60,7 +73,7 @@ namespace hkdfguard {
     // failure.
     //
     // Under PreferTpm, a Software KSP payload that opens is checked against
-    // the TPM: if the service also has a TPM KEK there, event 1017 is
+    // the TPM: if the service also has a TPM KEK there, event 1018 is
     // written, once per process (docs/specs/aead-sessions-v1-windows.md
     // section 7). Each service is probed at most once per process, and
     // never once the event is written.
@@ -69,6 +82,19 @@ namespace hkdfguard {
         std::span<const uint8_t> payload,
         Staging &staging,
         std::span<uint8_t, HKDFGUARD_DEK_LEN> out_dek);
+
+    // UnwrapCore for a wrapped secret (kSecretTotalLen bytes) of the name
+    // `secret_name` (valid: service_name.h's IsValidSecretName): the same
+    // steps, checks and codes in the same order, the key derived under the
+    // secret's label. The block is decrypted straight into `out_block`, which
+    // the caller wipes, and whose length and padding are checked once it has
+    // authenticated (PAYLOAD_MALFORMED). No age limit applies to a secret.
+    RevealedSecret UnwrapSecretCore(
+        const std::string &normalized_service,
+        std::string_view secret_name,
+        std::span<const uint8_t> payload,
+        Staging &staging,
+        std::span<uint8_t, kSecretBlockLen> out_block);
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
     // Test seam: called by UnwrapCore just after the KEK opens, before its

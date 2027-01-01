@@ -867,6 +867,29 @@ void KeyFileErrorChecks() {
               "audit: a re-wrap the CLI did not write is 2005 (error), naming the key file, quoted (spec 17.6 step 7)");
         Check(clean, "audit: no event written for such a path holds a raw line break");
     }
+    // Bidirectional and invisible characters are escaped too, so a path
+    // can't display in Event Viewer as another one.
+    {
+        const std::wstring spoof = L"C:\\keys\\\u202Eyek.ppa\u2066x\u200By\uFEFFz\u061C.key";
+        hkdfguard::LogSessionKeyFileRefused(hkdfguard::AuditOp::Decrypt, spoof, HKDFGUARD_ERR_FILE_UNTRUSTED);
+        const std::vector<CapturedEvent> refused = WithId(TakeEvents(), 2003);
+        const std::wstring want = L"\"C:\\keys\\\\u202eyek.ppa\\u2066x\\u200by\\ufeffz\\u061c.key\"";
+        Check(refused.size() == 1 && Contains(refused[0].text, L"refused key file " + want + L": ") &&
+                  refused[0].text.find_first_of(L"\u202E\u2066\u200B\uFEFF\u061C") == std::wstring::npos,
+              "audit: a key-file path's bidirectional and invisible characters are escaped");
+    }
+
+    // The longest path Windows allows, every character of it escaped: the
+    // record must stay under ReportEventW's 31,839 characters, or it is lost.
+    {
+        const std::wstring longest = L"C:\\start" + std::wstring(32'740, L'\u2028') + L"\\end.key";
+        hkdfguard::LogSessionKeyFileRefused(hkdfguard::AuditOp::Decrypt, longest, HKDFGUARD_ERR_FILE_UNTRUSTED);
+        const std::vector<CapturedEvent> refused = WithId(TakeEvents(), 2003);
+        Check(refused.size() == 1 && refused[0].text.size() < 31'839 && Contains(refused[0].text, L"\"C:\\start") &&
+                  Contains(refused[0].text, L"\\end.key\"") &&
+                  Contains(refused[0].text, L"\"...(" + std::to_wstring(longest.size() - 1024) + L" characters omitted)...\""),
+              "audit: a very long key-file path is shortened to its two ends, so the event is still written");
+    }
 
     const std::wstring writable = dir + L"\\everyone-writes.key";
     Check(WriteBytes(writable, std::vector<uint8_t>(200, 0)) &&
@@ -1030,13 +1053,37 @@ void KeyFileRootsChecks() {
               Contains(events[0].text, L"KeyRootPaths"),
           "audit: 2003 for a session key file outside every root, op and path");
     // hkdfguard_open_file's own record names the roots in force too.
-    hkdfguard::LogKeyFileOutsideRoots(outside + L"\\a.key", keys);
+    hkdfguard::LogKeyFileOutsideRoots(hkdfguard::AuditOp::OpenFile, outside + L"\\a.key", keys);
     events = WithId(TakeEvents(), 2003);
     Check(events.size() == 1 && events[0].type == EVENTLOG_WARNING_TYPE &&
               Contains(events[0].text, L"hkdfguard_open_file refused key file \"" + outside + L"\\a.key\": "
                                        L"HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS (-40)") &&
               Contains(events[0].text, L"Roots in force: \"" + keys + L"\""),
           "audit: hkdfguard_open_file's 2003 names the file and the roots in force");
+
+    // The other refusals that point at tampering are 2003 too, from either
+    // open call, as Linux's key_file_refused (remediation KEY-10); a setup
+    // mistake writes nothing.
+    for (const auto& [code, says] : std::vector<std::pair<int32_t, std::wstring>>{
+             {HKDFGUARD_ERR_FILE_UNTRUSTED, L"could be written or replaced"},
+             {HKDFGUARD_ERR_FILE_MALFORMED, L"not a well-formed wrapped payload"},
+             {HKDFGUARD_ERR_FILE_TOO_SHORT, L"not a well-formed wrapped payload"},
+             {HKDFGUARD_ERR_FILE_TOO_LONG, L"not a well-formed wrapped payload"}}) {
+        for (const auto& [op, name] : {std::pair{hkdfguard::AuditOp::OpenFile, L"hkdfguard_open_file"},
+                                       std::pair{hkdfguard::AuditOp::OpenSecretFile, L"hkdfguard_open_secret_file"}}) {
+            hkdfguard::LogKeyFileRefused(op, outside + L"\\a.key", code);
+            events = WithId(TakeEvents(), 2003);
+            Check(events.size() == 1 && events[0].type == EVENTLOG_WARNING_TYPE &&
+                      Contains(events[0].text, std::wstring(name) + L" refused key file \"" + outside + L"\\a.key\": ") &&
+                      Contains(events[0].text, L"(" + std::to_wstring(code) + L")") && Contains(events[0].text, says),
+                  "audit: " + Utf8(name) + " writes 2003 for a key file refused with" + Code(code));
+        }
+    }
+    for (const int32_t code : {HKDFGUARD_ERR_FILE_NOT_FOUND, HKDFGUARD_ERR_FILE_ACCESS_DENIED, HKDFGUARD_ERR_FILE_IO,
+                               HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS}) {
+        hkdfguard::LogKeyFileRefused(hkdfguard::AuditOp::OpenFile, outside + L"\\a.key", code);
+        Check(TakeEvents().empty(), "audit: LogKeyFileRefused writes nothing for" + Code(code));
+    }
 
     hkdfguard::SetTestKeyFileRootsOverride(Roots{TestKeyRoot()});
     hkdfguard::SetTestSecurityModelOverride(std::nullopt);
@@ -1414,7 +1461,39 @@ void IdentityChecks(const Fixture& f) {
                       "session: KEK_ACCESS_DENIED, nothing cached" + Code(warm_rc) + Code(ident_rc));
             }
         }
-        TakeEvents(); // the two refused opens' 2000s: not this section's subject
+        // Warm cache, the user's own SID deny-only (N-3): the same user,
+        // logon session, groups and integrity level as the process token,
+        // but a grant to the user is no grant to it. With the key file
+        // readable through that grant alone, it must not use the process
+        // token's session, and its own open is refused.
+        {
+            HANDLE process = nullptr;
+            HANDLE deny_only = nullptr;
+            std::vector<uint8_t> me_sid = ProcessUserSid();
+            SID_AND_ATTRIBUTES disable{me_sid.data(), 0};
+            const bool made = !me_sid.empty() &&
+                              OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY |
+                                                                        TOKEN_IMPERSONATE, &process) &&
+                              CreateRestrictedToken(process, 0, 1, &disable, 0, nullptr, 0, nullptr, &deny_only) != FALSE;
+            if (process != nullptr) {
+                CloseHandle(process);
+            }
+            Check(made, "identity: test setup: a token whose user SID is deny-only");
+            if (made) {
+                Check(SetProtectedDacl(file, L"D:(A;;FA;;;SY)(A;;FA;;;" + me + L")"),
+                      "identity: test setup: the key file readable by the user, not by Administrators");
+                const int warm_rc = EncryptVia(false, kService, path, 1, {}, pt).rc;
+                const size_t sessions = OpenSessions();
+                int deny_rc = 0;
+                const bool ran_deny = RunAs(deny_only, [&] { deny_rc = EncryptVia(false, kService, path, 1, {}, pt).rc; });
+                Check(warm_rc == HKDFGUARD_OK && ran_deny && deny_rc != HKDFGUARD_OK && OpenSessions() == sessions,
+                      "identity: warm cache - a token whose user SID is deny-only never uses the process token's "
+                      "session; its own open is refused" + Code(warm_rc) + Code(deny_rc));
+                Check(SetProtectedDacl(file, L"D:" + allow), "identity: test setup: restore the key file's access");
+                CloseHandle(deny_only);
+            }
+        }
+        TakeEvents(); // the refused opens' 2000s: not this section's subject
 
         // Every refresh worker reverted before going back to the pool.
         PoolProbe probe;
@@ -2498,6 +2577,33 @@ void BudgetRegistryChecks(const Fixture& f) {
         aead::SetTestBudgetKeepThreshold(0);
     }
     {
+        // A session opened and released for every encryption: its entry goes
+        // each time, but what it counted is carried to the next.
+        aead::SetTestBudgetLimits(4, 8);
+        const std::vector<uint8_t> p = Fixture::Wrap(kService, RandomDek());
+        (void)TakeEvents();
+        const size_t before = aead::TestBudgetEntries();
+        bool ok = true;
+        for (int i = 0; i < 8; ++i) {
+            ok = EncryptWrapped(kService, p, 1, pt).rc == HKDFGUARD_OK && release(p) == HKDFGUARD_OK && ok;
+        }
+        Check(ok && aead::TestBudgetEntries() == before,
+              "budget registry: eight one-encryption sessions of one DEK, none leaving an entry");
+        const int ninth = EncryptWrapped(kService, p, 1, pt).rc;
+        (void)release(p);
+        const int tenth = EncryptWrapped(kService, p, 1, pt).rc;
+        (void)release(p);
+        Check(ninth == HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED && tenth == HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED,
+              "budget registry: the ninth and tenth are past the limit, though every session counted one" + Code(ninth));
+        const std::vector<CapturedEvent> events = TakeEvents();
+        Check(WithId(events, 1011).size() == 1 && WithId(events, 2010).size() == 1,
+              "budget registry: and 1011 and 2010 are each written once, not once per session");
+        Check(EncryptWrapped(kService, Fixture::Wrap(kService, RandomDek()), 2, pt).rc == HKDFGUARD_OK,
+              "budget registry: another key is not held to that count");
+        Flush();
+        aead::SetTestBudgetLimits(0, 0);
+    }
+    {
         const size_t kept = aead::TestBudgetEntries();
         constexpr int kDistinctDeks = 10'000;
         size_t most = kept;
@@ -2656,6 +2762,19 @@ void AgeOnFailedRefreshChecks(const Fixture& f) {
     Check(before && before->state == aead::SessionState::Ended && FindSession(path) == nullptr,
           "age on a failing refresh: key file unreadable, a DEK past the max ends the session");
     Check(MoveFileW(gone.c_str(), file.c_str()) != FALSE, "age on a failing refresh: test setup: the key file back");
+
+    // An attempt that read the policy, then finished past its deadline: its
+    // keys are discarded, the limits it read are not.
+    sealed = open("a session with no age limit, before a late refresh");
+    aead::SetTestRefreshInjection(aead::RefreshInjection::Hang, 0, 1500);
+    hkdfguard::SetTestPayloadAgePolicyOverride(tight);
+    TickNoWait(period); // starts the attempt, which hangs
+    TickNoWait(period); // past its deadline: counted as failed
+    aead::SetTestRefreshInjection(aead::RefreshInjection::None);
+    aead::TestWaitForRefreshIdle();
+    rc = EncryptVia(false, kService, path, 1, {}, pt).rc;
+    Check(rc == HKDFGUARD_ERR_KEY_ROTATION_REQUIRED,
+          "age on a late refresh: the tightened encrypt limit it read refuses encrypt" + Code(rc));
 
     // The provider failing.
     sealed = open("a session with no age limit, again");
@@ -2857,7 +2976,7 @@ void RewrapChecks(const Fixture& f) {
 // windows.md section 7) and 1016 across providers. A Software KSP payload
 // under SoftwareOnly is never checked against the TPM. Under PreferTpm,
 // with a TPM KEK beside the software one, the first such payload opened
-// writes 1017 once per process, and re-wrapping it moves it to the TPM
+// writes 1018 once per process, and re-wrapping it moves it to the TPM
 // with a 1016 that is a warning. Needs a TPM that can hold a version 2 KEK;
 // skipped otherwise.
 void LowerProviderChecks(const Fixture& f) {
@@ -2895,8 +3014,8 @@ void LowerProviderChecks(const Fixture& f) {
 
     hkdfguard::TestResetLowerProviderWarning();
     (void)TakeEvents();
-    Check(unwrap(payload) == HKDFGUARD_OK && WithId(TakeEvents(), 1017).empty(),
-          "lower provider: under SoftwareOnly a Software KSP payload writes no 1017");
+    Check(unwrap(payload) == HKDFGUARD_OK && WithId(TakeEvents(), 1018).empty(),
+          "lower provider: under SoftwareOnly a Software KSP payload writes no 1018");
 
     struct RestorePolicy {
         RestorePolicy() = default;
@@ -2915,21 +3034,21 @@ void LowerProviderChecks(const Fixture& f) {
         std::printf("       lower provider: no TPM KEK (%d: %s)\n", e.code(), e.what());
     }
     if (!tpm) {
-        Skip("lower provider: event 1017 and a 1016 across providers (no TPM that can hold a version 2 KEK)");
+        Skip("lower provider: event 1018 and a 1016 across providers (no TPM that can hold a version 2 KEK)");
         return;
     }
     (void)TakeEvents();
     hkdfguard::TestResetLowerProviderWarning();
     const int first = unwrap(payload);
     const int second = unwrap(payload);
-    const std::vector<CapturedEvent> warned = WithId(TakeEvents(), 1017);
+    const std::vector<CapturedEvent> warned = WithId(TakeEvents(), 1018);
     Check(first == HKDFGUARD_OK && second == HKDFGUARD_OK,
           "lower provider: PreferTpm still opens a Software KSP payload beside a TPM KEK" + Code(first));
     Check(warned.size() == 1 && warned[0].type == EVENTLOG_WARNING_TYPE &&
               Contains(warned[0].text, L"for service '" + Wide(kService) + L"', which also has a KEK in Microsoft "
                                        L"Platform Crypto Provider") &&
               Contains(warned[0].text, L"Logged once per process"),
-          "lower provider: the first such payload writes one 1017 (warning), the second none");
+          "lower provider: the first such payload writes one 1018 (warning), the second none");
 
     std::vector<uint8_t> moved;
     const int rc = rewrap(payload, moved);
@@ -2942,7 +3061,7 @@ void LowerProviderChecks(const Fixture& f) {
               Contains(across[0].text, L" provider='Microsoft Platform Crypto Provider (TPM, provider_type 1)'") &&
               Contains(across[0].text, L"moved to another provider"),
           "lower provider: a re-wrap across providers is a 1016 warning naming both (spec 17.7)");
-    Check(WithId(events, 1017).empty(), "lower provider: 1017 is not written again for the re-wrap");
+    Check(WithId(events, 1018).empty(), "lower provider: 1018 is not written again for the re-wrap");
     Check(unwrap(moved) == HKDFGUARD_OK, "lower provider: the moved payload opens under the TPM KEK");
 
     try {

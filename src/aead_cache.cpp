@@ -193,6 +193,18 @@ namespace hkdfguard::aead {
             // never needs it.
             const OwnedHandle caller_token = OpenCallerToken();
             OwnedHandle refresh_token = DuplicateForRefresh(caller_token.get());
+            // The identity was read before the token was opened. Another
+            // thread adjusting the shared process token's groups or
+            // privileges in between would cache, under the identity read,
+            // a session whose refreshes run as another: so the duplicate's
+            // own identity must be the one the entry is keyed on.
+            {
+                const CallerIdentity duplicated = IdentityOfToken(refresh_token.get());
+                if (!std::ranges::equal(duplicated.view(), request.key.identity)) {
+                    throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR,
+                                         "the caller's token changed while its session was being opened; try again");
+                }
+            }
 
             // Then the policy.
             const std::optional<SessionPolicy> policy = LoadSessionPolicy();

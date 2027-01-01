@@ -1,7 +1,8 @@
 # Specification: signed, ML-KEM-encrypted DEK delivery, version 1 (Windows)
 
 **Status:** Implemented in hkdfguard-native-windows 0.9.4
-**Companion to:** [dek-delivery-v1.md](dek-delivery-v1.md) (the Linux specification, whose
+**Companion to:** [dek-delivery-v1.md](dek-delivery-v1.md) and, for §10,
+[secret-delivery-v1.md](secret-delivery-v1.md) (the Linux specification, whose
 §4 envelope format, §5.2 and §5.3 file formats, §7.1 check order, §10 reason codes and
 §11 audit IDs this library reproduces exactly), and
 [ADR-0004](../adr/0004-signed-ml-kem-dek-delivery.md).
@@ -17,9 +18,11 @@ Section numbers below are this document's; "spec §n" means the Linux specificat
 
 - Envelope delivery is a feature of `hkdfguard.exe` only. The delivery sources
   (`src/delivery_*.cpp`) are compiled into the tool and the tests, **never** into
-  `HkdfGuard.dll`. The DLL exports nothing new (R2); `include/hkdfguard.h` gains only
-  the reason codes −128 to −138. `wrap_core.cpp`, the one wrap both paths share (R3),
-  is compiled into both.
+  `HkdfGuard.dll`. Delivery adds no export to the DLL (R2); `include/hkdfguard.h` gains
+  only the reason codes −128 to −139. `wrap_core.cpp`, the one wrap both paths share (R3),
+  is compiled into both. (The DLL's three functions for secrets, `hkdfguard_wrap_secret`,
+  `hkdfguard_unwrap_secret` and `hkdfguard_open_secret_file`, are not delivery's: they
+  wrap, unwrap and read a protected secret however it arrived.)
 - The plaintext path (`wrap --dek-stdin | --dek-file`) is unchanged unless
   `RequireSignedDelivery` covers the service (§3).
 - The vectors in `dek-delivery-v1-vectors.json` are reproduced byte for byte
@@ -49,9 +52,10 @@ Linux's `[delivery]` table becomes values under `HKLM\Software\Policies\HkdfGuar
 | Value | Type | Meaning | Default |
 |---|---|---|---|
 | `DeliveryKeyDir` | `REG_SZ` | the delivery directory: an absolute drive-letter path, no trailing separator, no `.` or `..` | `%ProgramFiles%\HkdfGuard\Delivery` |
-| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | T: the longest `expires_at − created_at` accepted, 60 to 86400 | 3600 |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | T: the greatest age accepted, counted from `created_at`, 60 to 86400 | 3600 |
 | `DeliveryClockSkewSeconds` | `REG_DWORD` | S: the clock skew tolerated, 0 to 3600 | 300 |
 | `RequireSignedDelivery` | `REG_DWORD` 0 or 1, or `REG_MULTI_SZ` of service names | refuse plaintext `wrap` for every service (1) or for the services listed | none |
+| `DeliveryRequireSignedSecrets` | as `RequireSignedDelivery` | refuse a plaintext `protect` for those services (§10) | none |
 | `PinnedSigners\<service>` | `REG_MULTI_SZ` | 1 to 16 signer fingerprints (64 hex characters) | none |
 
 - The policy is read once per command, fresh each time, by `hkdfguard.exe` only. No C
@@ -62,6 +66,11 @@ Linux's `[delivery]` table becomes values under `HKLM\Software\Policies\HkdfGuar
   invalid: `HKDFGUARD_ERR_POLICY_INVALID`, event 2004, with a message naming the value
   and the service. Until it is fixed, every delivery-key command and every `wrap`
   (plaintext included) fails. In particular:
+  - the `[delivery]` table's unknown-key rule covers the whole of
+    `HKLM\Software\Policies\HkdfGuard`, which these values share with the library's other
+    settings. A value that is no setting of this version, delivery's or otherwise, a subkey
+    other than `PinnedSigners`, or any subkey of `PinnedSigners` makes the policy invalid.
+    Names compare ignoring case. The DLL still ignores a name it does not know;
   - each service named in `RequireSignedDelivery`'s list, and every service when it is
     1, must have pins. When it is 1, at least one `PinnedSigners` value must exist;
   - `RequireSignedDelivery` that requires anything is invalid on a host that cannot
@@ -74,8 +83,8 @@ Linux's `[delivery]` table becomes values under `HKLM\Software\Policies\HkdfGuar
   ```
 
   To pin more than one signer, separate the fingerprints with `\0` in `/d`.
-- Update the library before the policy. An older library ignores these values, so a
-  `RequireSignedDelivery` set before the upgrade is not enforced until it lands.
+- Update the library before the policy. A version older than a value refuses the policy
+  that sets it, as it does any unknown name.
 
 ## 4. Cryptography and memory
 
@@ -135,7 +144,9 @@ fingerprint   32   the KEK's fingerprint
 <key_dir>\<service>.dk           current delivery key
 <key_dir>\<service>.dk-prev      previous delivery key, after a rotation
 <key_dir>\state\                 as above, plus HkdfGuardDeployers: modify
-<key_dir>\state\<service>.state  replay state
+<key_dir>\state\<service>.state  replay state, of the service's DEKs
+<key_dir>\state\<service>@<secret name>.state
+                                 replay state, of one of its secrets (§10)
 <key_dir>\state\<service>.lock   the service's delivery lock
 ```
 
@@ -175,6 +186,12 @@ The commands and their checks are those of spec §8, with Windows paths and ACLs
 | `attach-signature` | the pipeline | `--out`, owner only |
 | `wrap --dek-envelope-stdin\|--dek-envelope-file` | a deployer, as for a plaintext `wrap` | the key file, as for a plaintext `wrap` |
 
+- `wrap` prints the fingerprint of the KEK it used, for a plaintext DEK and an envelope
+  alike. With `--fingerprint`, any other KEK is an error, found before the key file is
+  written and the envelope recorded (spec §7.1 step 10), so the envelope can be delivered
+  again. Under `PreferTpm` this is what stops a delivery to a software KEK that is used
+  because the TPM could not be.
+
 - No output file is ever replaced: each is created with `FILE_CREATE`, relative to its
   folder's handle, with a protected DACL set at creation: the
   running account, plus read for Everyone on a public key.
@@ -213,7 +230,10 @@ The command takes no arguments (`src/delivery_setup.h`). It:
 3. Opens the delivery directory, then `state` inside it, by handle and as themselves,
    creating either if it is missing.
 4. Fails if either is a junction, symbolic link or other reparse point. Nothing is changed
-   through it or inside it, and the message says how to remove it.
+   through it or inside it, and the message says how to remove it. It also fails if a
+   folder that was already there belongs to an account other than SYSTEM, Administrators,
+   TrustedInstaller or the one running the command. That account made it, and may hold a
+   handle that can change its permissions, which outlives any set here.
 5. Sets each folder's owner and whole DACL on its handle:
 
    | Object | Owner | DACL (protected) |
@@ -254,7 +274,7 @@ Consequences:
 
 ## 8. Audit events
 
-Events 1013, 1014, 1015, 2012 and 2013 (spec §11) are written to the Application log
+Events 1013, 1014, 1015, 2012, 2013 and 2015 (spec §11) are written to the Application log
 under the source `hkdfguard-native-windows`, with the usual caller fields. Their texts are in
 `src/event_messages.mc`. A plaintext wrap through `hkdfguard_wrap_dek` adds
 `delivery=plaintext` to event 1002.
@@ -267,5 +287,32 @@ under the source `hkdfguard-native-windows`, with the usual caller fields. Their
 | `cli_delivery` (`tests/test_cli_delivery.ps1`) | usage errors, the pipeline commands against the vectors (reproducing the vector envelope with `attach-signature`), output ACLs, and wrap refusals; `setup-delivery-dirs` refusing an argument; elevated, `setup-delivery-dirs` end to end (a junction `state` refused, its target untouched) and the whole host flow with a scratch `DeliveryKeyDir` |
 | `fuzz_delivery_formats` | the envelope, unsigned-envelope, `.dk`, state and signer-key parsers (with `HKDFGUARD_BUILD_FUZZERS=ON`) |
 
-The test seams are compiled in only with `HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE`, which
+The rows cover sealed secrets (§10) too. The test seams are compiled in only with `HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE`, which
 `hkdfguard.exe` and `HkdfGuard.dll` never define.
+
+## 10. Sealed secrets
+
+[secret-delivery-v1.md](secret-delivery-v1.md) applies with the Windows forms above. Below,
+"secret spec" means that document.
+
+- **Receiving only.** Windows opens a sealed secret (`protect --secret-envelope-stdin` or
+  `--secret-envelope-file`) and never makes one: it has no `seal-secret`, and
+  `attach-signature` takes DEK envelopes only.
+- **Policy.** `DeliveryRequireSignedSecrets` is the secret spec's `require_signed_secrets`
+  (§6.2). It takes the forms of `RequireSignedDelivery` and follows its rules (§3),
+  including that every service it covers has pinned signers.
+- **Reading.** A sealed-secret file is read under an envelope file's rules (§6), up to 9,339
+  bytes. A plaintext `--secret-file` is read under `--dek-file`'s.
+- **Payload.** A wrapped secret has a wrapped DEK's fields, with the 258-byte block's
+  ciphertext in place of the DEK's 32 bytes: always 366 bytes
+  (`HKDFGUARD_SECRET_WRAPPED_MAX_LEN`). It is made and opened under payload versions 1 and 2.
+  In both, the label `hkdfguard-secret-v1/<name>` replaces `hkdfguard-wrap-v1`.
+- **Files.** The lengths alone tell the two kinds of key file apart: a DEK's file is
+  `FILE_TOO_SHORT` to `hkdfguard_open_secret_file`, and a secret's is `FILE_TOO_LONG` to
+  `hkdfguard_open_file`.
+- **Replay state.** `state\<service>@<secret name>.state`, one per secret. `retire` lists
+  `state\` through its own handle and removes the files of exactly that service.
+- **Memory.** The block is decrypted, checked and wrapped where it lies, in the mapping that
+  holds the seed and K (§4).
+- **Events.** 1017 for a secret wrapped from a sealed secret; 2012 and 2013 name the secret as
+  `secret=`. The Windows-only lower-provider warning, 1017 before, is now 1018.

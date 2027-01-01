@@ -202,9 +202,9 @@ try {
     # ---- 3. An unrecognized top-level command. ----
     $r = Invoke-Cli @("frobnicate")
     Check ($r.ExitCode -eq 2) "unrecognized command exits 2"
-    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `rewrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "an unknown subcommand gets the other platforms' wording, naming every subcommand"
+    Check ($r.StdErr -match 'unknown subcommand "frobnicate": expected `provision`, `wrap`, `rewrap`, `protect`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "an unknown subcommand gets the other platforms' wording, naming every subcommand"
     $r = Invoke-Cli @()
-    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `rewrap`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "a missing subcommand gets the other platforms' wording, naming every subcommand"
+    Check ($r.StdErr -match 'missing subcommand: expected `provision`, `wrap`, `rewrap`, `protect`, `retire`, `status` or `decrypt`, or a delivery command \(`delivery-key`, `delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`\)') "a missing subcommand gets the other platforms' wording, naming every subcommand"
     Check ($r.StdErr -match "--dek-stdin \| --dek-file <path>") "the usage text shows both DEK sources"
     $r = Invoke-Cli @("provision", "--service-name", "svc", "--force")
     Check (($r.ExitCode -eq 2) -and ($r.StdErr -match 'is not valid for `provision`; it belongs to `wrap`')) "provision refuses wrap-only flags, as on Linux"
@@ -271,7 +271,13 @@ try {
             @(@("retire", "--corrupt", "--provider"), "--provider requires a value"),
             @(@("status", "-sn"), "-sn requires a value"),
             @(@("retire", "-sn", "svc", "--fingerprint", ""), "--fingerprint must not be empty"),
-            @(@("status", "--service-name", ""), "--service-name must not be empty"))) {
+            @(@("status", "--service-name", ""), "--service-name must not be empty"),
+            # A value starting with '-' is a forgotten value, for every flag.
+            @(@("wrap", "-kf", "--force", "-sn", "svc", "--dek-stdin"), "-kf requires a value, but the next argument starts with '-'"),
+            @(@("wrap", "-kf", "a.key", "-sn", "--dek-stdin"), "-sn requires a value, but the next argument starts with '-'"),
+            @(@("provision", "-sn", "-x"), "-sn requires a value, but the next argument starts with '-'"),
+            @(@("protect", "-sn", "svc", "-sid", "db", "-kf", "-f"), "-kf requires a value, but the next argument starts with '-'"),
+            @(@("retire", "-sn", "--corrupt"), "-sn requires a value, but the next argument starts with '-'"))) {
         $r = Invoke-Cli $case[0]
         Check (($r.ExitCode -eq 2) -and ($r.StdErr -match $case[1])) "usage error: $($case[0] -join ' ')"
         if (-not (($r.ExitCode -eq 2) -and ($r.StdErr -match $case[1]))) { Write-Host "    exit $($r.ExitCode); stderr: $($r.StdErr)" }
@@ -729,6 +735,10 @@ try {
 
     $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", $neverProvisionedService, "--dek-file", (Join-Path $workDir "absent.b64"))
     Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "failed to open --dek-file")) "--dek-file: a missing file is refused"
+    # The DEK itself given where its file's path belongs: refused without
+    # printing it (CLI info item of the 2026-12-29 review).
+    $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", $neverProvisionedService, "--dek-file", $validB64)
+    Check (($r.ExitCode -eq 1) -and -not $r.StdErr.Contains($validB64) -and ($r.StdErr -match "not shown in case it is a secret") -and ($r.StdErr -match "takes the path of a file")) "--dek-file: a value that is not a file's path is refused without being printed"
     $r = Invoke-Cli @("wrap", "--key-file-path", $dekFileKey, "--service-name", $neverProvisionedService, "--dek-file", $workDir)
     Check (($r.ExitCode -eq 1) -and ($r.StdErr -match "not a regular file|failed to open")) "--dek-file: a directory is refused"
 
@@ -1188,7 +1198,7 @@ try {
         #           Software KSP KEK moves to a TPM KEK made beside it under
         #           PreferTpm. Event 1016 is written after the file is
         #           replaced, as a warning naming both providers, and the
-        #           CLI's unwrap of the software payload writes 1017. Needs a
+        #           CLI's unwrap of the software payload writes 1018. Needs a
         #           TPM; skipped otherwise. Its own service, retired at the end.
         $migService = "hkdfguardclirewrap"
         $pinnedStorage = $true
@@ -1223,8 +1233,8 @@ try {
                    ([string]$evt[0].Properties[0].Value).Contains("old_payload_sha256=$oldHash") -and
                    ([string]$evt[0].Properties[0].Value).Contains("old_provider='Microsoft Software Key Storage Provider") -and
                    ([string]$evt[0].Properties[0].Value).Contains("key_file=")) "the re-wrap's 1016 is a warning naming the old provider, the key file and the payload written to it"
-            $lower = @(Find-HkdfEvent -Since $migStart -Id 1017 -Needle "'$migService'")
-            Check (($lower.Count -ge 1) -and ($lower[0].Level -eq 3)) "unwrapping a software payload beside a TPM KEK writes the lower-provider warning (1017)"
+            $lower = @(Find-HkdfEvent -Since $migStart -Id 1018 -Needle "'$migService'")
+            Check (($lower.Count -ge 1) -and ($lower[0].Level -eq 3)) "unwrapping a software payload beside a TPM KEK writes the lower-provider warning (1018)"
             $r = Invoke-Cli @("rewrap", "-kf", $migFile, "-sn", $migService, "-fp", $tpmFp)
             Check (($r.ExitCode -eq 0) -and ($r.StdOut -match "nothing was re-wrapped") -and ((Get-FileHashHex $migFile) -eq $newHash)) "a second rewrap with --fingerprint is a no-op that exits 0"
             $rt = Invoke-Cli @("retire", "-sn", $migService, "-fp", $tpmFp, "--provider", "tpm")

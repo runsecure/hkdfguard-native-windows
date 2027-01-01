@@ -99,8 +99,8 @@ the settings are in [docs/admin-guide.md](docs/admin-guide.md). The CLI's `wrap`
 to persist under production for any account but a deployer or an elevated
 administrator, and `status` shows the model.
 
-The library exposes a small, stable C ABI (`include/hkdfguard.h`) with seventeen functions:
-the eleven below; `hkdfguard_encrypt` and `hkdfguard_decrypt` (see "Encrypt and
+The library exposes a small, stable C ABI (`include/hkdfguard.h`) with twenty functions:
+the fourteen below; `hkdfguard_encrypt` and `hkdfguard_decrypt` (see "Encrypt and
 decrypt"); `hkdfguard_encrypt_wrapped`, `hkdfguard_decrypt_wrapped` and
 `hkdfguard_wrapped_key_release` (see "Wrapped DEKs held by the application"); and
 `hkdfguard_rewrap_dek` (see "Re-wrapping a DEK").
@@ -140,6 +140,22 @@ int hkdfguard_generate_and_wrap_dek(
     uint8_t* out, int* out_len);
 
 int hkdfguard_open_file(
+    const char* path,
+    uint8_t* out, int* out_len);
+
+int hkdfguard_wrap_secret(
+    const char* service,
+    const char* secret_name,
+    const uint8_t* secret, int secret_len,
+    uint8_t* out, int* out_len);
+
+int hkdfguard_unwrap_secret(
+    const char* service,
+    const char* secret_name,
+    const uint8_t* wrapped, int wrapped_len,
+    uint8_t* out, int* out_len);
+
+int hkdfguard_open_secret_file(
     const char* path,
     uint8_t* out, int* out_len);
 
@@ -189,6 +205,21 @@ Ephemeral Data Protection Key - the plaintext DEK never crosses back out to the 
 it's zeroed internally the moment it's wrapped. Recover it later via
 `hkdfguard_unwrap_dek` on the resulting payload, with the same `service`.
 
+`hkdfguard_wrap_secret` and `hkdfguard_unwrap_secret` do the same for a secret of 1 to 256
+bytes, such as a certificate's password, bound to a secret name as well as the service. The
+name is 1 to 64 lowercase ASCII letters, digits, `.`, `_` and `-`; the payload doesn't
+record it, so give it again to unwrap.
+
+- The wrapping key is derived under the secret's own label, so a secret opens under no other
+  name and never as a DEK, and a DEK never opens as a secret.
+- Every payload is `HKDFGUARD_SECRET_WRAPPED_MAX_LEN` (366) bytes: the secret is padded
+  before it is encrypted, so its length doesn't show.
+- `hkdfguard_unwrap_secret` needs a buffer of `HKDFGUARD_SECRET_MAX_LEN` (256) bytes and sets
+  `*out_len` to the secret's length. The secret is not null-terminated.
+- No age limit applies to a secret.
+- `hkdfguard_open_secret_file` is `hkdfguard_open_file` for a secret's file, such as one
+  written by the CLI's `protect`.
+
 `hkdfguard_open_file` reads a wrapped-key file, such as one written by the CLI's `wrap`,
 and returns its 140 bytes **still wrapped**, ready for a later, separate
 `hkdfguard_unwrap_dek` call. It never unwraps, opens no KEK, and needs only read access to
@@ -230,9 +261,10 @@ What that means in practice:
   write/delete/rename/re-permission rule. (Without this, no key file on `C:` could ever be
   trusted.) A key file directly in the drive root is judged by the drive-root rule.
 
-Keep key files in a folder of their own prepared with `icacls /inheritance:r` - for example
-`C:\HkdfGuardKeys\<app>\`, with deployers granted Modify and applications Read;
-[docs/admin-guide.md](docs/admin-guide.md#where-to-keep-key-files) gives the exact commands.
+Keep key files in a folder of their own created with `hkdfguard setup-key-dir` - for example
+`C:\HkdfGuardKeys\<app>\`. It never adopts a folder that already exists, since any account
+can make one at the drive root first;
+[docs/admin-guide.md](docs/admin-guide.md#where-to-keep-key-files) says what to do then.
 
 **Key file roots.** On top of those checks, never instead of them, a key file is read only
 beneath a folder `HKLM\Software\Policies\HkdfGuard\KeyRootPaths` (`REG_MULTI_SZ`) lists -
@@ -379,19 +411,20 @@ argument and the order of the checks.
 | -116 | `HKDFGUARD_ERR_CIPHERTEXT_MALFORMED` | The value isn't strict, padded, standard base64 (whitespace, a line ending, the URL-safe alphabet and a leftover `enc::v<n>::` prefix all are refused), or decodes to fewer than 28 bytes. Refused before the key file is read. |
 | -117 | `HKDFGUARD_ERR_CIPHERTEXT_AUTH_FAILED` | The tag check failed: the value was altered or truncated, or the AAD, algorithm or DEK is not the one it was encrypted with. |
 | -118 | `HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED` | The session's keys couldn't be locked into RAM and `SessionRequireLockedMemory` requires it, or `SessionUseVbsEnclave` is `1` (this build has no enclave support). |
-| -128 | `HKDFGUARD_ERR_DELIVERY_UNSUPPORTED` | `hkdfguard.exe` only, as are the ten below; no C function returns them. This Windows has no CNG ML-KEM or ML-DSA (before Windows 11 24H2 / Server 2025), or `ClassicalMode` is `1`: envelope delivery is unavailable. |
+| -128 | `HKDFGUARD_ERR_DELIVERY_UNSUPPORTED` | `hkdfguard.exe` only, as are the eleven below; no C function returns them. This Windows has no CNG ML-KEM or ML-DSA (before Windows 11 24H2 / Server 2025), or `ClassicalMode` is `1`: envelope delivery is unavailable. |
 | -129 | `HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND` | The service has no delivery key: run `delivery-key create`. |
-| -130 | `HKDFGUARD_ERR_ENVELOPE_MALFORMED` | Not an envelope this version understands. |
+| -130 | `HKDFGUARD_ERR_ENVELOPE_MALFORMED` | Not an envelope, or a sealed secret, this version understands. |
 | -131 | `HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE` | The envelope was sealed for another service. |
 | -132 | `HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY` | Sealed to a key that is neither the service's current nor its previous delivery key. |
 | -133 | `HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED` | The signer is not pinned for this service under `PinnedSigners`. |
 | -134 | `HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID` | The ML-DSA-87 signature does not verify. |
-| -135 | `HKDFGUARD_ERR_ENVELOPE_EXPIRED` | Expired, not yet valid, or valid for longer than `DeliveryMaxEnvelopeLifetimeSeconds`. |
-| -136 | `HKDFGUARD_ERR_ENVELOPE_REPLAYED` | Already accepted, or older than an envelope already accepted for the service. |
-| -137 | `HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED` | The DEK failed AES-GCM authentication after decapsulation. |
+| -135 | `HKDFGUARD_ERR_ENVELOPE_EXPIRED` | Not yet valid, past the sender's expiry, or `DeliveryMaxEnvelopeLifetimeSeconds` old or older. |
+| -136 | `HKDFGUARD_ERR_ENVELOPE_REPLAYED` | Already accepted, or older than an envelope already accepted for the service (for a sealed secret: for the service and secret name). |
+| -137 | `HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED` | The DEK or secret failed AES-GCM authentication after decapsulation. |
 | -119 | `HKDFGUARD_ERR_KEY_ROTATION_REQUIRED` | The DEK is older than `PayloadEncryptMaxAgeSeconds`: encrypt is refused, decrypt still works. Rotate the DEK. |
 | -120 | `HKDFGUARD_ERR_PAYLOAD_EXPIRED` | The DEK is older than `PayloadMaxAgeSeconds`, or dated more than 300 s ahead while a limit is set. Unwrap, every session open and every encrypt and decrypt refuse it; an open session is ended. |
-| -138 | `HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so `wrap` refused a plaintext DEK before reading it. |
+| -138 | `HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so `wrap` refused a plaintext DEK before reading it; or `DeliveryRequireSignedSecrets` does, and `protect` a plaintext secret. |
+| -139 | `HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET` | The sealed secret was sealed under another secret name. |
 
 The call that opens a session can also return any code `hkdfguard_open_file` returns for
 the key file and any code `hkdfguard_unwrap_dek` returns for its payload, with the same
@@ -412,8 +445,9 @@ first call at once wait for one reveal.
 ([ADR-0003](docs/adr/0003-native-aead-sessions.md) decision 9). Whether a key file is
 trusted and a KEK may be used depends on who is calling, so on every call the library checks
 the calling thread's effective token (its impersonation token if it has one, otherwise the
-process token): the logon session, the user SID, the integrity level, and whether it is
-restricted or an AppContainer. Each thread keeps the identity it last read, keyed by the
+process token): the logon session, the user SID, the integrity level, whether it is
+restricted or an AppContainer, and everything else about it that Windows' access checks
+use, such as its groups, privileges and claims (spec §5.1). Each thread keeps the identity it last read, keyed by the
 token's `TokenId` and `ModifiedId`. Every call reads those two IDs, and a different or
 changed token is read in full. An administrator's elevated and filtered tokens are
 therefore two identities, and so are a token and a restricted copy of it. A call under
@@ -426,7 +460,11 @@ made for it, and counts against `SessionMaxSessions`.
   revert to the service's own identity before calling.
 - **The refresher impersonates the opener.** Each session keeps a duplicate of the token
   that opened it, and every refresh runs impersonating it, so a revoked KEK grant or key
-  file permission suspends only that identity's session. A client that allowed only
+  file permission suspends only that identity's session. The token carries the group
+  memberships of the logon that made it: removing the account from a group suspends
+  nothing until the service restarts (or, for an impersonated client, logs on again). To
+  cut off access at once, remove the group's grant on the KEK or the key file, or restart
+  the service. A client that allowed only
   identification-level impersonation can't open a session at all
   (`HKDFGUARD_ERR_KEK_ACCESS_DENIED`), since no refresh could re-check it.
 
@@ -471,8 +509,12 @@ can still unload it.
 **Encryption budget.** Both algorithms use random 96-bit nonces, so a key may encrypt at
 most 2^31 values per process (event 1011 at 2^28, then
 `HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED` and event 2010). The count is per key and
-algorithm, shared by every session with that DEK and kept across idle evictions;
-decryption never uses it. It is not counted across processes or hosts: rotate the DEK well
+algorithm, shared by every session with that DEK, and lasts until the process ends: releasing a
+session after each operation doesn't reset it. A count below 2^16 moves, when the key's last
+session ends, into a fixed table of 4096 slots that its next session starts from, so a process
+using one key per object doesn't accumulate counts. Keys that share a slot share what it holds,
+which can refuse a little-used key only after about 2^43 encryptions in one process. Decryption
+never uses it. It is not counted across processes or hosts: rotate the DEK well
 before the total gets near the limit.
 
 Windows has no `fork()`, so nothing here depends on one; a child process starts with no
@@ -679,7 +721,7 @@ ending in a dot or space (Windows drops it), a reserved device name such as `CON
 and a path ending in a separator.
 
 `tools/hkdfguard_cli.cpp` builds `hkdfguard.exe`, a thin
-wrapper around the ABI above with these subcommands: `provision`, `wrap`, `rewrap`,
+wrapper around the ABI above with these subcommands: `provision`, `wrap`, `rewrap`, `protect`,
 `status`, `retire` and `decrypt`, and `delivery-key`, `delivery-signer`, `signer-key`,
 `seal-dek` and `attach-signature` for
 envelope delivery.
@@ -688,7 +730,7 @@ It hardens itself before reading anything. It calls
 `hkdfguard_harden_process_with_flags(HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE)`, so
 crash reports leave out the heap, and no same-user process can dump, debug or inject into
 it, including through threads the key storage provider starts later. If hardening
-fails, the CLI refuses to run. Every copy of the DEK the CLI makes, both the base64 text
+fails, the CLI refuses to run. Every copy of the DEK (or `protect`'s secret) the CLI makes, both the text it reads
 and the decoded bytes, lives in one buffer. That buffer is locked into RAM with
 `VirtualLock`, so it is never written to the page file, and it is wiped before it is
 freed. Stdin is read with `ReadFile`, not through the C runtime's buffered stream, which
@@ -734,8 +776,12 @@ away from other processes.
 
   ```
   hkdfguard.exe wrap --key-file-path|-kf <path> --service-name|-sn <name> (--dek-stdin | --dek-file <path>)
-                     [--group|-g <name>] [--force|-f]
+                     [--group|-g <name>] [--force|-f] [--fingerprint|-fp <hex>]
   ```
+
+  `wrap` prints the fingerprint of the KEK it used. `--fingerprint` writes nothing unless
+  that is the KEK, and leaves an envelope's delivery unrecorded: under `PreferTpm`, it is
+  how to be sure a TPM failure didn't put the DEK under a software KEK.
 
   The wrapped **file's** Windows ACL is protected (nothing inherited) and grants the
   owner read/write and no one else. The owner is the token owner, so Administrators when
@@ -756,7 +802,7 @@ away from other processes.
   KEK key-use group. As for a
   key-use group, the group must be on this host (a local group, `BUILTIN`, `NT AUTHORITY`
   or `NT SERVICE`): a domain group is refused, since its members could never be granted
-  the KEK to unwrap the file. Repeating any flag (`-kf`, `-sn`, `-g`, `-f`, the DEK source)
+  the KEK to unwrap the file. Repeating any flag (`-kf`, `-sn`, `-g`, `-f`, `-fp`, the DEK source)
   is a usage error rather than the last value winning.
 
   `--key-file-path` must be a real local file reached through real directories. A
@@ -786,6 +832,26 @@ away from other processes.
   administrator or a member of a deployer group; for any other account it refuses before
   touching the file, since `hkdfguard_open_file` would refuse a key file that account
   wrote. Wrapping in memory through the library is not restricted.
+
+- **`protect`** - `wrap`, for a secret (a password, 1 to 256 bytes) bound to
+  `--secret-name`, with `hkdfguard_wrap_secret`. `--key-file-path` writes a key file under
+  all of `wrap`'s rules, for `hkdfguard_open_secret_file` to read; `--stdout` prints the
+  payload as base64 instead, everything else going to stderr. Store that only where an
+  administrator or a deployer can write.
+  - The secret is read as it is, less a leading UTF-8 byte-order mark and one trailing
+    newline (LF or CRLF). Give a binary secret, or one that ends in a newline, with
+    `--base64`.
+  - `--secret-file` has `--dek-file`'s rules. The secret is never a command-line argument,
+    and is never read from a console.
+  - `--fingerprint` writes nothing unless the secret was wrapped under that KEK.
+  - `--secret-envelope-stdin` and `--secret-envelope-file` take a sealed secret instead: see
+    "Delivering a secret sealed" below.
+
+  ```
+  hkdfguard.exe protect --service-name|-sn <name> --secret-name|-sid <name>
+      (--secret-stdin | --secret-file <path>) [--base64] | --secret-envelope-stdin | --secret-envelope-file <path>
+      (--key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout) [--fingerprint|-fp <hex>]
+  ```
 
 - **`rewrap`** - re-wraps a key file's DEK under the service's current KEK, with
   `hkdfguard_rewrap_dek`, so the old KEK can be retired. It runs under `wrap`'s rules
@@ -880,9 +946,8 @@ net localgroup App_1234 "NT SERVICE\MyAppService" /add
 # (not under C:\ProgramData - see docs/admin-guide.md, "Where to keep key files").
 # Deployers may create files in it, so they can write key files with wrap; everyone else
 # reads. Each key file wrap writes carries its own ACL.
-New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
-icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
+.\hkdfguard.exe setup-key-dir --path C:\HkdfGuardKeys
+.\hkdfguard.exe setup-key-dir --path C:\HkdfGuardKeys\myapp
 
 # Every release, as a deployer or elevated administrator: mint a random 32-byte DEK and
 # wrap it, piping the base64 DEK to the tool's stdin rather than passing it as an argument.
@@ -915,7 +980,12 @@ Applications see no difference.
 
 - Needs Windows 11 24H2 or Windows Server 2025 (CNG ML-KEM and ML-DSA) and payload
   version 2. On older Windows, plaintext `wrap` keeps working.
-- The delivery code is in `hkdfguard.exe` only. `HkdfGuard.dll` exports nothing new.
+- The delivery code is in `hkdfguard.exe` only. `HkdfGuard.dll` exports none of it.
+- An envelope is refused from its sender's `--expires-in` on, and from the age
+  `DeliveryMaxEnvelopeLifetimeSeconds` (an hour by default) on, whichever comes first.
+- An unknown value name or subkey under `HKLM\Software\Policies\HkdfGuard` makes `wrap`,
+  `protect` and the `delivery-key` commands fail with `POLICY_INVALID`, so a misspelled
+  setting is never silently ignored.
 - `RequireSignedDelivery` makes the CLI refuse plaintext DEKs for some services or all of
   them (status -138, event 2013). It does not stop an application that calls
   `hkdfguard_wrap_dek` itself.
@@ -962,6 +1032,28 @@ The installer creates the delivery directory, `C:\Program Files\HkdfGuard\Delive
 and its `state` folder. The administration guide's
 "[Deliver DEKs in signed envelopes](docs/admin-guide.md#deliver-deks-in-signed-envelopes)"
 section covers its permissions, the policy values, rotation and troubleshooting.
+
+### Delivering a secret sealed
+
+A secret can arrive the same way, each in a file of its own
+([ADR-0008](docs/adr/0008-sealed-secrets.md), spec
+[secret-delivery-v1.md](docs/specs/secret-delivery-v1.md)): sealed for one service, one
+secret name and one host, to the service's delivery key, by a signer pinned for it. `protect`
+opens it with the checks above, in the same order, and wraps it as it wraps a plaintext
+secret:
+
+```powershell
+.\hkdfguard.exe protect -sn myapp -sid ssl.certificate --secret-envelope-file ssl.certificate.sealed `
+    -kf C:\HkdfGuardKeys\myapp\ssl.certificate.key --group App_1234
+```
+
+- Windows only receives sealed secrets. `hkdfguard-pipeline seal-secret`, on Linux, makes
+  them; there is no Windows command for it.
+- Each secret has its own replay state, so different secrets and the DEK can arrive in any
+  order. Two versions of one secret must arrive in the order they were sealed.
+- `DeliveryRequireSignedSecrets` makes `protect` refuse plaintext secrets for some services
+  or all of them, as `RequireSignedDelivery` does for `wrap` (status -138, event 2013).
+  `hkdfguard_wrap_secret` does not consult it.
 
 ### Decrypting a value
 
@@ -1334,13 +1426,13 @@ including the impersonated client when a service acts on someone's behalf.
 |---|---|---|
 | 1000 | Information | A KEK was created (not merely found). |
 | 1001 | Warning | A KEK was created on the software provider because `PreferTpm`'s TPM attempt failed, so it isn't hardware-protected. |
-| 1002 | Information | A DEK was wrapped (`hkdfguard_wrap_dek` or `hkdfguard_generate_and_wrap_dek`). A caller-supplied DEK's record ends `delivery=plaintext`. |
-| 1003 | Information | A DEK was unwrapped. 1002 and 1003 both record the payload version, the KEK fingerprint, a SHA-256 of the payload and `dek_created_at`. |
+| 1002 | Information | A DEK was wrapped (`hkdfguard_wrap_dek` or `hkdfguard_generate_and_wrap_dek`), or a secret (`hkdfguard_wrap_secret`, with `secret`, its name). A caller-supplied DEK's record ends `delivery=plaintext`. |
+| 1003 | Information | A DEK, or a secret (`hkdfguard_unwrap_secret`), was unwrapped. 1002 and 1003 both record the payload version, the KEK fingerprint, a SHA-256 of the payload and `dek_created_at`. |
 | 1004 | Warning | A KEK was retired (deleted) by `hkdfguard.exe retire`. Names the service, the provider and the fingerprint, or why the key was corrupt. Written by the CLI; the library has no delete. |
 | 1005 | Warning | `hkdfguard_open_file` read a key file under the developer security model, which trusts the caller's own key files. Once per process. Not expected on a production machine. |
 | 2000 | Warning | `KEK_ACCESS_DENIED` on any call: use of a KEK by an unauthorized account, or provisioning without elevation. |
 | 2002 | Error | `KEK_INVALID`: an existing KEK under the service name has an ACL this library would never create. Investigate it. |
-| 2003 | Warning | `PAYLOAD_AUTH_FAILED`, `KEK_FINGERPRINT_MISMATCH`, `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED` or `PAYLOAD_VERSION_REFUSED` on unwrap: a tampered, corrupted, misdirected or unknown-version payload, or one of the payload version this host doesn't use. Also `FILE_OUTSIDE_ROOTS` from `hkdfguard_open_file` or a session (the file and, for `hkdfguard_open_file`, the roots in force), and `FILE_UNTRUSTED` or `FILE_MALFORMED` from a session. |
+| 2003 | Warning | `PAYLOAD_AUTH_FAILED`, `KEK_FINGERPRINT_MISMATCH`, `PAYLOAD_MALFORMED`, `PAYLOAD_UNSUPPORTED` or `PAYLOAD_VERSION_REFUSED` on unwrap: a tampered, corrupted, misdirected or unknown-version payload, or one of the payload version this host doesn't use. Also `FILE_OUTSIDE_ROOTS` from `hkdfguard_open_file` or a session (the file and, for `hkdfguard_open_file`, the roots in force); `FILE_UNTRUSTED` or `FILE_MALFORMED` from a session; and `FILE_UNTRUSTED`, `FILE_MALFORMED`, `FILE_TOO_SHORT` or `FILE_TOO_LONG` from `hkdfguard_open_file` or `hkdfguard_open_secret_file`. |
 | 2004 | Error | `POLICY_INVALID` or `WIN_GROUP_INVALID`: the registry policy is misconfigured, so calls fail closed. |
 | 2005 | Error | `PROVIDER_ERROR`, `CRYPTO_ERROR` or `INTERNAL_ERROR`: the key storage provider or crypto layer failed. |
 | 2006 | Error | `hkdfguard_open_file` refused a file that looks like an unwrapped DEK (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so possibly a plaintext key on disk. Names the file; none of its contents are logged or returned. Investigate it. |
@@ -1357,11 +1449,13 @@ including the impersonated client when a service acts on someone's behalf.
 | 1013 | Information | `delivery-key create` made a service's delivery key: `service`, `delivery_key_id`, `provider`, `kek_fingerprint`. |
 | 1014 | Warning | A delivery key was rotated or retired: `action`, `delivery_key_id`, `previous_delivery_key_id` (rotation). |
 | 1015 | Information | `wrap` wrapped a DEK from an envelope: `envelope_id`, `signer`, `delivery_key_id`, `created_at`, `expires_at`, `provider`, `kek_fingerprint`, `payload_sha256`. Written instead of 1002. |
-| 2012 | Error or Warning | `wrap` refused an envelope: `reason` and every public field that parsed. Error for `SIGNER_UNTRUSTED`, `SIGNATURE_INVALID`, `REPLAYED` and `AUTH_FAILED`; warning otherwise. |
-| 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK for the service. |
+| 1017 | Information | `protect` wrapped a secret from a sealed secret: 1015's fields, and `secret`. Written instead of 1002. |
+| 2012 | Error or Warning | `wrap` refused an envelope, or `protect` a sealed secret (with `secret`): `reason` and every public field that parsed. Error for `SIGNER_UNTRUSTED`, `SIGNATURE_INVALID`, `REPLAYED` and `AUTH_FAILED`; warning otherwise. |
+| 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK for the service, or `DeliveryRequireSignedSecrets` a plaintext secret. |
 | 1016 | Information; Warning when `old_provider` and `provider` differ | A DEK was re-wrapped (`hkdfguard_rewrap_dek` or the CLI's `rewrap`): `old_payload_sha256`, `payload_sha256`, `old_kek_fingerprint`, `kek_fingerprint`, `old_provider`, `provider`, `dek_created_at`, and `key_file` from the CLI, which writes it only once the key file holds the new payload. Failures are audited as the matching unwrap or wrap failure with `op=hkdfguard_rewrap_dek`; a CLI re-wrap whose file was not replaced is 2005 (`HKDFGUARD_ERR_FILE_IO`) naming the key file. |
-| 1017 | Warning | Windows only. Under `PreferTpm`, a Software KSP payload was unwrapped or re-wrapped for a service that also has a TPM KEK. Once per process. |
+| 1018 | Warning | Windows only. Under `PreferTpm`, a Software KSP payload was unwrapped or re-wrapped for a service that also has a TPM KEK. Once per process. |
 | 2014 | Warning | A DEK was refused or its session ended by an age limit: `limit` (`encrypt` or `max`), `dek_created_at`, `key_file` or `payload_sha256`, and `future=true` for a payload dated ahead. Once per payload and limit per process. |
+| 2015 | Warning | `wrap` decrypted and wrapped a DEK from an envelope, or `protect` a secret from a sealed secret, but the command failed or stopped before recording it (no 1015 or 1017): 1015's fields with `result=NOT_RECORDED`. The output may or may not have been written; `payload_sha256` identifies it. The envelope can be delivered again. A process that is killed writes no record. |
 
 The wrap and unwrap events also record the KEK's fingerprint and a SHA-256 of the
 wrapped payload. Both are public values that reveal nothing about the DEK. Because the
@@ -1585,10 +1679,12 @@ scripts\build-msi.bat -Arch x64 -Version 0.9.1 -Sign
 won't replace the installed copy. Omitting `-Sign` produces an unsigned MSI, which is for
 local testing only.
 
-Before it signs the MSI, the script reads the built MSI's own tables back. It also checks
-that the files in the MSI's cabinet are byte for byte the staged binaries. If the package
-doesn't install exactly what's described below, the script fails and nothing is signed.
+Before it signs the MSI, the script reads the built MSI back and checks that every table
+holds exactly the rows it expects, so a changed `.wxs` or WiX version also needs the lists in
+the script updated. It also checks that the files in the MSI's cabinet are byte for byte the
+staged binaries. If anything differs, the script fails and nothing is signed.
 `-CheckExisting` runs only these checks on an MSI already in `dist`.
+`scripts\Test-MsiGate.ps1` tampers with copies of that MSI and checks that each is refused.
 
 The WiX toolset 5.0.2 and its Util extension are downloaded from nuget.org on first use.
 They are pinned by version and SHA-256, cached in `%LOCALAPPDATA%\HkdfGuard\wix`, and
@@ -1692,10 +1788,11 @@ loading it.
 - **Node**: `ffi-napi`/`koffi` given an absolute path, or a native addon (N-API) linking
   `HkdfGuard.lib`
 
-All five bindings map directly onto the seventeen exported functions
+All five bindings map directly onto the twenty exported functions
 (`hkdfguard_kek_exists`, `hkdfguard_kek_fingerprint`, `hkdfguard_create_kek`,
 `hkdfguard_wrap_dek`, `hkdfguard_unwrap_dek`, `hkdfguard_generate_and_wrap_dek`,
-`hkdfguard_open_file`, `hkdfguard_harden_process`,
+`hkdfguard_open_file`, `hkdfguard_wrap_secret`, `hkdfguard_unwrap_secret`,
+`hkdfguard_open_secret_file`, `hkdfguard_harden_process`,
 `hkdfguard_harden_process_with_flags`, `hkdfguard_security_model`,
 `hkdfguard_key_file_principal_trusted`, `hkdfguard_encrypt`, `hkdfguard_decrypt`,
 `hkdfguard_encrypt_wrapped`, `hkdfguard_decrypt_wrapped`, `hkdfguard_wrapped_key_release`,

@@ -1,5 +1,5 @@
 # Release signers: the SSH public keys allowed to sign release tags (vX.Y.Z).
-# Read by .github/workflows/release.yml (job tag-signature) from the default
+# Read by .github/workflows/sign.yml (job tag-signature) from the default
 # branch, never from the tagged commit: a change here takes effect once it is
 # merged there. Protect this file: a key added here can release.
 #

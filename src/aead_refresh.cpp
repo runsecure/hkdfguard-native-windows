@@ -188,6 +188,37 @@ namespace hkdfguard::aead {
             return Submit(s, AttemptCallback); // not queued: a failed attempt, counted by the caller
         }
 
+        // Reads the payload age policy and stores the deadlines it gives this
+        // session's DEK, at once (spec 17.4: "after every refresh attempt
+        // that read the policy whatever the attempt's outcome"). Returns
+        // whether the DEK is past PayloadMaxAgeSeconds, or dated ahead while
+        // a limit is set: the session must end. Stored here, not when the
+        // attempt finishes, so an attempt that times out or never returns -
+        // a hung provider - still tightens the limit for the next call
+        // (remediation AEAD-10). Throws POLICY_INVALID.
+        bool ApplyAgePolicy(Session &s) {
+            const std::optional<PayloadAgePolicy> age = LoadPayloadAgePolicy();
+            if (!age.has_value()) {
+                throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "payload age policy invalid");
+            }
+            DekDeadlines deadlines;
+            bool expired = false;
+            if (age->any()) {
+                const uint64_t wall = WallClockNow();
+                deadlines = ComputeDeadlines(*age, s.dek_created_at);
+                const bool future = s.dek_created_at > wall + kFutureToleranceSeconds;
+                if (future || wall > deadlines.use) {
+                    expired = true;
+                    NoteAgeLimit(AgeSubject{AuditOp::SessionRefresh, s.service, s.payload.data(), s.payload.size(),
+                                            s.source.fields},
+                                 s.dek_created_at, AgeLimit::Max, future);
+                }
+            }
+            s.encrypt_deadline.store(deadlines.encrypt);
+            s.use_deadline.store(deadlines.use);
+            return expired;
+        }
+
         // One timer tick (spec 5.4 step 2 and 5.5): end an idle session, or
         // start a due attempt, or count an attempt still in flight at its
         // deadline as a TIMEOUT failure; then rearm. Schedules only: never
@@ -196,6 +227,7 @@ namespace hkdfguard::aead {
             const uint64_t now = NowMs();
             bool end = false;
             bool start = false;
+            bool timed_out = false;
             std::optional<Suspension> suspension;
             {
                 const std::scoped_lock lock(s.sched);
@@ -212,6 +244,7 @@ namespace hkdfguard::aead {
                         s.attempt_counted = true;
                         suspension = CountFailureLocked(s, kTimeoutName);
                         s.next_due += period;
+                        timed_out = true;
                     } else {
                         s.in_flight = true;
                         s.attempt_counted = false;
@@ -228,6 +261,30 @@ namespace hkdfguard::aead {
             if (suspension.has_value()) {
                 const Impersonation as_opener(s.token.get()); // the event names the session's identity
                 LogSuspension(s, suspension);
+            }
+            if (timed_out) {
+                // The attempt in flight may never return, and no other starts
+                // while it is out, so the age policy is read here instead: a
+                // registry read, never a file or a provider. A limit tightened
+                // meanwhile applies to the next call, and a DEK now past its
+                // max age ends the session (spec 17.4, remediation AEAD-10).
+                // An unreadable policy keeps the deadlines already stored.
+                bool expired = false;
+                {
+                    const Impersonation as_opener(s.token.get()); // event 2014 names the session's identity
+                    try {
+                        expired = ApplyAgePolicy(s);
+                    } catch (...) {
+                        expired = false;
+                    }
+                }
+                if (expired) {
+                    const std::scoped_lock lock(s.sched);
+                    if (!s.ended && !s.end_requested) {
+                        s.end_requested = true;
+                        end = true;
+                    }
+                }
             }
             if (end) {
                 SubmitEnd(s);
@@ -252,8 +309,6 @@ namespace hkdfguard::aead {
             bool file_changed = false; // a key file's bytes or identity changed: end (spec 5.4 step 2.3)
             bool expired = false;      // the DEK is past PayloadMaxAgeSeconds: end (spec 17.4)
             bool mismatch = false;     // the reveal produced another DEK (spec 5.6)
-            bool policy_read = false;  // the age policy was read: `deadlines` holds its verdict
-            DekDeadlines deadlines;    // from the policy just read, stored whatever the attempt's outcome
         };
 
         // Spec 5.4 step 3: what an attempt that has returned does with its
@@ -276,7 +331,14 @@ namespace hkdfguard::aead {
                 }
 
                 if (discard) {
-                    // Abandoned: whatever it produced is wiped unused.
+                    // Abandoned: whatever it produced is wiped unused. But a
+                    // DEK it found past its max age still ends the session
+                    // (spec 17.4: "whether or not the provider answered",
+                    // remediation AEAD-10); its deadlines are already stored.
+                    if (!s.ended && outcome.expired && !s.end_requested) {
+                        s.end_requested = true;
+                        end = true;
+                    }
                 } else if (outcome.file_changed || outcome.expired) {
                     // A different DEK, or a different file, at the path (spec
                     // 5.4 step 2.3), or a DEK past its age limit (17.4): the
@@ -302,14 +364,11 @@ namespace hkdfguard::aead {
                 } else {
                     suspension = CountFailureLocked(s, mismatch ? kDekMismatchName : AuditCodeName(code));
                 }
-                // The deadlines of the policy this attempt read, whether or
-                // not the key file or the provider answered (spec 17.4): a
-                // tightened limit applies to the next call even while
-                // refreshes fail.
-                if (!discard && outcome.policy_read) {
-                    s.encrypt_deadline.store(outcome.deadlines.encrypt);
-                    s.use_deadline.store(outcome.deadlines.use);
-                }
+                // The deadlines of the policy this attempt read were stored
+                // as soon as it read them (ApplyAgePolicy), whether or not the
+                // key file or the provider answered, or the attempt finished
+                // in time (spec 17.4). Not again here: a tick that counted
+                // this attempt as a timeout may have read a newer policy since.
                 // Whatever is left in staging - an abandoned or failed
                 // attempt's keys, or the old active keys after a swap
                 // (already wiped) - is wiped. Only this attempt uses it.
@@ -362,29 +421,13 @@ namespace hkdfguard::aead {
                     s.refresh_seconds.store(policy->refresh_seconds);
                     s.max_failures.store(policy->max_refresh_failures);
                     s.idle_seconds.store(policy->idle_seconds);
-                    const std::optional<PayloadAgePolicy> age = LoadPayloadAgePolicy();
-                    if (!age.has_value()) {
-                        throw HkdfGuardError(HKDFGUARD_ERR_POLICY_INVALID, "payload age policy invalid");
-                    }
-
-                    // The DEK's age under the policy just read (spec 17.4),
-                    // decided before the key file or the provider is reached,
-                    // so it holds whether or not they answer. Past
-                    // PayloadMaxAgeSeconds, or dated ahead while a limit is
-                    // set, ends the session rather than counting a failure.
-                    // The payload is the one authenticated at open.
-                    outcome.policy_read = true;
-                    if (age->any()) {
-                        const uint64_t wall = WallClockNow();
-                        outcome.deadlines = ComputeDeadlines(*age, s.dek_created_at);
-                        const bool future = s.dek_created_at > wall + kFutureToleranceSeconds;
-                        if (future || wall > outcome.deadlines.use) {
-                            outcome.expired = true;
-                            NoteAgeLimit(AgeSubject{AuditOp::SessionRefresh, s.service, s.payload.data(),
-                                                    s.payload.size(), s.source.fields},
-                                         s.dek_created_at, AgeLimit::Max, future);
-                        }
-                    }
+                    // The DEK's age under the payload age policy (spec 17.4),
+                    // decided and stored before the key file or the provider
+                    // is reached, so it holds whether or not they answer.
+                    // Past PayloadMaxAgeSeconds, or dated ahead while a limit
+                    // is set, ends the session rather than counting a
+                    // failure. The payload is the one authenticated at open.
+                    outcome.expired = ApplyAgePolicy(s);
 
                     // 2. The key file, with every hkdfguard_open_file check -
                     // or, for a wrapped-key session, the stored payload: no

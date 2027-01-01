@@ -2,6 +2,8 @@
 
 **Status:** Accepted, implemented on Linux in 0.9.4 and on Windows in hkdfguard-native-windows 0.9.4
 ([Windows specifics](../specs/dek-delivery-v1-windows.md)); macOS to follow
+**Amended by:** [ADR-0008](0008-sealed-secrets.md) (secrets are delivered sealed too, and the host's limit is on an
+envelope's age, not its declared lifetime)
 **Date:** 2026-12-13
 **Deciders:** HKDFGuard maintainers
 **Related:** [ADR-0001](0001-post-quantum-wrapping-suite.md) (post-quantum wrapping suite),

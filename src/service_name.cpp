@@ -4,6 +4,7 @@
 #include "hkdf_errors.h"
 
 #include <windows.h> // MultiByteToWideChar
+#include <algorithm> // std::ranges::all_of
 #include <cstring>   // strnlen
 
 namespace hkdfguard {
@@ -77,6 +78,29 @@ namespace hkdfguard {
             throw HkdfGuardError(
                 HKDFGUARD_ERR_INVALID_SERVICE_NAME,
                 "service may not start with '.' or contain \"..\"");
+        }
+        return name;
+    }
+
+    bool IsValidSecretName(std::string_view name) noexcept {
+        if (name.empty() || name.size() > kMaxSecretNameLen) {
+            return false;
+        }
+        return std::ranges::all_of(name, [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        });
+    }
+
+    std::string RequireSecretName(const char *secret_name) {
+        if (secret_name == nullptr) {
+            throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT, "secret_name is null");
+        }
+        // Bounded, as NormalizeServiceInto's read is. Copied before it is
+        // checked: the buffer is the caller's, who may change it.
+        std::string name(secret_name, strnlen(secret_name, kMaxSecretNameLen + 1));
+        if (!IsValidSecretName(name)) {
+            throw HkdfGuardError(HKDFGUARD_ERR_INVALID_ARGUMENT,
+                                 "secret_name must be 1 to 64 characters, each a-z, 0-9, '.', '_' or '-'");
         }
         return name;
     }

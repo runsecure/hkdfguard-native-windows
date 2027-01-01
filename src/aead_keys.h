@@ -37,7 +37,12 @@ namespace hkdfguard::aead {
     // (2^16): then it stays for the life of the process, so every later
     // session of the key continues the count.
     struct Budget {
-        std::atomic<uint64_t> count{0};
+        // What its carry slot held when it was made (spec 8): earlier
+        // encryptions of this key whose entries were dropped - and of any
+        // other key that shares the slot. Set before the entry is shared.
+        uint64_t base = 0;
+        std::atomic<uint64_t> count{0}; // this entry's own encryptions; base + count is judged
+        std::atomic<bool> warned{false};
         std::atomic<bool> limit_logged{false};
         uint64_t holders = 0; // sessions holding it, under the registry lock
     };
@@ -50,13 +55,15 @@ namespace hkdfguard::aead {
     // EnsureProcessKeys must have succeeded. Creates no entry.
     BudgetIndex BudgetIndexOf(Staging &staging, std::span<const uint8_t, kKeyLen> key);
 
-    // Takes a hold on the budget at `index`, creating it at zero if there
-    // is none. Each call is matched by one ReleaseBudget(index).
+    // Takes a hold on the budget at `index`, creating it - from what its
+    // carry slot holds - if there is none. Each call is matched by one ReleaseBudget(index).
     Budget &AcquireBudget(const BudgetIndex &index);
 
-    // Gives back a hold taken by AcquireBudget. With no holder left and a
-    // count below the keep threshold, the entry is removed - decided under
-    // the registry lock, so no session can be taking it at that moment.
+    // Gives back a hold taken by AcquireBudget. With no holder left and its
+    // own count below the keep threshold, the entry is removed and its count
+    // added to its carry slot, so a caller that opens and releases a session
+    // for every encryption still reaches the limit - decided under the
+    // registry lock, so no session can be taking it at that moment.
     void ReleaseBudget(const BudgetIndex &index) noexcept;
 
     enum class BudgetResult {
@@ -66,7 +73,9 @@ namespace hkdfguard::aead {
     };
 
     // Counts one encryption: atomically increments, and undoes the
-    // increment if it went past the limit.
+    // increment if base and count together went past the limit. Warning once
+    // per entry, at the first encryption at or past the threshold, unless
+    // the carry slot has warned already.
     BudgetResult ConsumeBudget(Budget &budget) noexcept;
 
     // 2^31, 2^28 and 2^16 (spec 8), or the test overrides.
@@ -76,7 +85,8 @@ namespace hkdfguard::aead {
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
     // Test-only seams (spec 11.3). SetTestBudgetLimits replaces the limit
-    // and warning threshold, and 0, 0 restores 2^31 and 2^28.
+    // and warning threshold, and 0, 0 restores 2^31 and 2^28; either way it
+    // forgets what dropped entries had counted.
     // SetTestBudgetKeepThreshold replaces 2^16, and 0 restores it.
     // TestBudgetEntries is the registry's size.
     void SetTestBudgetLimits(uint64_t warning, uint64_t limit) noexcept;

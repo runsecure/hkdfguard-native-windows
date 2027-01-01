@@ -24,7 +24,9 @@
 //                     without the hardware protection the policy preferred.
 //   1002 Information  A DEK was wrapped (hkdfguard_wrap_dek or
 //                     hkdfguard_generate_and_wrap_dek).
-//   1003 Information  A DEK was unwrapped.
+//                     Also a secret (hkdfguard_wrap_secret), with its name.
+//   1003 Information  A DEK, or a secret (hkdfguard_unwrap_secret), was
+//                     unwrapped.
 //                     Both record the payload version, the KEK fingerprint
 //                     and a SHA-256 of the
 //                     wrapped payload, so each unwrap can be matched to the
@@ -91,10 +93,17 @@
 //   1015 Information  A DEK was wrapped from an envelope (and the envelope
 //                     recorded) - in place of 1002, which a caller-supplied
 //                     DEK's wrap writes with delivery=plaintext.
-//   2012 Error/Warn   An envelope was refused: error for an untrusted
+//   1017 Information  A secret was wrapped from a sealed secret (and that
+//                     recorded) - in place of 1002.
+//   2012 Error/Warn   An envelope or a sealed secret was refused: error for an untrusted
 //                     signer, a bad signature, a replay or a failed
 //                     decryption; warning for the other envelope reasons.
-//   2013 Warning      A plaintext DEK was refused by RequireSignedDelivery.
+//   2013 Warning      A plaintext DEK was refused by RequireSignedDelivery,
+//                     or a plaintext secret by DeliveryRequireSignedSecrets.
+//   2015 Warning      An envelope or a sealed secret was decrypted and wrapped,
+//                     but the delivery was abandoned before it was recorded
+//                     (no 1015 or 1017): the key file may or may not have been
+//                     written, and the envelope may be delivered again.
 //
 // Not logged: INVALID_ARGUMENT / BUFFER_TOO_SMALL /
 // INVALID_SERVICE_NAME, ALGORITHM_UNSUPPORTED, CIPHERTEXT_MALFORMED (caller
@@ -132,10 +141,11 @@ namespace hkdfguard {
         constexpr DWORD kEvtDeliveryKeyChanged = 1014;
         constexpr DWORD kEvtDekWrappedFromEnvelope = 1015;
         constexpr DWORD kEvtDekRewrapped = 1016;
-        // Windows only (the other platforms log their lower-provider
-        // warning outside the event table); Linux numbers its own events
-        // after this table's, so 1017 is taken there too.
-        constexpr DWORD kEvtLowerProviderPayload = 1017;
+        constexpr DWORD kEvtSecretWrappedFromSealed = 1017;
+        // Windows only: the other platforms log their lower-provider
+        // warning outside the event table. The number is taken on every
+        // platform all the same.
+        constexpr DWORD kEvtLowerProviderPayload = 1018;
         constexpr DWORD kEvtAccessDenied = 2000;
         constexpr DWORD kEvtKekAclInvalid = 2002;
         constexpr DWORD kEvtIntegrityFailure = 2003;
@@ -150,6 +160,7 @@ namespace hkdfguard {
         constexpr DWORD kEvtEnvelopeRefused = 2012;
         constexpr DWORD kEvtPlaintextDeliveryRefused = 2013;
         constexpr DWORD kEvtDekAgeLimit = 2014;
+        constexpr DWORD kEvtDeliveryNotRecorded = 2015;
 
         const wchar_t *CodeName(int32_t code) noexcept {
             const wchar_t *name = StatusCodeNameW(code);
@@ -169,12 +180,18 @@ namespace hkdfguard {
                 case AuditOp::EncryptWrapped: return L"hkdfguard_encrypt_wrapped";
                 case AuditOp::DecryptWrapped: return L"hkdfguard_decrypt_wrapped";
                 case AuditOp::Rewrap: return L"hkdfguard_rewrap_dek";
+                case AuditOp::WrapSecret: return L"hkdfguard_wrap_secret";
+                case AuditOp::UnwrapSecret: return L"hkdfguard_unwrap_secret";
+                case AuditOp::OpenFile: return L"hkdfguard_open_file";
+                case AuditOp::OpenSecretFile: return L"hkdfguard_open_secret_file";
                 case AuditOp::SessionRefresh: return L"session_refresh";
                 case AuditOp::WrapEnvelope: return L"wrap_envelope";
                 case AuditOp::DeliveryKeyCreate: return L"delivery_key_create";
                 case AuditOp::DeliveryKeyRotate: return L"delivery_key_rotate";
                 case AuditOp::DeliveryKeyRetire: return L"delivery_key_retire";
                 case AuditOp::WrapPlaintextRefused: return L"wrap_plaintext_refused";
+                case AuditOp::ProtectEnvelope: return L"protect_envelope";
+                case AuditOp::ProtectPlaintextRefused: return L"protect_plaintext_refused";
             }
             return L"(unknown operation)";
         }
@@ -192,6 +209,27 @@ namespace hkdfguard {
         // there is no way to smuggle formatting or newlines into an event.
         std::wstring Widen(const std::string &s) {
             return {s.begin(), s.end()};
+        }
+
+        // A name as one double-quoted field. Service and secret names are
+        // held to their character sets before they get here (service_name.h);
+        // anything else is escaped anyway, so nothing an envelope carries can
+        // shape the record.
+        std::wstring Quoted(const std::string &s) {
+            static constexpr wchar_t kDigits[] = L"0123456789abcdef";
+            std::wstring out = L"\"";
+            for (const char ch : s) {
+                const auto u = static_cast<unsigned char>(ch);
+                if (u >= 0x21 && u <= 0x7E && ch != '"' && ch != '\\') {
+                    out.push_back(static_cast<wchar_t>(u));
+                } else {
+                    out += L"\\x";
+                    out.push_back(kDigits[u >> 4]);
+                    out.push_back(kDigits[u & 0x0F]);
+                }
+            }
+            out.push_back(L'"');
+            return out;
         }
 
         std::wstring Hex(const uint8_t *bytes, size_t len) {
@@ -219,9 +257,10 @@ namespace hkdfguard {
         }
 
         // " dek_created_at=<seconds>" read from a payload of this build's
-        // layout (wire_format.h), or nothing for any other length.
+        // layout (wire_format.h) - a DEK's or a secret's, whose header is the
+        // same - or nothing for any other length.
         std::wstring DekCreatedAtField(const uint8_t *payload, size_t len) {
-            if (payload == nullptr || len != kTotalLen) {
+            if (payload == nullptr || (len != kTotalLen && len != kSecretTotalLen)) {
                 return {};
             }
             uint64_t created = 0;
@@ -256,12 +295,6 @@ namespace hkdfguard {
             return sid;
         }
 
-        // A path as one double-quoted field: '"', control characters
-        // (C0, DEL, C1) and the Unicode line and paragraph separators are
-        // written as \xNN or \uNNNN, so no path - a caller's key-file path
-        // or this process's own - can end the field early, start a new line
-        // or forge the fields after it. A backslash is left as it is, so a
-        // path stays readable; it can't end the field either.
         // What HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS means, for the 2003 events.
         std::wstring OutsideRootsMeaning() {
             return L"the file is not under a folder the policy allows key files in (KeyRootPaths, "
@@ -269,12 +302,29 @@ namespace hkdfguard {
                    L"opened. Move it under one of those folders, or add its folder to KeyRootPaths";
         }
 
-        std::wstring QuotedPath(const std::wstring &path) {
+        // Bidirectional controls and invisible characters: in Event Viewer
+        // they reorder or hide the text around them, so a path holding one
+        // can display as another (U+061C, U+200B-U+200F, U+202A-U+202E,
+        // U+2060-U+2069, U+FEFF).
+        constexpr bool IsBidiOrInvisible(uint32_t u) {
+            return u == 0x061C || (u >= 0x200B && u <= 0x200F) || (u >= 0x202A && u <= 0x202E) ||
+                   (u >= 0x2060 && u <= 0x2069) || u == 0xFEFF;
+        }
+
+        // A path as one double-quoted field: '"', control characters
+        // (C0, DEL, C1), the Unicode line and paragraph separators, and
+        // bidirectional and invisible characters are written as \xNN or
+        // \uNNNN, so no path - a caller's key-file path or this process's
+        // own - can end the field early, start a new line, forge the fields
+        // after it or display as another path. A backslash is left as it
+        // is, so a path stays readable; it can't end the field either.
+        std::wstring QuotedWhole(std::wstring_view path) {
             static constexpr wchar_t kHex[] = L"0123456789abcdef";
             std::wstring out = L"\"";
             for (const wchar_t ch : path) {
                 const auto u = static_cast<uint32_t>(ch);
-                const bool escape = u < 0x20 || (u >= 0x7F && u <= 0x9F) || u == 0x2028 || u == 0x2029 || ch == L'"';
+                const bool escape = u < 0x20 || (u >= 0x7F && u <= 0x9F) || u == 0x2028 || u == 0x2029 ||
+                                    IsBidiOrInvisible(u) || ch == L'"';
                 if (!escape) {
                     out.push_back(ch);
                 } else if (u <= 0xFF) {
@@ -290,6 +340,24 @@ namespace hkdfguard {
             }
             out.push_back(L'"');
             return out;
+        }
+
+        // Windows refuses an event whose text is over 31,839 characters, so a
+        // path near the longest it allows (32,767) - or a shorter one that
+        // escaping lengthens - would lose the whole record. A path over
+        // kMaxPathShown keeps its two ends, each quoted, with how much was
+        // left out between them. The note stands outside the quotes, where
+        // nothing in a path can put text, so it can't be forged.
+        constexpr size_t kMaxPathShown = 1024;
+
+        std::wstring QuotedPath(const std::wstring &path) {
+            if (path.size() <= kMaxPathShown) {
+                return QuotedWhole(path);
+            }
+            constexpr size_t kEnd = kMaxPathShown / 2;
+            const std::wstring_view all(path);
+            return QuotedWhole(all.substr(0, kEnd)) + L"...(" + std::to_wstring(path.size() - 2 * kEnd) +
+                   L" characters omitted)..." + QuotedWhole(all.substr(path.size() - kEnd));
         }
 
         // This process's executable, quoted, and its PID. The buffer grows
@@ -417,6 +485,29 @@ namespace hkdfguard {
         }
     }
 
+    void LogSecretOperation(
+        AuditOp op,
+        const std::string &service,
+        const std::string &secretName,
+        uint8_t providerType,
+        uint8_t payloadVersion,
+        const uint8_t *kekFingerprint,
+        const uint8_t *payload,
+        size_t payloadLen) noexcept {
+        try {
+            const bool unwrap = (op == AuditOp::UnwrapSecret);
+            Write(EVENTLOG_INFORMATION_TYPE, unwrap ? kEvtDekUnwrapped : kEvtDekWrapped,
+                  std::wstring(OpName(op)) + L" succeeded: secret " + (unwrap ? L"unwrapped" : L"wrapped") +
+                      L" for service '" + Widen(service) + L"' secret=" + Quoted(secretName) +
+                      L" using the KEK on " + ProviderLabel(providerType) + L". Payload version " +
+                      std::to_wstring(payloadVersion) + L". KEK fingerprint: " +
+                      Hex(kekFingerprint, kFingerprintLen) + L". Wrapped payload SHA-256: " +
+                      Sha256Hex(payload, payloadLen) + L"." + DekCreatedAtField(payload, payloadLen));
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
     void LogOperationFailure(AuditOp op, const std::string &service, int32_t code) noexcept {
         try {
             DWORD eventId = 0;
@@ -448,14 +539,18 @@ namespace hkdfguard {
                     // re-wrap.
                     if (op != AuditOp::Unwrap && op != AuditOp::Encrypt && op != AuditOp::Decrypt &&
                         op != AuditOp::EncryptWrapped && op != AuditOp::DecryptWrapped &&
-                        op != AuditOp::SessionRefresh && op != AuditOp::WrapEnvelope && op != AuditOp::Rewrap) {
+                        op != AuditOp::SessionRefresh && op != AuditOp::WrapEnvelope && op != AuditOp::Rewrap &&
+                        op != AuditOp::UnwrapSecret && op != AuditOp::ProtectEnvelope) {
                         return;
                     }
                     eventId = kEvtIntegrityFailure;
                     type = EVENTLOG_WARNING_TYPE;
                     meaning = code == HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED
-                                  ? L"the payload failed authentication: tampered with, or presented for the "
-                                    L"wrong service"
+                                  ? (op == AuditOp::UnwrapSecret
+                                         ? L"the payload failed authentication: tampered with, or presented for "
+                                           L"the wrong service or under another secret name"
+                                         : L"the payload failed authentication: tampered with, or presented for "
+                                           L"the wrong service")
                                   : code == HKDFGUARD_ERR_KEK_FINGERPRINT_MISMATCH
                                         ? L"the payload was not wrapped under this service's current KEK"
                                         : code == HKDFGUARD_ERR_PAYLOAD_UNSUPPORTED
@@ -466,6 +561,9 @@ namespace hkdfguard {
                                                       L"ClassicalMode policy uses (wrapped under the other "
                                                       L"setting, or relabeled); it was refused before any key "
                                                       L"was opened"
+                                              : op == AuditOp::UnwrapSecret
+                                                    ? L"the payload is not a valid wrapped secret (truncated, "
+                                                      L"corrupted, tampered with, or a wrapped DEK)"
                                                     : L"the payload is not a valid wrapped DEK (truncated, "
                                                       L"corrupted, or tampered with)";
                     break;
@@ -490,8 +588,9 @@ namespace hkdfguard {
                     // A delivery key or replay state file (or its folder)
                     // that is present but can't be trusted or isn't one this
                     // tool wrote: possibly planted or damaged.
-                    if (op != AuditOp::WrapEnvelope && op != AuditOp::DeliveryKeyCreate &&
-                        op != AuditOp::DeliveryKeyRotate && op != AuditOp::DeliveryKeyRetire) {
+                    if (op != AuditOp::WrapEnvelope && op != AuditOp::ProtectEnvelope &&
+                        op != AuditOp::DeliveryKeyCreate && op != AuditOp::DeliveryKeyRotate &&
+                        op != AuditOp::DeliveryKeyRetire) {
                         return;
                     }
                     eventId = kEvtIntegrityFailure;
@@ -503,8 +602,8 @@ namespace hkdfguard {
                                     L"planted, or a replay floor ahead of the clock)";
                     break;
                 case HKDFGUARD_ERR_MEMORY_PROTECTION_FAILED:
-                    if (op != AuditOp::WrapEnvelope && op != AuditOp::DeliveryKeyCreate &&
-                        op != AuditOp::DeliveryKeyRotate) {
+                    if (op != AuditOp::WrapEnvelope && op != AuditOp::ProtectEnvelope &&
+                        op != AuditOp::DeliveryKeyCreate && op != AuditOp::DeliveryKeyRotate) {
                         return;
                     }
                     eventId = kEvtOperationFailed;
@@ -579,13 +678,34 @@ namespace hkdfguard {
         }
     }
 
-    void LogKeyFileOutsideRoots(const std::wstring &path, const std::wstring &roots) noexcept {
+    void LogKeyFileOutsideRoots(AuditOp op, const std::wstring &path, const std::wstring &roots) noexcept {
         try {
             Write(EVENTLOG_WARNING_TYPE, kEvtIntegrityFailure,
-                  L"hkdfguard_open_file refused key file " + QuotedPath(path) + L": " +
+                  std::wstring(OpName(op)) + L" refused key file " + QuotedPath(path) + L": " +
                       CodeName(HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) + L" (" +
                       std::to_wstring(HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) + L") - " + OutsideRootsMeaning() +
                       L". Roots in force: " + QuotedPath(roots) + L".");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
+    void LogKeyFileRefused(AuditOp op, const std::wstring &path, int32_t code) noexcept {
+        try {
+            std::wstring meaning;
+            if (code == HKDFGUARD_ERR_FILE_UNTRUSTED) {
+                meaning = L"the file, or a folder above it, could be written or replaced by an account the security "
+                          L"model does not trust, or the path is a link, a second name (hard link), a short name or "
+                          L"not local; it was not read";
+            } else if (code == HKDFGUARD_ERR_FILE_MALFORMED || code == HKDFGUARD_ERR_FILE_TOO_SHORT ||
+                       code == HKDFGUARD_ERR_FILE_TOO_LONG) {
+                meaning = L"the file is not a well-formed wrapped payload (truncated, corrupted, or tampered with)";
+            } else {
+                return;
+            }
+            Write(EVENTLOG_WARNING_TYPE, kEvtIntegrityFailure,
+                  std::wstring(OpName(op)) + L" refused key file " + QuotedPath(path) + L": " + CodeName(code) +
+                      L" (" + std::to_wstring(code) + L") - " + meaning + L".");
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
         }
@@ -892,25 +1012,6 @@ namespace hkdfguard {
 
     // ---- Envelope delivery.
     namespace {
-        std::wstring Quoted(const std::string &s) {
-            // Service names are held to letters, digits and '.' before they
-            // get here (service_name.h); anything else is escaped anyway, so
-            // nothing an envelope carries can shape the record.
-            std::wstring out = L"\"";
-            for (const char ch : s) {
-                const auto u = static_cast<unsigned char>(ch);
-                if (u >= 0x21 && u <= 0x7E && ch != '"' && ch != '\\') {
-                    out.push_back(static_cast<wchar_t>(u));
-                } else {
-                    out += L"\\x";
-                    out.push_back(HexDigit(u >> 4));
-                    out.push_back(HexDigit(u));
-                }
-            }
-            out.push_back(L'"');
-            return out;
-        }
-
         std::wstring EnvelopeFieldsText(const EnvelopeAuditFields &e) {
             return L"envelope_id=" + Hex(e.envelope_id, sizeof(e.envelope_id)) + L" signer=" +
                    Hex(e.signer, sizeof(e.signer)) + L" delivery_key_id=" +
@@ -981,6 +1082,7 @@ namespace hkdfguard {
             case HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND:
             case HKDFGUARD_ERR_ENVELOPE_MALFORMED:
             case HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE:
+            case HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET:
             case HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY:
             case HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED:
             case HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID:
@@ -993,10 +1095,58 @@ namespace hkdfguard {
         }
     }
 
-    void LogEnvelopeRefused(const std::string &service, int32_t reason, const EnvelopeAuditFields *envelope) noexcept {
+    void LogSealedSecretWrapped(const std::string &service, const std::string &secretName,
+                                const EnvelopeAuditFields &sealed, uint8_t providerType, uint8_t payloadVersion,
+                                const uint8_t kekFingerprint[32], const uint8_t *payload, size_t payloadLen) noexcept {
         try {
+            Write(EVENTLOG_INFORMATION_TYPE, kEvtSecretWrappedFromSealed,
+                  L"Secret wrapped from a sealed secret: op=" + std::wstring(OpName(AuditOp::ProtectEnvelope)) +
+                  L" result=OK service=" + Quoted(service) + L" secret=" + Quoted(secretName) +
+                  L" delivery=envelope " + EnvelopeFieldsText(sealed) + L" provider=" +
+                  ProviderShortName(providerType) + L" payload_version=" + std::to_wstring(payloadVersion) +
+                  L" kek_fingerprint=" + Hex(kekFingerprint, kFingerprintLen) + L" payload_sha256=" +
+                  Sha256Hex(payload, payloadLen) + DekCreatedAtField(payload, payloadLen) + L".");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
+    void LogDeliveryNotRecorded(const std::string &service, const std::string &secretName,
+                                const EnvelopeAuditFields &envelope, uint8_t providerType, uint8_t payloadVersion,
+                                const uint8_t kekFingerprint[32], const uint8_t *payload, size_t payloadLen) noexcept {
+        try {
+            const bool secret = !secretName.empty();
+            Write(EVENTLOG_WARNING_TYPE, kEvtDeliveryNotRecorded,
+                  std::wstring(secret ? L"Secret decrypted from a sealed secret and wrapped"
+                                      : L"DEK decrypted from an envelope and wrapped") +
+                      L", but the delivery was not recorded (the command failed or stopped before step 11; the "
+                      L"output may or may not have been written, and the same " +
+                      (secret ? L"sealed secret" : L"envelope") + L" may be delivered again): op=" +
+                      OpName(secret ? AuditOp::ProtectEnvelope : AuditOp::WrapEnvelope) +
+                      L" result=NOT_RECORDED service=" + Quoted(service) +
+                      (secret ? L" secret=" + Quoted(secretName) : std::wstring()) + L" delivery=envelope " +
+                      EnvelopeFieldsText(envelope) + L" provider=" + ProviderShortName(providerType) +
+                      L" payload_version=" + std::to_wstring(payloadVersion) + L" kek_fingerprint=" +
+                      Hex(kekFingerprint, kFingerprintLen) + L" payload_sha256=" + Sha256Hex(payload, payloadLen) +
+                      L".");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
+    namespace {
+    // Event 2012, for either format. `subject` is what was asked for
+    // (service=, and secret= for a sealed secret); throws what building a
+    // string can.
+    void WriteDeliveryRefused(AuditOp op, const std::wstring &subject, int32_t reason,
+                              const EnvelopeAuditFields *envelope) {
+            const bool secret = op == AuditOp::ProtectEnvelope;
             WORD type = EVENTLOG_WARNING_TYPE;
             const wchar_t *meaning = L"it could not be accepted";
+            // What the refusal left untouched. Most come before step 8, which
+            // is the first to use a secret; the two below come after it, and
+            // say so (remediation DEL-7).
+            const wchar_t *outcome = L"nothing was unwrapped or written";
             switch (reason) {
                 case HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED:
                     type = EVENTLOG_ERROR_TYPE;
@@ -1012,19 +1162,31 @@ namespace hkdfguard {
                     break;
                 case HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED:
                     type = EVENTLOG_ERROR_TYPE;
-                    meaning = L"its DEK failed authentication after decapsulation";
+                    meaning = secret ? L"its secret failed authentication after decapsulation"
+                                     : L"its DEK failed authentication after decapsulation";
+                    outcome = L"the delivery key was unsealed and used to decapsulate it, but nothing was decrypted, "
+                              L"wrapped or written";
                     break;
                 case HKDFGUARD_ERR_ENVELOPE_MALFORMED:
-                    meaning = L"it is not an envelope this version understands";
+                    meaning = L"it is not one this version understands";
+                    // With its fields parsed, the only refusal left under this
+                    // reason is a sealed secret whose decrypted content is not
+                    // a padded secret (step 9).
+                    if (envelope != nullptr) {
+                        outcome = L"it was decrypted and the content wiped; nothing was wrapped or written";
+                    }
                     break;
                 case HKDFGUARD_ERR_ENVELOPE_WRONG_SERVICE:
                     meaning = L"it was sealed for another service";
+                    break;
+                case HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET:
+                    meaning = L"it was sealed under another secret name";
                     break;
                 case HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY:
                     meaning = L"it was sealed to a key that is not this service's current or previous delivery key";
                     break;
                 case HKDFGUARD_ERR_ENVELOPE_EXPIRED:
-                    meaning = L"it has expired, is not yet valid, or lives longer than the policy allows";
+                    meaning = L"it has expired, is not yet valid, or is older than the policy allows";
                     break;
                 case HKDFGUARD_ERR_DELIVERY_KEY_NOT_FOUND:
                     meaning = L"the service has no delivery key on this host";
@@ -1032,15 +1194,34 @@ namespace hkdfguard {
                 default:
                     break;
             }
-            std::wstring text = L"Envelope refused (" + std::wstring(meaning) +
-                                L"; nothing was unwrapped or written): op=" + OpName(AuditOp::WrapEnvelope) +
-                                L" result=" + CodeName(reason) + L"(" + std::to_wstring(reason) + L") service=" +
-                                Quoted(service) + L" reason=" + CodeName(reason);
+            std::wstring text = (secret ? L"Sealed secret refused (" : L"Envelope refused (") +
+                                std::wstring(meaning) + L"; " + outcome + L"): op=" + OpName(op) +
+                                L" result=" + CodeName(reason) + L"(" + std::to_wstring(reason) + L") " + subject +
+                                L" reason=" + CodeName(reason);
             if (envelope != nullptr) {
-                text += L" envelope_service=" + Quoted(envelope->envelope_service) + L" " +
-                        EnvelopeFieldsText(*envelope);
+                text += L" envelope_service=" + Quoted(envelope->envelope_service);
+                if (secret) {
+                    text += L" envelope_secret=" + Quoted(envelope->envelope_secret);
+                }
+                text += L" " + EnvelopeFieldsText(*envelope);
             }
             Write(type, kEvtEnvelopeRefused, text + L".");
+    }
+    } // namespace
+
+    void LogEnvelopeRefused(const std::string &service, int32_t reason, const EnvelopeAuditFields *envelope) noexcept {
+        try {
+            WriteDeliveryRefused(AuditOp::WrapEnvelope, L"service=" + Quoted(service), reason, envelope);
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
+    void LogSealedSecretRefused(const std::string &service, const std::string &secretName, int32_t reason,
+                                const EnvelopeAuditFields *sealed) noexcept {
+        try {
+            WriteDeliveryRefused(AuditOp::ProtectEnvelope,
+                                 L"service=" + Quoted(service) + L" secret=" + Quoted(secretName), reason, sealed);
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
         }
@@ -1053,6 +1234,19 @@ namespace hkdfguard {
                   L"was not read): op=" + std::wstring(OpName(AuditOp::WrapPlaintextRefused)) + L" result=" +
                   CodeName(HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED) + L"(" +
                   std::to_wstring(HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED) + L") service=" + Quoted(service) + L".");
+        } catch (...) {
+            // best-effort: logging must never affect the operation being logged.
+        }
+    }
+
+    void LogPlaintextSecretRefused(const std::string &service, const std::string &secretName) noexcept {
+        try {
+            Write(EVENTLOG_WARNING_TYPE, kEvtPlaintextDeliveryRefused,
+                  L"Plaintext secret refused (the DeliveryRequireSignedSecrets policy covers this service; the "
+                  L"secret was not read): op=" + std::wstring(OpName(AuditOp::ProtectPlaintextRefused)) +
+                  L" result=" + CodeName(HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED) + L"(" +
+                  std::to_wstring(HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED) + L") service=" + Quoted(service) +
+                  L" secret=" + Quoted(secretName) + L".");
         } catch (...) {
             // best-effort: logging must never affect the operation being logged.
         }

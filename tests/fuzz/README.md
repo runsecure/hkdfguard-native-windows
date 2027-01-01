@@ -29,7 +29,7 @@ two libraries have the same surface.
 | `fuzz_cli_decrypt` | `hkdfguard decrypt`'s argument parser (`tools/hkdfguard_cli.cpp`, compiled in without its `wmain`): any arguments, as NUL-separated bytes, seeded from the vectors' CLI cases | it runs, asks for help or refuses exactly as an independent restatement of spec section 15.1's rules says, and on a run fills every field - the AAD included - as they say; it throws nothing but its own error type; a refusal never echoes the `--value` |
 | `fuzz_kek_dacl` | the two DACL walks that decide whether a KEK's access control is acceptable | no ACL Windows accepts crashes them or makes them read past an ACE; they refuse only with their documented codes |
 | `fuzz_v2_kdf` | payload version 2's SP 800-108 framing | two different (service, header) pairs never give the same block |
-| `fuzz_delivery_formats` | envelope delivery's parsers: envelope, unsigned envelope, `.dk` key file, replay state, signer public key | no parser reads past its input; an accepted `.dk` or state file re-serializes to itself |
+| `fuzz_delivery_formats` | envelope delivery's parsers: envelope and sealed secret, signed and unsigned, `.dk` key file, replay state, signer public key; and the time rule, state file names and a secret's padded block | no parser reads past its input; nothing is both an envelope and a sealed secret; an accepted `.dk` or state file re-serializes to itself; the time rule never wraps around; a state file is one service's |
 
 ## How a memory error is caught
 
@@ -196,5 +196,8 @@ Compared with `hkdfguard-native-linux/fuzz`:
   role tests cover the Platform Crypto Provider.
 
 `unwrap_secret`, `wrap_secret_round_trip`, `open_secret_file`, `policy` and
-`tpm_key_file` have no Windows counterpart: this library has no secrets API,
-no policy file and no TPM key file.
+`tpm_key_file` have no Windows counterpart. This library has no policy file and
+no TPM key file. Its secrets API (`hkdfguard_wrap_secret`,
+`hkdfguard_unwrap_secret`, `hkdfguard_open_secret_file`) has no target of its own
+yet: it shares the DEK functions' code, `test_roundtrip` covers it by example,
+and `fuzz_delivery_formats` fuzzes the block inside a payload.

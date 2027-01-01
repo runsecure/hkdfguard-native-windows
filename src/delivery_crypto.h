@@ -69,7 +69,9 @@ namespace hkdfguard::delivery {
     void HmacSha256(std::span<const uint8_t, 32> key, std::span<const uint8_t> data, Staging &staging,
                     std::span<uint8_t, 32> out);
 
-    // K = HMAC-SHA-256(ss, EnvelopeKdfInput(SHA-256(header))) (section 4.2).
+    // K = HMAC-SHA-256(ss, EnvelopeKdfInput(SHA-256(header))) (section 4.2),
+    // under the label of the format `header` starts as (KindOf): an
+    // envelope's or a sealed secret's.
     void DeriveEnvelopeKey(std::span<const uint8_t, kSharedSecretLen> shared_secret, std::span<const uint8_t> header,
                            Staging &staging, std::span<uint8_t, 32> out);
 

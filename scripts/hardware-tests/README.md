@@ -39,8 +39,20 @@ tested on a given TPM.
 
 4. Bring back `hardware-tests-<COMPUTERNAME>.log` from the bundle folder.
 
-For Hyper-V guests, `Enable-HyperVTpm.ps1` (on the host, elevated) enables a
-vTPM on Generation 2 VMs and takes a checkpoint to roll back to afterwards.
+For Hyper-V guests, `New-HyperVTestVMs.ps1` (on the host, elevated) creates
+`hkdfguard-win-2022` and `hkdfguard-win-2025` as Generation 2 VMs with a vTPM
+from the Windows Server evaluation ISOs in your Downloads folder, and starts
+Setup in each. Once Windows is installed, `Enable-HyperVTpm.ps1` (also on the
+host, elevated) makes sure the vTPM is on and takes a checkpoint to roll back
+to afterwards.
+
+For a network that stays the same across host restarts (unlike the Default
+Switch, whose subnet changes every boot), `Set-HyperVTestNetwork.ps1` (on the
+host, elevated) creates the Internal switch `HkdfGuard-Test` on
+`192.168.250.0/24` with the host at `192.168.250.1` as the gateway, and
+`-ConnectVM` moves VMs onto it. Internet access goes through a NAT that
+`-Internet On` / `-Internet Off` adds or removes, so test runs can be gated
+offline. The guests need static addresses; the script prints the commands.
 
 ## What counts as a pass
 

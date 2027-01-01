@@ -90,12 +90,17 @@ Get-Content "$msi.sha256"
 ```
 
 Each release also carries a build provenance attestation, which shows that the file was
-built by this repository's release workflow. If you have the GitHub CLI installed, you can
+built by this repository's signing workflow (`sign.yml`, which the release workflow calls). If you have the GitHub CLI installed, you can
 check it with:
 
 ```powershell
-gh attestation verify $msi --repo runsecure/hkdfguard-native-windows
+gh attestation verify $msi --repo runsecure/hkdfguard-native-windows `
+    --signer-workflow runsecure/hkdfguard-native-windows/.github/workflows/sign.yml `
+    --source-ref refs/tags/<tag>
 ```
+
+`<tag>` is the release's tag, such as `v0.9.4`. Give all three options: `--repo` alone also
+accepts a file that any other workflow, on any branch of the repository, attested.
 
 > MSIs built by CI runs, from a run's "Artifacts" section, are **unsigned** and for
 > testing only. Don't deploy them.
@@ -124,7 +129,7 @@ with a restart required. For anything else, see `install.log`.
 | Registry | `HKLM\Software\hkdfguard-native-windows`, value `InstallPath` (`REG_SZ`). Applications read it to find the DLL. |
 | Event log | Registers the Application log source `hkdfguard-native-windows`. |
 | Local groups | Creates `HkdfGuardUsers` (applications: wrap and unwrap) and `HkdfGuardDeployers` (deployers: wrap, unwrap, and write key files) if they don't already exist. |
-| Delivery folders | Runs `hkdfguard setup-delivery-dirs`, which creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes) and sets their permissions: owned by Administrators, SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and add-files on `state`, nothing inherited (see [The delivery folder](#the-delivery-folder)). A repair resets both folders' owner and permissions completely, though not the files in them. The install, upgrade or repair fails if either folder has been replaced by a junction or other link: see [Troubleshooting](#troubleshooting). |
+| Delivery folders | Runs `hkdfguard setup-delivery-dirs`, which creates `C:\Program Files\HkdfGuard\Delivery` and its `state` subfolder for [envelope delivery](#deliver-deks-in-signed-envelopes) and sets their permissions: owned by Administrators, SYSTEM and Administrators full control, `HkdfGuardDeployers` read on `Delivery` and add-files on `state`, nothing inherited (see [The delivery folder](#the-delivery-folder)). A repair resets both folders' owner and permissions completely, though not the files in them. The install, upgrade or repair fails if either folder has been replaced by a junction or other link, or was made by an account other than SYSTEM or an administrator: see [Troubleshooting](#troubleshooting). |
 
 The installer doesn't set any policy values. Those are left to whatever already manages
 machine policy, such as Group Policy, Intune or SCCM.
@@ -202,7 +207,9 @@ trusted, so redeploy them under a current deployer.
 
 Because the KEK's access list names the group, you can change who has access later by
 changing the group's membership. You don't need a new KEK. A running service only picks up
-a new group membership after it restarts.
+a change of its group membership after it restarts, and that goes for removal too: a service
+you take out of the group keeps using the KEK, and the keys it has cached, until you restart
+it.
 
 `HkdfGuardAdmins` is optional and for delegating key administration: its members get full
 control of every KEK created while the group exists, including the ability to delete those
@@ -266,9 +273,8 @@ net localgroup App_1234 /add
 net localgroup App_1234 "NT SERVICE\MyAppService" /add
 
 # One-time: the key folder - see "Where to keep key files" below.
-New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
-icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
+& $exe setup-key-dir --path C:\HkdfGuardKeys
+& $exe setup-key-dir --path C:\HkdfGuardKeys\myapp
 
 # Every release, as a deployer: generate a random 32-byte DEK and wrap it.
 $dek = New-Object byte[] 32
@@ -281,9 +287,11 @@ $dek = New-Object byte[] 32
 `--force` replaces an existing key file in one step: the new file is written beside it and
 renamed over it, so the path always holds one whole key file, old or new. If the
 replacement fails, the old file is left as it was. `wrap --force` and `rewrap` take turns
-through a lock file, `.hkdfguard.lock`, that they create in the key folder on first use
-and leave there: one waits up to 30 seconds for the other, so neither can undo the other's
-update. Don't delete it while either might be running. The old file's contents are then
+through a lock file, `.hkdfguard.lock`, in the key folder, which `setup-key-dir` makes (or
+the first of them to run) and which stays there: one waits up to 30 seconds for the other, so neither can undo the other's
+update. They refuse one that any account but SYSTEM, Administrators, its owner and the
+deployer groups can open, since whoever can open it can hold it. Don't delete it while
+either might be running. The old file's contents are then
 overwritten before it is removed. A file at the path larger than 4 KiB is not a key file,
 and `--force` refuses to replace it. The wrapped file is always 140 bytes, and records,
 authenticated, when its DEK was first wrapped (see [Payload age limits](#payload-age-limits)).
@@ -368,35 +376,58 @@ instead of them: a folder someone else could change is refused as -39 wherever i
 
 **Recommended location: a folder per application under `C:\HkdfGuardKeys`, with inherited
 permissions removed**, for example `C:\HkdfGuardKeys\<app>\`. The installer does not create
-`C:\HkdfGuardKeys`: its permissions depend on who your deployers are. From an elevated
-prompt:
+`C:\HkdfGuardKeys`. From an elevated prompt, on a new host:
 
 ```powershell
-# Create the folders. As an elevated administrator, they are owned by Administrators.
-New-Item -ItemType Directory -Force C:\HkdfGuardKeys\myapp | Out-Null
+$exe = "C:\Program Files\HkdfGuard\v1\hkdfguard.exe"
+& $exe setup-key-dir --path C:\HkdfGuardKeys
+& $exe setup-key-dir --path C:\HkdfGuardKeys\myapp
+```
 
-# Remove every inherited permission (Authenticated Users: Modify from C:\) and grant
-# exactly: SYSTEM and Administrators full control, Users read, and deployers read and
-# create files and folders (to write key files with wrap) - in this folder and every
-# subfolder, not on files: each key file wrap writes carries its own ACL.
-icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"
+`setup-key-dir` creates one folder, whose parent must exist, together with the writer lock
+in it. The folder has its permissions from the moment it exists: owned by Administrators,
+nothing inherited, SYSTEM and Administrators full control, Users read, and
+`HkdfGuardDeployers` read and create files and folders (to write key files with `wrap`) in
+this folder and every subfolder, not on files - each key file `wrap` writes carries its own
+ACL. The `HkdfGuardDeployers` entry is added only under the production security model.
+The developer model doesn't trust a deployer group in a key folder, so there the group gets
+no access, and `setup-key-dir` says so.
 
-# Make Administrators the owner of the folder and everything in it, in case it was
-# created by a non-elevated account.
-icacls C:\HkdfGuardKeys /setowner "*S-1-5-32-544" /T
+**It refuses a folder that already exists, and so should you.** Any local account can create
+`C:\HkdfGuardKeys` before you do. It then owns the folder, can leave key files in it, and
+can keep a handle open that is allowed to change the folder's permissions. That handle goes
+on working after the permissions and the owner are corrected, so a folder "repaired" with
+`icacls` looks right and is not. `New-Item -Force` and `icacls /setowner /T` hide exactly
+this.
 
-# Check: only SYSTEM, Administrators, Users (RX) and HkdfGuardDeployers (RX,WD,AD) are
-# listed, none of them (I)nherited from C:\ - and the same for C:\HkdfGuardKeys\myapp,
-# where they show as inherited from C:\HkdfGuardKeys.
+If the folder is already there and you don't know that an administrator made it:
+
+1. Look at its owner and contents: `icacls C:\HkdfGuardKeys` and
+   `Get-ChildItem C:\HkdfGuardKeys -Recurse -Force | Get-Acl | Format-Table Path, Owner`.
+   Treat key files you didn't deploy as an attack, and investigate.
+2. Stop the applications that read from it, and delete the folder. Restart the host if
+   something still holds it open.
+3. Run `setup-key-dir` as above, and write every key file again with `wrap`, from your own
+   DEKs or envelopes. Don't copy the old files back.
+
+**Hosts set up with an earlier version of this guide** used `New-Item -Force` followed by
+`icacls /setowner /T`. That leaves no trace of who made the folder. If any non-administrator
+could sign in to the host before it was set up, follow the three steps above.
+
+To check a folder at any time:
+
+```powershell
+# Only SYSTEM, Administrators, Users (RX) and HkdfGuardDeployers (RX,WD,AD) are listed,
+# none of them (I)nherited.
 icacls C:\HkdfGuardKeys
 icacls C:\HkdfGuardKeys\myapp
 ```
 
-The SIDs are used so the commands work in any display language: `S-1-5-18` is SYSTEM,
-`S-1-5-32-544` is Administrators, `S-1-5-32-545` is Users. The application's account needs
+The application's account needs
 read access to every folder on the way (the library reads each folder's permissions), which
-the Users grant gives; to restrict that to the application, grant its group instead, for
-example `"App_1234:(OI)(CI)RX"` in place of the Users entry. The key file itself is
+the Users grant gives. To restrict that to the application, replace the entry with its
+group's on the application's folder:
+`icacls C:\HkdfGuardKeys\myapp /remove:g "*S-1-5-32-545" /grant "App_1234:(OI)(CI)RX"`. The key file itself is
 protected separately: `wrap` gives it its own non-inherited ACL (the owner, plus
 `--group`, read-only).
 
@@ -410,12 +441,13 @@ writes the protected ACL itself.
 **Key folders prepared by an earlier release** gave `HkdfGuardDeployers` Modify
 (`(OI)(CI)M`). The library now refuses them under the production model: Modify lets the
 group, and so every member of a group nested in it, rename the folder or change its
-attributes. Re-run the `icacls ... /inheritance:r /grant:r` command above on the top
-folder, which replaces that grant. Key files written by `wrap` keep their own ACL and need
+attributes. Replace that grant with
+`icacls C:\HkdfGuardKeys /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" "HkdfGuardDeployers:(CI)(RX,WD,AD)"`. Key files written by `wrap` keep their own ACL and need
 nothing; a key file that was copied into the folder inherits the folder's ACL and must be
 written again with `wrap`.
 
-If you must use a folder that already exists, apply the same two `icacls` commands to it.
+If you must use a folder that already exists, use only one that an administrator made and that
+no other account could ever write to, and apply that `icacls` command to it.
 `/inheritance:r` drops only *inherited* entries; an entry set on the folder itself survives,
 so remove it first with `icacls <folder> /remove:g <account>` - `wrap` names the account
 and prints these commands when it refuses a folder. Every folder above it, below the drive
@@ -459,6 +491,9 @@ any other key under the service's name: in the key store the `KeyStoragePolicy` 
 select, or of the other payload version. It never changes anything. It exits `0` when it
 got an answer and `1` when it couldn't tell, for example because access was denied.
 
+If the TPM, or Windows' TPM Base Services, is turned off, `status` still reports the software
+key store. It adds a note that the TPM could not be checked: a KEK may still be on it.
+
 ### Re-wrap key files under a new KEK
 
 `rewrap` moves a key file's DEK to the service's **current** KEK, with a new salt and
@@ -499,7 +534,7 @@ DEK are unaffected, and the DEK keeps its age: the new file carries the original
 
 **Moving to the TPM.** Under `PreferTpm`, a host that has a TPM KEK for a service still
 accepts that service's key files wrapped under its older software KEK, so applications keep
-working during the move. The first such file a process opens writes event **1017** (a
+working during the move. The first such file a process opens writes event **1018** (a
 warning, once per process). To finish the move:
 
 1. Re-wrap each remaining key file.
@@ -538,6 +573,10 @@ one: the library has no delete function.
   again.
 - If the service has a key in both the TPM and the software key store, `retire` won't
   choose between them. Run `status`, then add `--provider tpm` or `--provider software`.
+- If the TPM is turned off, `retire --fingerprint` still retires a matching KEK in the software
+  key store, and notes that the TPM could not be checked. `retire --corrupt` needs
+  `--provider software` as well. The service's delivery files are kept, because a KEK on the
+  TPM may still need them.
 - `retire` acts on the KEK of this machine's payload version. Add `--version 1` or
   `--version 2` to retire the other version's KEK, which `status` lists as unused.
 
@@ -584,13 +623,21 @@ $exe = "C:\Program Files\HkdfGuard\v1\hkdfguard.exe"
 to the pipeline; neither is secret. Running `create` again returns the existing key.
 `delivery-key show` writes it out again at any time.
 
-Pin the pipeline's signer key: the pipeline gives you its fingerprint, or its public key
-file, for which `delivery-signer fingerprint` prints the command:
+Pin the pipeline's signer key. The pin is the only thing that makes this machine trust the
+signer, so get the fingerprint from the pipeline's owner over a channel you already trust
+(not alongside the public key file). If you have the public key file,
+`delivery-signer fingerprint` prints the command; compare the fingerprint in it with the
+one the pipeline gave you before you run it. A public key file proves nothing by itself:
+anyone who could change it, or the folder it is in, would choose whom you pin.
 
 ```powershell
 & $exe delivery-signer fingerprint --public-key signer.pub -sn myapp
-reg add HKLM\Software\Policies\HkdfGuard\PinnedSigners /v myapp /t REG_MULTI_SZ /d <fingerprint> /f
+reg add HKLM\Software\Policies\HkdfGuard\PinnedSigners /v myapp /t REG_MULTI_SZ /d <fingerprint>
 ```
+
+The command has no `/f`. If the service already pins a signer, `reg` asks before it
+replaces the value. Answer no, and add the new fingerprint to the existing list instead
+(for example with `regedit`, or `reg add` with every fingerprint, separated by `\0`).
 
 ### In the pipeline
 
@@ -616,30 +663,58 @@ blind, so keep that key for this one purpose.
 
 ```powershell
 & $exe wrap -kf C:\HkdfGuardKeys\myapp\myapp.v1.key -sn myapp `
-    --dek-envelope-file myapp.envelope --group App_1234 --force
+    --dek-envelope-file myapp.envelope --group App_1234 --force `
+    --fingerprint <the KEK's fingerprint, from provision>
 ```
 
-`wrap` prints the envelope's ID and its signer, and writes event 1015. Deliver a
+With `--fingerprint`, nothing is written and the envelope stays usable unless the DEK was
+wrapped under that KEK, so a TPM failure can't quietly put it under a software KEK.
+`wrap` prints the KEK's fingerprint, the envelope's ID and its signer, and writes event 1015. Deliver a
 service's envelopes in the order they were sealed: an envelope that is already used, or
 older than one already used, is refused as replayed.
+
+### Receiving a sealed secret (as a deployer)
+
+A password, such as a certificate's, can be delivered the same way, in a file sealed for one
+service, one secret name and this host. It uses the service's delivery key and pinned
+signers, so there is nothing more to set up. The file is made on Linux, by
+`hkdfguard-pipeline seal-secret`; Windows only receives it.
+
+```powershell
+& $exe protect -sn myapp -sid ssl.certificate --secret-envelope-file ssl.certificate.sealed `
+    -kf C:\HkdfGuardKeys\myapp\ssl.certificate.key --group App_1234
+```
+
+`protect` runs the checks `wrap` runs, writes a key file under `wrap`'s rules, and writes
+event 1017. The application reads the file with `hkdfguard_open_secret_file` and
+`hkdfguard_unwrap_secret`, giving the same secret name. Different secrets, and the DEK, can
+arrive in any order; two versions of one secret must arrive in the order they were sealed.
+
+`protect --secret-stdin` or `--secret-file` wraps a plaintext secret instead, unless
+`DeliveryRequireSignedSecrets` covers the service.
 
 ### Delivery settings
 
 | Value | Type | Default | Meaning |
 |---|---|---|---|
 | `DeliveryKeyDir` | `REG_SZ` | `%ProgramFiles%\HkdfGuard\Delivery` | Where delivery keys and replay state are kept. Prepare another folder as the installer prepares the default (below). |
-| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | 3600 | 60 to 86400. Envelopes valid for longer are refused. |
+| `DeliveryMaxEnvelopeLifetimeSeconds` | `REG_DWORD` | 3600 | 60 to 86400. The age, counted from when it was sealed, from which an envelope or a sealed secret is refused, whatever its own expiry. |
 | `DeliveryClockSkewSeconds` | `REG_DWORD` | 300 | 0 to 3600. Clock difference tolerated between pipeline and host. |
 | `RequireSignedDelivery` | `REG_DWORD` or `REG_MULTI_SZ` | none | `1`: refuse plaintext `wrap` for every service. A list of service names: for those services only. Every service it covers must have pinned signers. |
+| `DeliveryRequireSignedSecrets` | `REG_DWORD` or `REG_MULTI_SZ` | none | The same, for `protect` and plaintext secrets. |
 | `PinnedSigners\<service>` | `REG_MULTI_SZ` | none | 1 to 16 signer fingerprints accepted for the service. |
 
-- Any invalid value makes **every** `wrap` and delivery-key command fail with
+- Any invalid value makes **every** `wrap`, `protect` and delivery-key command fail with
   `POLICY_INVALID` (event 2004), plaintext included, until it is fixed. The message
   names the value.
-- `RequireSignedDelivery` is a deployment control, not a security boundary.
-  `hkdfguard.exe` enforces it; an application calling `hkdfguard_wrap_dek` is not
-  bound by it.
-- Upgrade HkdfGuard before setting it: older versions ignore it.
+- A name HkdfGuard doesn't know counts as invalid too, anywhere under
+  `HKLM\Software\Policies\HkdfGuard`: a misspelled setting is reported, not ignored. The
+  two names above differ in form, so copy them: `RequireSignedDelivery`, but
+  `DeliveryRequireSignedSecrets`.
+- `RequireSignedDelivery` and `DeliveryRequireSignedSecrets` are deployment controls, not
+  security boundaries. `hkdfguard.exe` enforces them; an application calling
+  `hkdfguard_wrap_dek` or `hkdfguard_wrap_secret` is not bound by them.
+- Upgrade HkdfGuard before setting a value that is new in a version.
 
 ### The delivery folder
 
@@ -650,6 +725,7 @@ Delivery\<service>.dk-prev  the previous key, after a rotation
 Delivery\state\             SYSTEM, Administrators: full; HkdfGuardDeployers: add files,
                             and modify the files they add
 Delivery\state\<service>.state, .lock   replay state and lock
+Delivery\state\<service>@<secret>.state  replay state of one secret
 Delivery\state\.sentinel   keeps state from ever being empty; only an administrator
                             can delete it, and setup-delivery-dirs puts it back
 ```
@@ -1036,8 +1112,8 @@ A session belongs to the identity that opened it: the calling thread's token, wh
 service acting for its clients (IIS, WCF, RPC or named-pipe servers that impersonate) is
 the client's. Each client identity gets its own session, needs its own read access to the
 key file and use of the KEK, and counts against `SessionMaxSessions`. The identity is the
-token's logon session, user, integrity level, and whether it is restricted or an
-AppContainer, so even one account's elevated and non-elevated tokens are two identities.
+token's logon session, user, integrity level, whether it is restricted or an
+AppContainer, and its groups, privileges and claims, so even one account's elevated and non-elevated tokens are two identities.
 
 - Size `SessionMaxSessions`, and the working set, for the clients served at once, or have
   the service revert to its own identity (`RevertToSelf`) before encrypting or decrypting
@@ -1078,7 +1154,7 @@ User field is the calling account.
 | 1005 | Warning | A process read a key file under the **developer** security model, which trusts the caller's own key files. Logged once per process. **Investigate** on any production machine and remove `SecurityModel`. |
 | 2000 | Warning | Access denied: an unauthorized account used a KEK, or provisioning ran without elevation. |
 | 2002 | Error | An existing KEK has an access list this library would never create. **Investigate.** |
-| 2003 | Warning | Unwrap rejected a tampered, corrupted or misdirected payload, or one of the payload version this machine doesn't use. Also: a key file was refused as outside every [`KeyRootPaths`](#keyrootpaths) folder (`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`, naming the file and the roots), or by a session as untrusted or malformed. |
+| 2003 | Warning | Unwrap rejected a tampered, corrupted or misdirected payload, or one of the payload version this machine doesn't use. Also: a key file was refused as outside every [`KeyRootPaths`](#keyrootpaths) folder (`HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS`, naming the file and the roots), or as untrusted or malformed by a session, `hkdfguard_open_file` or `hkdfguard_open_secret_file` (for those two, also as too short or too long to be a payload). A key file refused as untrusted can mean someone replaced it, or changed the permissions of its folder. |
 | 2004 | Error | Policy is misconfigured (`KeyStoragePolicy`, `ClassicalMode`, `SecurityModel`, `KeyUseGroups` or a `Session*` value), so calls fail. |
 | 2005 | Error | The key store or cryptography layer failed. Also: a session's keys couldn't be locked into RAM (raise the working set - see [Locked memory and the working set](#locked-memory-and-the-working-set)), or `SessionUseVbsEnclave` is `1`. |
 | 2006 | Error | An application asked the library to read a key file that looks like an *unwrapped* key (32 raw bytes, optionally followed by one line ending (LF or CRLF), or its hex or base64), so it may be a plaintext key on disk. The event names the file; none of its contents are logged. **Investigate**, remove the file and re-mint that DEK. |
@@ -1095,10 +1171,12 @@ User field is the calling account.
 | 1013 | Information | A service's delivery key was created. |
 | 1014 | Warning | A delivery key was rotated or retired. |
 | 1015 | Information | A DEK was wrapped from a signed envelope: names the envelope, signer and delivery key. Written instead of 1002. |
-| 2012 | Error or Warning | `wrap` refused an envelope; `reason` says why. Error (investigate) for an unpinned signer, a bad signature, a replay or a failed decryption; warning for expiry, wrong service and the like. |
-| 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK. |
+| 1017 | Information | A secret was wrapped from a sealed secret: names the secret, the sealed secret, its signer and the delivery key. Written instead of 1002. |
+| 2012 | Error or Warning | `wrap` refused an envelope, or `protect` a sealed secret; `reason` says why. Error (investigate) for an unpinned signer, a bad signature, a replay or a failed decryption; warning for expiry, wrong service and the like. |
+| 2013 | Warning | `RequireSignedDelivery` refused a plaintext DEK, or `DeliveryRequireSignedSecrets` a plaintext secret. |
+| 2015 | Warning | `wrap` or `protect` decrypted a delivery but stopped before recording it, for example after a wrong `--fingerprint` or a failed write. The key file may or may not have been written: compare `payload_sha256` with it. The same envelope can be delivered again. |
 | 1016 | Information or Warning | A DEK was re-wrapped under the service's current KEK (`hkdfguard.exe rewrap` or `hkdfguard_rewrap_dek`): old and new payload SHA-256 and KEK fingerprints, old and new key store, `dek_created_at`, and the key file when the CLI did it. A warning when the key store changed: check that the file was one meant to move. The CLI writes it only once the key file holds the new payload. |
-| 1017 | Warning | Under `PreferTpm`, a payload wrapped under the software key store was used for a service that also has a TPM KEK. Re-wrap the remaining key files, then retire the software KEK. Once per process. |
+| 1018 | Warning | Under `PreferTpm`, a payload wrapped under the software key store was used for a service that also has a TPM KEK. Re-wrap the remaining key files, then retire the software KEK. Once per process. |
 | 2014 | Warning | A DEK was refused or its session ended by a [payload age limit](#payload-age-limits): `limit=encrypt` or `limit=max`, `dek_created_at`, the key file or `payload_sha256`, and `future=true` for a payload dated ahead. Once per payload and limit per process. |
 
 Wrap and unwrap events include a SHA-256 of the wrapped payload, so each unwrap can be
@@ -1188,12 +1266,15 @@ was attempted) and `1` for an operational failure. On failure it prints an `erro
 | `DELIVERY_UNSUPPORTED` | This Windows has no CNG ML-KEM / ML-DSA, or `ClassicalMode` is `1`. | Use Windows 11 24H2 or Server 2025 with current updates, or keep plaintext `wrap`. |
 | `DELIVERY_KEY_NOT_FOUND` | The service has no delivery key on this machine. | Run `delivery-key create` elevated and give the pipeline the new key. |
 | `ENVELOPE_WRONG_SERVICE` / `ENVELOPE_WRONG_DELIVERY_KEY` | The envelope was sealed for another service, or to another machine's (or a retired) delivery key. | Seal again with this service and this machine's current `.ek` file. |
+| `ENVELOPE_WRONG_SECRET` | The secret was sealed under a name other than `--secret-name`. | Give the name it was sealed under, or seal again. |
 | `ENVELOPE_SIGNER_UNTRUSTED` | The signer isn't in `PinnedSigners\<service>`. | Pin it (`delivery-signer fingerprint ... -sn`) if it should be trusted; otherwise investigate (event 2012). |
 | `ENVELOPE_SIGNATURE_INVALID` / `ENVELOPE_AUTH_FAILED` | The envelope was altered, or signed or sealed wrongly. | Investigate (event 2012), then seal again. |
-| `ENVELOPE_EXPIRED` | Expired, not yet valid, or a lifetime over `DeliveryMaxEnvelopeLifetimeSeconds`; or the clocks differ by more than `DeliveryClockSkewSeconds`. | Check both clocks, then seal again with a shorter `--expires-in`. |
+| `ENVELOPE_EXPIRED` | Past the sender's `--expires-in`, or `DeliveryMaxEnvelopeLifetimeSeconds` old or older; or made more than `DeliveryClockSkewSeconds` ahead of this host's clock. The message says which. | Check both clocks, then seal again and deliver it sooner. |
 | `ENVELOPE_REPLAYED` | This envelope, or a newer one for the service, was already used. | Seal a new envelope. Deliver envelopes in the order they were sealed. If the message says envelopes are accepted again once the clock reaches a time, the newer envelope was sealed by a clock running ahead of this host's: retry after that time, at most `DeliveryClockSkewSeconds` away. |
-| `SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so plaintext `--dek-stdin`/`--dek-file` is refused. | Use `--dek-envelope-file` or `--dek-envelope-stdin`. |
+| `SIGNED_DELIVERY_REQUIRED` | `RequireSignedDelivery` covers the service, so plaintext `--dek-stdin`/`--dek-file` is refused; or `DeliveryRequireSignedSecrets` does, so `--secret-stdin`/`--secret-file` is. | Use `--dek-envelope-file` or `--dek-envelope-stdin`; for a secret, `--secret-envelope-file` or `--secret-envelope-stdin`. |
 | `is a junction, symbolic link or other reparse point` from `setup-delivery-dirs`, or an install, upgrade or repair that fails at the delivery folders (in the `/l*v` log) | The delivery directory or its `state` folder was replaced by a link, which a deployer could do under earlier versions. Nothing was changed through it. | Treat it as a possible attack, and clean up as in [Upgrade](#upgrade): `fsutil reparsepoint query` to see the target, `rmdir` (without `/s`) to remove the link, then run it again. |
+| `already exists and belongs to the account ...` from `setup-delivery-dirs`, or an install, upgrade or repair that fails with it | Another account created the delivery folder, or its `state` folder, first. It may still hold it open with the right to change its permissions, so it isn't adopted. | Look at what is in it, delete it as an administrator, and repair HkdfGuard. Don't take ownership of it instead. |
+| `already exists, and was left as it is` from `setup-key-dir` | The key folder is already there, and nothing shows who made it. | See [Where to keep key files](#where-to-keep-key-files). |
 | `.sentinel is present but is not the file setup makes` | Someone other than SYSTEM or an administrator created, or changed, `state\.sentinel`. Nothing was changed. | Look at it, delete it as an administrator, and run `setup-delivery-dirs` (or repair) again. |
 | `not the payload version this host uses` | The key file was wrapped while `ClassicalMode` had the other value. | Set `ClassicalMode` back to what it was when the file was wrapped, or provision this version's KEK and wrap the DEK again. |
 | `kek: access list invalid` from `status` | The ACL on a version 2 KEK grants someone it shouldn't, such as use for an over-broad group like Users or Everyone. | Restore the access list; do not retire the key. |

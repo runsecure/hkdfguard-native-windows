@@ -56,7 +56,8 @@
     X(HKDFGUARD_ERR_ENVELOPE_EXPIRED)                                                                                  \
     X(HKDFGUARD_ERR_ENVELOPE_REPLAYED)                                                                                 \
     X(HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED)                                                                              \
-    X(HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED)
+    X(HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED)                                                                          \
+    X(HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET)
 
 namespace hkdfguard {
     // The code's name, or nullptr for a code the list doesn't have.

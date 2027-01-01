@@ -107,6 +107,17 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Build-Msi.ps1 -Arch $arch failed (exit $LASTEXITCODE)" }
           }
 
+      # The content gate is what sign.yml signs an MSI on: check that it
+      # still refuses one that was tampered with.
+      - name: Check that the MSI gate refuses tampered MSIs
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($arch in "x64", "ARM64") {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-MsiGate.ps1 -Arch $arch
+            if ($LASTEXITCODE -ne 0) { throw "Test-MsiGate.ps1 -Arch $arch failed (exit $LASTEXITCODE)" }
+          }
+
       - name: Upload the unsigned MSIs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

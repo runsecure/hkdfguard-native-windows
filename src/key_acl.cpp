@@ -106,6 +106,15 @@ namespace hkdfguard {
             L"S-1-5-1",      // NT AUTHORITY\DIALUP: every dial-up logon
             L"S-1-5-1000",   // NT AUTHORITY\OTHER ORGANIZATION: every account from a trusted forest
             L"S-1-5-64-36",  // NT AUTHORITY\Cloud Account Authentication: every cloud-account logon
+            // Added from the 2026-12-29 review's info items. Each is in a
+            // token by how it logged on, so each is every account that
+            // logged on that way. Refusing them is the safe direction; not
+            // yet seen in a live `whoami /groups`.
+            L"S-1-5-64-32",  // Microsoft account authentication: every Microsoft-account logon
+            L"S-1-18-3",     // Fresh public key identity: every fresh key-trust (Hello) logon
+            L"S-1-18-4",     // Key trust identity: every key-trust logon
+            L"S-1-18-5",     // Key property MFA: every logon with an MFA key
+            L"S-1-18-6",     // Key property attestation: every logon with an attested key
         };
 
         // Whether `sid` is S-1-5-21-<domain>-513: "Domain Users", which the

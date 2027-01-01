@@ -18,6 +18,7 @@ namespace hkdfguard::delivery {
     // Overwrites the stack below the caller's frame: what CNG's ML-KEM,
     // ML-DSA, HMAC and AES-GCM left there (on Windows CNG runs on the
     // caller's stack). 4 x 12 KiB, each frame below the last.
+    // NOLINTNEXTLINE(misc-no-recursion): recursing is how it reaches further down the stack; `depth` bounds it
     __declspec(noinline) inline void ScrubStack(int depth = 4) {
         volatile uint8_t region[12 * 1024];
         SecureZeroMemory(const_cast<uint8_t *>(region), sizeof(region));

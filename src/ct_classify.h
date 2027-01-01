@@ -50,4 +50,16 @@ namespace hkdfguard::ct {
         }
         return difference == 0;
     }
+
+    // Whether the `len` bytes at `a` are all zero, in time that depends only
+    // on `len`. For a key a provider returned: one that reports success
+    // without writing its output leaves the zeroed buffer as it was, and a
+    // key of zeros would still round-trip (remediation KEK-10).
+    inline bool CtAllZero(const uint8_t *a, size_t len) noexcept {
+        volatile uint8_t bits = 0;
+        for (size_t i = 0; i < len; ++i) {
+            bits = static_cast<uint8_t>(bits | a[i]);
+        }
+        return bits == 0;
+    }
 } // namespace hkdfguard::ct
