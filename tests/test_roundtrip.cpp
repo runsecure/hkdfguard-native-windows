@@ -2190,7 +2190,7 @@ int RunTests() {
             std::vector<uint8_t> out(HKDFGUARD_SECRET_MAX_LEN, 0xAA);
             int32_t out_len = static_cast<int32_t>(out.size());
             rc = hkdfguard_unwrap_secret(kService, "db.password", payload.data(), len, out.data(), &out_len);
-            round_trips = rc == HKDFGUARD_OK && out_len == static_cast<int32_t>(n) &&
+            round_trips = rc == HKDFGUARD_OK && std::cmp_equal(out_len, n) &&
                           std::equal(secret.begin(), secret.end(), out.begin()) && round_trips;
         }
         CheckNeedsElevation(round_trips, "wrap_secret then unwrap_secret returns secrets of 1, 2, 31, 32, 255 and 256 bytes");

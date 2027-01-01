@@ -292,6 +292,10 @@ namespace hkdfguard::aead {
             encoder.Blob({reinterpret_cast<const uint8_t *>(text), length * sizeof(wchar_t)});
         };
 
+        // The Win32 claim structures hold unions: a V1 information block has
+        // pAttributeV1, and each claim's ValueType says which Values member
+        // is set.
+        // NOLINTBEGIN(cppcoreguidelines-pro-type-union-access)
         const auto *claims = array(reinterpret_cast<const CLAIM_SECURITY_ATTRIBUTES_INFORMATION *>(buffer.data()), 1);
         if (claims->Version != CLAIM_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1) {
             IdentityUnreadable("token claims have an unknown version");
@@ -351,6 +355,7 @@ namespace hkdfguard::aead {
                     IdentityUnreadable("token claim of an unknown type");
             }
         }
+        // NOLINTEND(cppcoreguidelines-pro-type-union-access)
         return encoder.Take();
     }
 

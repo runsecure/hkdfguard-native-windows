@@ -79,8 +79,7 @@ namespace hkdfguard {
             return false;
         }
         using GetDeviceInfo = UINT32(WINAPI *)(UINT32 size, PVOID info);
-        // Through void*: a direct cast between function types draws C4191.
-        const auto query = reinterpret_cast<GetDeviceInfo>(reinterpret_cast<void *>(GetProcAddress(tbs, "Tbsi_GetDeviceInfo")));
+        const auto query = reinterpret_cast<GetDeviceInfo>(GetProcAddress(tbs, "Tbsi_GetDeviceInfo"));
         UINT32 info[4] = {}; // TPM_DEVICE_INFO: structVersion, tpmVersion, tpmInterfaceType, tpmImpRevision
         const bool none = query != nullptr &&
                           query(sizeof(info), info) == static_cast<UINT32>(TBS_E_TPM_NOT_FOUND);

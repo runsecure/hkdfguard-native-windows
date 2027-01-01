@@ -1020,14 +1020,14 @@ void NarrowerTokenChecks() {
                                    restrict_to_user ? 1 : 0, restrict_to_user ? &user : nullptr, &primary)) {
             return nullptr;
         }
-        const HANDLE copy = ImpersonationCopy(primary);
+        HANDLE copy = ImpersonationCopy(primary);
         CloseHandle(primary);
         return copy;
     };
-    const HANDLE plain = make(0, false, false);
-    const HANDLE deny_only = make(0, true, false);
-    const HANDLE restricted = make(0, false, true);
-    const HANDLE write_restricted = make(WRITE_RESTRICTED, false, true);
+    HANDLE plain = make(0, false, false);
+    HANDLE deny_only = make(0, true, false);
+    HANDLE restricted = make(0, false, true);
+    HANDLE write_restricted = make(WRITE_RESTRICTED, false, true);
     CallerIdentity plain_id;
     CallerIdentity deny_only_id;
     CallerIdentity restricted_id;
@@ -1041,7 +1041,7 @@ void NarrowerTokenChecks() {
     } else {
         Check(false, "narrower tokens: test setup: filtered tokens (" + std::to_string(GetLastError()) + ")");
     }
-    for (const HANDLE token : {plain, deny_only, restricted, write_restricted}) {
+    for (HANDLE token : {plain, deny_only, restricted, write_restricted}) {
         if (token != nullptr) {
             CloseHandle(token);
         }
@@ -1057,9 +1057,9 @@ void NarrowerTokenChecks() {
         Skip("narrower tokens: a less-privileged AppContainer (no profile can be made here: " + Hex32(static_cast<uint32_t>(made)) + ")");
         return;
     }
-    const HANDLE container = AppContainerToken(package, false);
-    const HANDLE container_again = AppContainerToken(package, false);
-    const HANDLE lpac = AppContainerToken(package, true);
+    HANDLE container = AppContainerToken(package, false);
+    HANDLE container_again = AppContainerToken(package, false);
+    HANDLE lpac = AppContainerToken(package, true);
     CallerIdentity container_id;
     CallerIdentity container_again_id;
     CallerIdentity lpac_id;
@@ -1071,7 +1071,7 @@ void NarrowerTokenChecks() {
     } else {
         Check(false, "narrower tokens: test setup: AppContainer tokens (" + std::to_string(GetLastError()) + ")");
     }
-    for (const HANDLE token : {container, container_again, lpac}) {
+    for (HANDLE token : {container, container_again, lpac}) {
         if (token != nullptr) {
             CloseHandle(token);
         }
@@ -1082,6 +1082,8 @@ void NarrowerTokenChecks() {
 
 // Claims, which only a domain controller issues: buffers laid out as
 // GetTokenInformation lays them out, with the pointers into themselves.
+// The Win32 claim structures hold unions; each member set is its ValueType's.
+// NOLINTBEGIN(cppcoreguidelines-pro-type-union-access)
 struct ClaimsBuffer {
     CLAIM_SECURITY_ATTRIBUTES_INFORMATION info{};
     CLAIM_SECURITY_ATTRIBUTE_V1 claims[5]{};
@@ -1117,8 +1119,11 @@ struct ClaimsBuffer {
     }
     ClaimsBuffer(const ClaimsBuffer&) = delete;
     ClaimsBuffer& operator=(const ClaimsBuffer&) = delete;
+    ClaimsBuffer(ClaimsBuffer&&) = delete;
+    ClaimsBuffer& operator=(ClaimsBuffer&&) = delete;
+    ~ClaimsBuffer() = default;
 
-    std::vector<uint8_t> Encode() const {
+    [[nodiscard]] std::vector<uint8_t> Encode() const {
         return hkdfguard::aead::EncodeClaims({reinterpret_cast<const uint8_t*>(this), sizeof(*this)});
     }
 };
@@ -1159,6 +1164,7 @@ void ClaimsChecks() {
     refused("a pointer out of the buffer", [](ClaimsBuffer& b) { b.claims[0].Values.pUint64 = outside; });
     refused("a count running past the buffer", [](ClaimsBuffer& b) { b.claims[0].ValueCount = 0xFFFFFFFF; });
 }
+// NOLINTEND(cppcoreguidelines-pro-type-union-access)
 
 void ElevatedRevealChecks() {
     using namespace hkdfguard;

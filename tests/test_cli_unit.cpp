@@ -67,17 +67,8 @@ namespace {
     public:
         OplockHolder(const std::wstring &path, DWORD level)
             : file_(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr)) {
-            overlapped_.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            input_.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
-            input_.StructureLength = sizeof(input_);
-            input_.RequestedOplockLevel = level;
-            input_.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
-            held_ = file_ != INVALID_HANDLE_VALUE &&
-                    !DeviceIoControl(file_, FSCTL_REQUEST_OPLOCK, &input_, sizeof(input_), &output_, sizeof(output_),
-                                     nullptr, &overlapped_) &&
-                    GetLastError() == ERROR_IO_PENDING;
-        }
+                                nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr)),
+              held_(Request(level)) {}
         ~OplockHolder() {
             if (file_ != INVALID_HANDLE_VALUE) {
                 CancelIoEx(file_, &overlapped_);
@@ -89,14 +80,29 @@ namespace {
         }
         OplockHolder(const OplockHolder &) = delete;
         OplockHolder &operator=(const OplockHolder &) = delete;
+        OplockHolder(OplockHolder &&) = delete;
+        OplockHolder &operator=(OplockHolder &&) = delete;
         [[nodiscard]] bool held() const { return held_; }
 
     private:
+        // Asks for the oplock; true if it was granted and is now held.
+        bool Request(DWORD level) {
+            overlapped_.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            input_.StructureVersion = REQUEST_OPLOCK_CURRENT_VERSION;
+            input_.StructureLength = sizeof(input_);
+            input_.RequestedOplockLevel = level;
+            input_.Flags = REQUEST_OPLOCK_INPUT_FLAG_REQUEST;
+            return file_ != INVALID_HANDLE_VALUE &&
+                   !DeviceIoControl(file_, FSCTL_REQUEST_OPLOCK, &input_, sizeof(input_), &output_, sizeof(output_),
+                                    nullptr, &overlapped_) &&
+                   GetLastError() == ERROR_IO_PENDING;
+        }
+
         HANDLE file_;
         OVERLAPPED overlapped_{};
         REQUEST_OPLOCK_INPUT_BUFFER input_{};
         REQUEST_OPLOCK_OUTPUT_BUFFER output_{};
-        bool held_ = false;
+        bool held_; // last: Request() uses the members above
     };
 
     std::string FirstByte(const std::wstring &path) {

@@ -25,7 +25,7 @@ namespace hkdfguard {
     template <typename Serialize>
     WrapResult WrapUnderLabel(uint8_t version, const std::string &normalized_service, std::string_view label,
                               std::span<const uint8_t> plaintext, uint64_t dek_created_at,
-                              std::span<uint8_t> ciphertext, Serialize &&serialize) {
+                              std::span<uint8_t> ciphertext, const Serialize &serialize) {
         if (version != kFormatVersion1 && version != kFormatVersion2) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "unknown payload version");
         }

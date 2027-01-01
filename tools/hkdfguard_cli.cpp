@@ -4464,8 +4464,8 @@ namespace {
         // Every check that needs nothing secret, first.
         std::unique_ptr<const KeyFileTarget> target; // none: --stdout
         if (args.keyFilePath) {
-            target.reset(new KeyFileTarget(PrepareKeyFileTarget(*args.keyFilePath, args.groupName, args.force,
-                                                                "--secret-file", args.secretFile)));
+            target = std::make_unique<const KeyFileTarget>(PrepareKeyFileTarget(
+                *args.keyFilePath, args.groupName, args.force, "--secret-file", args.secretFile));
             RequireMayPersistKeyFiles();
         }
 

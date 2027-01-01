@@ -125,6 +125,9 @@ namespace {
         }
         ServiceArg(const ServiceArg &) = delete;
         ServiceArg &operator=(const ServiceArg &) = delete;
+        ServiceArg(ServiceArg &&) = delete;
+        ServiceArg &operator=(ServiceArg &&) = delete;
+        ~ServiceArg() = default;
         [[nodiscard]] const char *get() const noexcept { return null_ ? nullptr : copy_; }
 
     private:

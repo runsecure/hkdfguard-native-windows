@@ -4,6 +4,7 @@
 #include "hkdf_errors.h"
 
 #include <windows.h> // MultiByteToWideChar
+#include <algorithm> // std::ranges::all_of
 #include <cstring>   // strnlen
 
 namespace hkdfguard {
@@ -85,13 +86,9 @@ namespace hkdfguard {
         if (name.empty() || name.size() > kMaxSecretNameLen) {
             return false;
         }
-        for (const char c : name) {
-            const bool valid = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-            if (!valid) {
-                return false;
-            }
-        }
-        return true;
+        return std::ranges::all_of(name, [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        });
     }
 
     std::string RequireSecretName(const char *secret_name) {

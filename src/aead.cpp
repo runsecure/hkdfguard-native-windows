@@ -15,7 +15,7 @@
 #include "policy.h"
 #include "reveal_core.h"   // UnwrapCore
 #include "reveal_staging.h"
-#include "secure_buffer.h" // SecureZero
+#include "secure_buffer.h" // SecureZero, ScopedSecureZero
 #include "secure_pages.h"  // kMemProtLocked
 #include "service_name.h"  // NormalizeServiceInto
 #include "wall_clock.h"    // WallClockNow
@@ -238,10 +238,7 @@ namespace hkdfguard::aead {
             std::string key_bytes(key.bytes());
             // Not secret (a path or a wrapped payload), but wiped like the
             // stored copies (remediation AEAD-7).
-            struct WipeCopy {
-                std::string &bytes;
-                ~WipeCopy() { SecureZeroMemory(bytes.data(), bytes.size()); }
-            } wipe_copy{key_bytes};
+            const ScopedSecureZero wipe_copy(key_bytes.data(), key_bytes.size());
             if (key.kind == SessionKind::KeyFile && key_bytes.find('\0') != std::string::npos) {
                 // Shortened since its length was taken: the path the caller
                 // passed is no longer one string.
