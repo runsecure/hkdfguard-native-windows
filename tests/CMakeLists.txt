@@ -603,5 +603,5 @@ set_tests_properties(roles PROPERTIES
 # policy under another mid-run. A shared lock makes ctest run them one at a
 # time, whatever -j says. harden_process, delivery and
 # delivery_unsupported touch none of it.
-set_tests_properties(roundtrip cli cli_v2 cli_decrypt cli_delivery roles v2_kek aead aead_sessions
+set_tests_properties(roundtrip cli cli_unit cli_v2 cli_decrypt cli_delivery roles v2_kek aead aead_sessions
                      PROPERTIES RESOURCE_LOCK HkdfGuardMachineState)

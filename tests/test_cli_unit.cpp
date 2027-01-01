@@ -2,8 +2,9 @@
 // file held by an oplock that is never given up (review finding W-2), a key
 // folder's lock file that others can open (W-3), and a TPM that is turned off
 // (R-13). The CLI's source is compiled into this test,
-// so what runs is its code and not a copy. Only the section that needs a
-// software KEK needs elevation; no retirement is carried out.
+// so what runs is its code and not a copy. The section that needs a
+// software KEK needs elevation, and so do the key file checks unless the
+// machine is in the developer security model already; no retirement is carried out.
 
 #include <windows.h>
 #include <ncrypt.h>
@@ -33,7 +34,7 @@ namespace {
 #include <chrono>
 #include <functional>
 
-#include "test_support.h" // IsElevated
+#include "test_support.h" // IsElevated, ScopedMachinePolicyDword
 
 namespace {
     int g_failures = 0;
@@ -139,6 +140,19 @@ namespace {
 
     void OplockChecks() {
         std::printf("1. A key file held by an oplock\n");
+        // The folder is in this account's own profile, which only the
+        // developer model trusts. The CLI asks HkdfGuard.dll for the model,
+        // and the DLL has no test seams: the registry has to say it.
+        const ScopedMachinePolicyDword developer(L"SecurityModel", 1);
+        int model = HKDFGUARD_SECURITY_MODEL_PRODUCTION;
+        int ignored = 0;
+        const bool is_developer = hkdfguard_security_model(&model, &ignored) == HKDFGUARD_OK &&
+                                  model == HKDFGUARD_SECURITY_MODEL_DEVELOPER;
+        if (!is_developer && !IsElevated()) {
+            std::printf("  skip  the key file checks: not elevated, so SecurityModel can't be set for them\n");
+            return;
+        }
+        Check(is_developer, "test setup: the developer security model");
         wchar_t temp[MAX_PATH + 1] = {};
         wchar_t full[MAX_PATH + 1] = {};
         GetTempPathW(MAX_PATH, temp);
@@ -149,9 +163,6 @@ namespace {
             return;
         }
         hkdfguard::SetTestKeyFileRootsOverride(std::vector<std::wstring>{dir});
-        // The folder is in this account's own profile, which only the
-        // developer model trusts; don't depend on the machine's setting.
-        hkdfguard::SetTestSecurityModelOverride(hkdfguard::SecurityModel::Developer);
         const std::wstring wide = dir + L"\\app.key";
         const std::string path = WideToUtf8(wide);
         const KeyFileSecurity security(GetProcessOwnerSid(), std::nullopt);
@@ -217,7 +228,6 @@ namespace {
             Check(!closed && FirstByte(wide) == "A",
                   "a lock file only its writers can open is used" + (closed ? " (" + *closed + ")" : std::string()));
         }
-        hkdfguard::SetTestSecurityModelOverride(std::nullopt);
         hkdfguard::SetTestKeyFileRootsOverride(std::nullopt);
         DeleteFileW(wide.c_str());
         DeleteFileW((dir + L"\\.hkdfguard.lock").c_str());
