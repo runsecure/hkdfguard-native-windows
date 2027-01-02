@@ -7,6 +7,7 @@
 #include "reveal_staging.h" // HKDFGUARD_REVEAL_PROBE
 #include "sp800_108.h"
 #include "tpm_status.h"    // IsNoUsableTpmStatus
+#include "ct_classify.h"    // CtAllZero
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -29,9 +30,11 @@ namespace hkdfguard {
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
         std::optional<std::string> g_test_tpm_unusable;
+        bool g_test_tpm_no_device = true;
         std::optional<int> g_test_tpm_fail_open_at;
         int g_test_tpm_opens = 0;
         std::optional<SECURITY_STATUS> g_test_tpm_finalize_status;
+        std::optional<SECURITY_STATUS> g_test_tpm_open_status;
         TestV2KekOpener g_test_kek_opener;
 #endif
 
@@ -47,14 +50,18 @@ namespace hkdfguard {
         // HKDFGUARD_ERR_PROVIDER_UNAVAILABLE.
         class V2TpmUnusable : public HkdfGuardError {
         public:
-            explicit V2TpmUnusable(const std::string &reason)
+            explicit V2TpmUnusable(const std::string &reason, bool no_device = false)
                 : HkdfGuardError(HKDFGUARD_ERR_PROVIDER_UNAVAILABLE,
                                  ("the TPM can't be used for version 2: " + reason).c_str()),
-                  reason_(reason) {}
+                  reason_(reason),
+                  no_device_(no_device) {}
             [[nodiscard]] const std::string &reason() const { return reason_; }
+            // The machine has no TPM, so certainly no TPM KEK.
+            [[nodiscard]] bool no_device() const { return no_device_; }
 
         private:
             std::string reason_;
+            bool no_device_;
         };
 
         std::string Hex32(uint32_t v) {
@@ -107,7 +114,7 @@ namespace hkdfguard {
             // that is merely busy, locked out or not ready is deliberately not
             // here: a TPM KEK may well exist behind it.
             if (IsTpm(provider_type) && (status == TBS_E_TPM_NOT_FOUND || status == NTE_DEVICE_NOT_FOUND)) {
-                throw V2TpmUnusable("no TPM device is present");
+                throw V2TpmUnusable("no TPM device is present", /*no_device=*/true);
             }
             throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR, (std::string(message) + " (" + Hex32(status) + ")").c_str());
         }
@@ -116,7 +123,7 @@ namespace hkdfguard {
             if (IsTpm(provider_type)) {
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
                 if (g_test_tpm_unusable) {
-                    throw V2TpmUnusable(*g_test_tpm_unusable);
+                    throw V2TpmUnusable(*g_test_tpm_unusable, g_test_tpm_no_device);
                 }
                 if (g_test_tpm_fail_open_at) {
                     ++g_test_tpm_opens;
@@ -126,9 +133,29 @@ namespace hkdfguard {
                     }
                 }
 #endif
-                const SECURITY_STATUS status = NCryptOpenStorageProvider(provider.put(), MS_PLATFORM_CRYPTO_PROVIDER, 0);
+                SECURITY_STATUS status = ERROR_SUCCESS;
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+                if (g_test_tpm_open_status) {
+                    status = *g_test_tpm_open_status;
+                } else
+#endif
+                {
+                    status = NCryptOpenStorageProvider(provider.put(), MS_PLATFORM_CRYPTO_PROVIDER, 0);
+                }
                 if (status != ERROR_SUCCESS) {
-                    throw V2TpmUnusable("the Platform Crypto Provider can't be opened (" + Hex32(status) + ")");
+                    // Unusable - so PreferTpm may fall back to software - only
+                    // when the status says this machine has no TPM that can
+                    // hold a KEK, the creation allow-list's rule (tpm_status.h,
+                    // KEK-8). Anything else - a TPM not ready yet, TBS
+                    // starting, low memory - fails: a software KEK made then
+                    // would sit beside a TPM KEK for good, and a wrap would
+                    // quietly use it (remediation KEK-9).
+                    const bool no_device = MeansNoTpmDevice(status);
+                    if (!no_device && !IsNoUsableTpmStatus(status)) {
+                        throw HkdfGuardError(HKDFGUARD_ERR_PROVIDER_ERROR,
+                                             ("the Platform Crypto Provider can't be opened (" + Hex32(status) + ")").c_str());
+                    }
+                    throw V2TpmUnusable("the Platform Crypto Provider can't be opened (" + Hex32(status) + ")", no_device);
                 }
                 return;
             }
@@ -180,7 +207,10 @@ namespace hkdfguard {
         // NCRYPT_LENGTH_PROPERTY as 0 for these keys. The software KEK is
         // created with a 256-bit length, which CheckSoftwareKdfImplementation
         // shows gives a 32-byte key; the PCP chooses its HMAC key's size.
-        void VerifyKey(NCRYPT_KEY_HANDLE key, NCRYPT_PROV_HANDLE provider, uint8_t provider_type) {
+        // `acl_must_be_readable`: creation's check, where an ACL this caller
+        // can't read fails (KEK_ACCESS_DENIED) instead of being skipped.
+        void VerifyKey(NCRYPT_KEY_HANDLE key, NCRYPT_PROV_HANDLE provider, uint8_t provider_type,
+                       bool acl_must_be_readable = false) {
             const std::string what = std::string("the version 2 ") + Label(provider_type) + " KEK";
             wchar_t algorithm[64] = {};
             DWORD got = 0;
@@ -228,7 +258,7 @@ namespace hkdfguard {
                 if (e.code() == HKDFGUARD_ERR_KEK_INVALID) {
                     throw KekAccessControlError((what + "'s ACL: " + e.what()).c_str());
                 }
-                if (e.code() != HKDFGUARD_ERR_KEK_ACCESS_DENIED) {
+                if (e.code() != HKDFGUARD_ERR_KEK_ACCESS_DENIED || acl_must_be_readable) {
                     throw;
                 }
             }
@@ -258,6 +288,12 @@ namespace hkdfguard {
                 SecureZeroMemory(out, kPrfLen);
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "the software KEK's key derivation failed");
             }
+            // 32 zero bytes are what a derivation that reported success but
+            // wrote nothing leaves behind; as a key they would round-trip
+            // (remediation KEK-10). A real output is zero with chance 2^-256.
+            if (ct::CtAllZero(out, kPrfLen)) {
+                throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "the software KEK's key derivation returned no output");
+            }
         }
 
         // The TPM KEK's PRF: NCryptSignHash with the PCP's HMAC key is
@@ -276,6 +312,16 @@ namespace hkdfguard {
             if (status != ERROR_SUCCESS || got != kPrfLen) {
                 SecureZeroMemory(out, kPrfLen);
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, ("the TPM's HMAC failed (" + Hex32(status) + ")").c_str());
+            }
+            // The PCP has been seen to report success and 32 bytes without
+            // writing them (above). If it ever did so with a full buffer, the
+            // wrapping key and the fingerprint would both be zeros, and wrap,
+            // unwrap and the fingerprint check would all still agree - so
+            // anyone with the key file could unwrap it (remediation KEK-10).
+            // The destinations are zeroed before the call, so that is what an
+            // unwritten result looks like.
+            if (ct::CtAllZero(out, kPrfLen)) {
+                throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "the TPM's HMAC returned no output");
             }
         }
 
@@ -302,8 +348,8 @@ namespace hkdfguard {
 
         // A version 2 TPM KEK: NCryptSignHash with the PCP's HMAC key is
         // HMAC-SHA-256 of its input, computed in the TPM. The input is at
-        // most 196 bytes (a 128-byte service name), well under the 1,024 the
-        // PCP accepts.
+        // most 271 bytes (a secret's: a 64-byte secret name in the label and a
+        // 128-byte service name), well under the 1,024 the PCP accepts.
         class TpmV2Kek : public V2Kek {
         public:
             explicit TpmV2Kek(const std::wstring &service) : V2Kek(kProviderTypeTpm, kCurrentKeyId) {
@@ -432,11 +478,13 @@ namespace hkdfguard {
             // made leaves its ACL alone, by design.
             const auto verify = [&](NCRYPT_KEY_HANDLE key, bool fresh) {
                 try {
-                    VerifyKey(key, provider.get(), provider_type);
+                    // VerifyKey checks the policy-independent ACL invariants
+                    // once, here with an unreadable ACL failing; a key this
+                    // call created must also hold every group the policy
+                    // names.
+                    VerifyKey(key, provider.get(), provider_type, /*acl_must_be_readable=*/true);
                     if (fresh) {
                         VerifyKeyAcl(key, groups);
-                    } else {
-                        VerifyExistingKeyAcl(key);
                     }
                     uint8_t fingerprint[kFingerprintLen];
                     FingerprintOn(key, provider_type, fingerprint);
@@ -801,8 +849,8 @@ namespace hkdfguard {
         const std::wstring name =
             IsTpm(provider_type) ? V2TpmKeyName(service, key_id) : V2SoftwareKeyName(service, key_id);
         ScopedNCryptKey key;
-        // A TPM that can't be used for version 2 at all (V2TpmUnusable) holds
-        // nothing to delete, as version 1's OpenKekDirect treats it.
+        // A machine with no TPM device holds nothing to delete. A TPM that is
+        // there but can't be opened may: that is thrown, never "nothing".
         try {
             OpenProvider(provider_type, provider);
             const SECURITY_STATUS status = OpenKey(provider.get(), name, key);
@@ -812,7 +860,10 @@ namespace hkdfguard {
             if (status != ERROR_SUCCESS) {
                 ThrowForNCryptFailure(status, provider_type, "NCryptOpenKey failed");
             }
-        } catch (const V2TpmUnusable &) {
+        } catch (const V2TpmUnusable &e) {
+            if (!e.no_device()) {
+                throw;
+            }
             return false;
         }
         // No NCRYPT_SILENT_FLAG: the PCP refuses it here (NTE_BAD_FLAGS), and
@@ -833,16 +884,18 @@ namespace hkdfguard {
         // Absent is definite; so are a key that fails a check of its own
         // (Invalid) and one that fails only on its ACL (AccessControlInvalid,
         // checked first: it is KEK_INVALID too, but must never be reported
-        // as corrupt - hkdf_errors.h). So is a TPM that can't be used for version
-        // 2 at all - the Platform Crypto Provider can't be opened, or there
-        // is no TPM device: it holds no KEK, as CreateV2Kek's fallback and
-        // version 1's OpenKekDirect assume, so it is Absent. Anything else -
-        // access denied, a TPM that is busy, a provider error - throws,
-        // unjudged.
+        // as corrupt - hkdf_errors.h). So is a machine with no TPM device: it
+        // holds no TPM KEK, so that is Absent. Anything else - access
+        // denied, a TPM that is busy, a Platform Crypto Provider that can't be
+        // opened though there is a TPM, a provider error - throws, unjudged:
+        // an operator told "no key" could retire or replace the wrong one.
         bool exists = false;
         try {
             exists = KekExistsOn(service, provider_type);
-        } catch (const V2TpmUnusable &) {
+        } catch (const V2TpmUnusable &e) {
+            if (!e.no_device()) {
+                throw;
+            }
             return result;
         }
         if (!exists) {
@@ -869,8 +922,13 @@ namespace hkdfguard {
     }
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
-    void SetTestV2TpmUnusable(std::optional<std::string> reason) {
+    void SetTestV2TpmUnusable(std::optional<std::string> reason, bool no_device) {
         g_test_tpm_unusable = std::move(reason);
+        g_test_tpm_no_device = no_device;
+    }
+
+    void SetTestV2TpmOpenStatus(std::optional<long> status) {
+        g_test_tpm_open_status = status;
     }
 
     void SetTestV2TpmFailOpenAt(std::optional<int> nth) {

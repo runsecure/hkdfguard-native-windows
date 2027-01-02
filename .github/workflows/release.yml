@@ -4,30 +4,28 @@
 # Signing, then publishes one versioned GitHub Release, giving consumers a
 # stable download URL rather than an ephemeral workflow artifact.
 #
-# Triggered by pushing a version tag (vX.Y.Z). Uses the repository's own
-# scripts/ rather than duplicating their logic. No third-party build tool
-# runs in a job that holds the signing credentials, and nothing is signed
-# before it has been checked. The jobs:
+# Started by hand, on a version tag (vX.Y.Z) that is already pushed; pushing
+# a tag releases nothing by itself. Uses the repository's own scripts/ rather
+# than duplicating their logic. The jobs:
 #
-#   build          build.yml, the same reusable workflow ci.yml runs: per
-#                  architecture, build, test, stage the UNSIGNED binaries.
-#                  Holds no signing access at all.
-#   tag-signature  the tag must be an annotated tag, SSH-signed by a key in
-#                  .github/release-signers as the default branch holds it,
-#                  on a commit the default branch contains.
-#   version        checks the tag against CMakeLists.txt.
-#   sign-binaries  "release" environment: signs all four binaries with
-#                  scripts/ArtifactSigning.ps1 (the same code as a local
-#                  `scripts\build-dist-signed.bat`).
-#   msi            no signing access: builds both MSIs from the signed
-#                  binaries with WiX (pinned by SHA-256) and checks them.
-#   sign-msi       "release" environment: checks each MSI again against the
-#                  signed binaries, without WiX, then signs it; zips, and
-#                  attests provenance of the signed files.
-#   publish        creates the GitHub Release from sign-msi's output.
+#   check-ref  stops a run started on anything but a version tag, before the
+#            long builds. A convenience: sign.yml makes the check that counts.
+#   build    build.yml, the same reusable workflow ci.yml runs: per
+#            architecture, build, test, stage the UNSIGNED binaries. Holds no
+#            signing access at all.
+#   sign     sign.yml, read from the default branch (@main), never from the
+#            tagged commit: checks the tag's signature, then signs the
+#            binaries, builds and checks the MSIs, and signs those. See its
+#            header for the jobs and for the Azure and GitHub settings it
+#            depends on.
+#   publish  creates the GitHub Release from sign's output.
 #
-# If the "release" environment requires a reviewer, a release asks for that
-# approval twice: once for sign-binaries and once for sign-msi.
+# This file runs as the tagged commit holds it, so whoever pushes a tag
+# controls it. It therefore holds no check that matters: the tag check and
+# every job that can sign live in sign.yml, which the tag's author can't
+# change, and Azure issues a signing token only to sign.yml at main
+# (remediation REL-3). A tag whose release.yml doesn't call sign.yml@main
+# gets nothing signed.
 #
 # Before tagging: run the suite on a machine with a TPM (see README.md,
 # "TPM tests are the developer's and maintainer's responsibility") - this
@@ -35,51 +33,30 @@
 # To cut a release, from the default branch, with an SSH signing key listed
 # in .github/release-signers:
 #   git tag -s v0.9.1 -m "v0.9.1"; git push origin v0.9.1
+#   gh workflow run release.yml --ref v0.9.1
 # (git config gpg.format ssh; git config user.signingkey <path to the .pub>).
-# An unsigned, lightweight or otherwise-signed tag fails tag-signature, and
-# nothing is signed.
+# The last step can also be Actions > Release > Run workflow, choosing the tag
+# (not a branch) under "Use workflow from".
+# An unsigned, lightweight or otherwise-signed tag fails sign.yml's
+# tag-signature, and nothing is signed.
 # Any v0.x.y tag is published as a GitHub pre-release (pre-release testing);
 # v1.0.0 and later as normal releases. The version must increase with every
 # release, or the MSI upgrade won't replace the installed one.
 #
-# Signing setup this workflow depends on (Azure and GitHub, not code):
-#   - Repository secrets AZURE_CLIENT_ID (the Entra app GitHub signs in as),
-#     AZURE_TENANT_ID and AZURE_SUBSCRIPTION_ID.
-#   - That app holds "Artifact Signing Certificate Profile Signer" on the
-#     signing account named in scripts/signing/metadata.json.
-#   - The app has a federated credential trusting this repository's
-#     "release" environment. The sign job runs in that environment, so the
-#     OIDC subject GitHub presents is
-#       repo:<owner>/hkdfguard-native-windows:environment:release
-#     (in this repository's ID-qualified form). A credential for a branch or
-#     tag does not match a job that runs in an environment.
-#
-# Repository settings that limit who can make it sign (GitHub, not code;
-# the signing identity itself is pinned in scripts/ArtifactSigning.ps1):
-#   - The "release" environment (Settings > Environments): deployment
-#     branches and tags limited to tags matching v*.*.*, and required
-#     reviewers - the maintainers - so no tag signs without a person's
-#     approval.
-#   - A tag ruleset (Settings > Rules > Rulesets, target tags, pattern
-#     v*.*.*) that restricts creation, update and deletion to the
-#     maintainers, so a write-access account can't push a release tag, or
-#     move one to other code. tag-signature also requires every release tag
-#     to be signed by a key in .github/release-signers, read from the
-#     default branch.
-#   - A branch ruleset on the default branch (pull requests and review
-#     required) and a CODEOWNERS entry for .github/, so adding a release
-#     signer, or changing this workflow, needs a maintainer's review.
-#   - No self-hosted runners for any workflow a pull request triggers
-#     (ci.yml, build.yml): a fork's code would run on a machine that
-#     outlives the job.
+# Repository settings (GitHub, not code): see sign.yml's header. In short,
+# the "release" environment limited to v*.*.* tags with required reviewers,
+# a tag ruleset, a default-branch ruleset with code-owner review, and the
+# OIDC subject customisation that binds the Azure credential to sign.yml.
+# No self-hosted runners for any workflow a pull request triggers (ci.yml,
+# build.yml): a fork's code would run on a machine that outlives the job.
 #
 # See build.yml for the ARM64 runner-label caveat.
 name: Release
 
+# Manual only. The run's ref must be the release's tag: the build, sign.yml's
+# checks, the "release" environment and the attestation all go by it.
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_dispatch:
 
 # Least privilege by default; each job asks for exactly what it needs below.
 permissions:
@@ -96,332 +73,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-ref:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require a version tag
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ ! "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Run Release on a version tag, not '${REF}': gh workflow run release.yml --ref vX.Y.Z"
+            exit 1
+          fi
+
   # Build and test both architectures natively; uploads unsigned-win-x64
   # and unsigned-win-arm64. The same workflow ci.yml runs on every push.
   build:
+    needs: check-ref
     uses: ./.github/workflows/build.yml
     permissions:
       contents: read
 
-  # The tag must be signed by a release signer (remediation BLD-4). The
-  # allowed signers come from the default branch, never from the tagged
-  # commit: a tag pushed on a commit of its own could otherwise carry its
-  # own key. So who may sign releases is whoever may change that file on
-  # the default branch - protect it (branch ruleset, CODEOWNERS). And the
-  # tagged commit must be on the default branch, so a signed tag can't
-  # release code that never went through it. Runs before anything is
-  # signed; Linux, for git and OpenSSH's ssh-keygen -Y.
-  tag-signature:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          # Full history, so the default branch can be read. The tag itself
-          # is fetched again in the next step (see there).
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify the tag's signature
-        shell: bash
-        # Untrusted values reach the script through the environment only.
-        env:
-          TAG: ${{ github.ref_name }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          FETCH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          ref="refs/tags/${TAG}"
-          fail() { echo "::error::$1"; exit 1; }
-
-          # actions/checkout writes the pushed tag as a lightweight ref
-          # (+<sha>:refs/tags/<tag>, actions/checkout#290), replacing the
-          # annotated tag object and its signature. Fetch the tag as GitHub
-          # holds it. The read-only token is passed for this one command and
-          # never stored in .git/config (persist-credentials: false).
-          auth="$(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 -w0)"
-          echo "::add-mask::${auth}"
-          git -c http.extraheader="AUTHORIZATION: basic ${auth}" \
-            fetch --force --no-tags origin "+${ref}:${ref}" ||
-            fail "Could not fetch tag '${TAG}' from origin."
-
-          [ "$(git cat-file -t "$ref")" = "tag" ] ||
-            fail "Tag '${TAG}' is a lightweight tag. Release tags must be annotated and signed: git tag -s ${TAG} -m ${TAG}"
-
-          commit="$(git rev-parse "${ref}^{commit}")"
-          [ "$commit" = "$GITHUB_SHA" ] ||
-            fail "Tag '${TAG}' points at ${commit}, not the pushed ${GITHUB_SHA}."
-
-          signers="${RUNNER_TEMP}/release-signers"
-          git show "origin/${DEFAULT_BRANCH}:.github/release-signers" > "$signers" ||
-            fail ".github/release-signers is missing from ${DEFAULT_BRANCH}."
-          grep -Eqv '^[[:space:]]*(#|$)' "$signers" ||
-            fail ".github/release-signers on ${DEFAULT_BRANCH} lists no signer; add a maintainer's SSH public key."
-
-          # git picks the verifier from the signature itself: an SSH
-          # signature is checked by ssh-keygen against the allowed signers
-          # alone; a GPG or X.509 one would need a keyring this runner
-          # doesn't have, so it fails too.
-          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" verify-tag --verbose "$ref" ||
-            fail "Tag '${TAG}' is not signed by a key in .github/release-signers on ${DEFAULT_BRANCH}."
-
-          git merge-base --is-ancestor "$commit" "origin/${DEFAULT_BRANCH}" ||
-            fail "Tag '${TAG}' is on a commit that ${DEFAULT_BRANCH} does not contain; tag a commit of ${DEFAULT_BRANCH}."
-
-          echo "Tag '${TAG}' is signed by a release signer and is on ${DEFAULT_BRANCH}."
-
-  # The tag must be a version MSI accepts and the project() VERSION in
-  # CMakeLists.txt, which the binaries' version resources carry. Checked
-  # before anything is signed; the MSI jobs take the version from here.
-  version:
-    runs-on: windows-2022
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Determine the release version
-        id: version
-        shell: powershell
-        # Untrusted values reach scripts through the environment, never by expression substitution into
-        # the script text, where a crafted tag name would become PowerShell code.
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          $tag = $env:TAG
-          if ($tag -notmatch '^v(\d{1,3})\.(\d{1,3})\.(\d{1,5})$' -or
-              [int]$Matches[1] -gt 255 -or [int]$Matches[2] -gt 255 -or [int]$Matches[3] -gt 65535) {
-            throw "Tag '$tag' is not vMAJOR.MINOR.BUILD within MSI limits (major, minor <= 255; build <= 65535)."
-          }
-          $version = $tag.Substring(1)
-          if ((Get-Content -Raw CMakeLists.txt) -notmatch 'project\(hkdfguard-native-windows\s+VERSION\s+(\d+\.\d+\.\d+)' -or $Matches[1] -ne $version) {
-            throw "Tag '$tag' does not match the project() VERSION in CMakeLists.txt; bump that version and tag the commit that carries it."
-          }
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-  # Signs the four binaries. Runs only Microsoft's signing tools: no build
-  # tool, no WiX.
-  sign-binaries:
-    needs: [build, version, tag-signature]
-    runs-on: windows-2022
-    # Signing a handful of files takes minutes; a hang should fail the run
-    # long before GitHub's 6-hour job limit.
-    timeout-minutes: 30
-    # The Entra app's federated credential trusts this environment (see the
-    # header). Restrict the environment to v* tags in the repository settings.
-    environment: release
-    permissions:
-      contents: read
-      id-token: write # Azure sign-in (OIDC)
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Download the unsigned x64 binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: unsigned-win-x64
-          path: dist/win-x64
-
-      - name: Download the unsigned ARM64 binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: unsigned-win-arm64
-          path: dist/win-arm64
-
-      # Federated (OIDC) sign-in: GitHub's short-lived token is exchanged for
-      # an Azure token for AZURE_CLIENT_ID - no stored Azure secret. Leaves
-      # the Azure CLI signed in, which the signing plugin uses.
-      - name: Sign in to Azure
-        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Get the Artifact Signing plugin
-        uses: ./.github/actions/artifact-signing-plugin
-        timeout-minutes: 10
-
-      # Same helper and metadata (scripts/signing/metadata.json) as local
-      # signing. Fails unless every file ends up validly signed AND
-      # timestamped - there is no unsigned fallback for a release.
-      - name: Sign the binaries (x64 and ARM64)
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          . .\scripts\ArtifactSigning.ps1
-          $config = Initialize-ArtifactSigning
-          Invoke-ArtifactSigning -Config $config -Files @(
-            "dist\win-x64\HkdfGuard.dll",
-            "dist\win-x64\hkdfguard.exe",
-            "dist\win-arm64\HkdfGuard.dll",
-            "dist\win-arm64\hkdfguard.exe")
-
-      - name: Upload the signed binaries
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: signed-binaries
-          path: |
-            dist/win-x64/
-            dist/win-arm64/
-          if-no-files-found: error
-          retention-days: 3
-
-  # Builds both MSIs from the signed binaries and checks them
-  # (scripts/Build-Msi.ps1). WiX, a third-party tool fetched from nuget.org
-  # (pinned by SHA-256), runs here, in a job with no signing access and no
-  # OIDC token. The MSIs it uploads are unsigned.
-  msi:
-    needs: [sign-binaries, version]
-    runs-on: windows-2022
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Download the signed binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: signed-binaries
-          path: dist
-
-      - name: Build and check the MSI installers
-        shell: powershell
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          foreach ($arch in "x64", "ARM64") {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Msi.ps1 `
-              -Arch $arch -Version $env:VERSION -SkipBuild -RequireSignedBinaries
-            if ($LASTEXITCODE -ne 0) { throw "Build-Msi.ps1 -Arch $arch failed (exit $LASTEXITCODE)" }
-          }
-
-      - name: Upload the unsigned MSIs
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: unsigned-msi
-          path: dist/*.msi
-          if-no-files-found: error
-          retention-days: 3
-
-  # Checks each MSI again, here, against the signed binaries (the same
-  # gate, including a byte-for-byte comparison of the files it installs),
-  # and only then signs it. Runs no third-party build tool: Build-Msi.ps1
-  # -SignExisting skips the build and WiX. Then packages the release
-  # assets and attests their provenance.
-  sign-msi:
-    needs: [msi, version, tag-signature]
-    runs-on: windows-2022
-    timeout-minutes: 30
-    environment: release
+  # Everything that checks the tag or can sign, at the default branch. The
+  # ref is fixed: the tag's author can edit this line, but a call to any
+  # other workflow or ref gets no signing token from Azure (see the header).
+  sign:
+    needs: build
+    uses: runsecure/hkdfguard-native-windows/.github/workflows/sign.yml@main
+    secrets: inherit
     permissions:
       contents: read
       id-token: write     # Azure sign-in (OIDC) and build provenance attestation
       attestations: write # build provenance attestation (storage)
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Download the signed binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: signed-binaries
-          path: dist
-
-      - name: Download the unsigned MSIs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: unsigned-msi
-          path: dist
-
-      - name: Sign in to Azure
-        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Get the Artifact Signing plugin
-        uses: ./.github/actions/artifact-signing-plugin
-        timeout-minutes: 10
-
-      - name: Check and sign the MSI installers
-        shell: powershell
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          foreach ($arch in "x64", "ARM64") {
-            & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Msi.ps1 `
-              -Arch $arch -Version $env:VERSION -SignExisting -Sign
-            if ($LASTEXITCODE -ne 0) { throw "Build-Msi.ps1 -Arch $arch -SignExisting failed (exit $LASTEXITCODE)" }
-          }
-
-      - name: Package the release assets
-        shell: powershell
-        env:
-          TAG: ${{ github.ref_name }}
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tag = $env:TAG
-          $version = $env:VERSION
-          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          foreach ($dist in "win-x64", "win-arm64") {
-            Compress-Archive -Path "dist\$dist\*" -DestinationPath "release-assets\hkdfguard-native-windows-$tag-$dist.zip" -Force
-            Copy-Item "dist\hkdfguard-native-windows-$version-$dist.msi" release-assets\
-          }
-          foreach ($file in Get-ChildItem release-assets -File) {
-            (Get-FileHash -Algorithm SHA256 $file.FullName).Hash.ToLower() |
-              Out-File -Encoding ascii "$($file.FullName).sha256"
-          }
-          Get-ChildItem release-assets -File | ForEach-Object { Write-Host "  $($_.Name)" }
-
-      # Signed, verifiable statement that these exact files (by SHA-256) were
-      # built by this workflow, from this commit, in this repository - made
-      # after signing, so it covers the files that ship. The .sha256
-      # sidecars alone prove nothing about origin. Verify a download with:
-      #   gh attestation verify <file> --repo <owner>/<repo>
-      # Attestations need a public repository, or GitHub Enterprise Cloud
-      # for a private one.
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
-        with:
-          subject-path: |
-            release-assets/*.zip
-            release-assets/*.msi
-            dist/win-x64/HkdfGuard.dll
-            dist/win-x64/hkdfguard.exe
-            dist/win-arm64/HkdfGuard.dll
-            dist/win-arm64/hkdfguard.exe
-
-      - name: Upload the signed release assets
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-assets
-          path: release-assets/
-          if-no-files-found: error
 
   publish:
-    needs: sign-msi
+    needs: sign
     runs-on: windows-2022 # only needs the `gh` CLI (preinstalled), not the build toolchain
     permissions:
       contents: write # required for the "Create GitHub Release" step below
@@ -450,5 +138,5 @@ jobs:
             $extra += "--prerelease"
             Write-Host "Publishing as a pre-release (0.x version)"
           }
-          gh release create $env:TAG $files --title $env:TAG --generate-notes @extra --repo $env:REPOSITORY
+          gh release create $env:TAG $files --verify-tag --title $env:TAG --generate-notes @extra --repo $env:REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit $LASTEXITCODE)" }

@@ -31,7 +31,8 @@
     Server Core tags to test: ltsc2022, ltsc2025, or both (default).
 
 .PARAMETER Version
-    MSI version to build and install. Default: 0.9.1.
+    MSI version to build and install. Default: the project() VERSION in
+    CMakeLists.txt, which Build-Msi.ps1 requires the staged binaries to carry.
 
 .PARAMETER SkipBuild
     Reuse build-release-x64\ and the MSI already in dist\ instead of
@@ -44,7 +45,7 @@ param(
     [ValidateSet("ltsc2022", "ltsc2025")]
     [string[]]$Image = @("ltsc2022", "ltsc2025"),
     [ValidatePattern('^\d{1,3}\.\d{1,3}\.\d{1,5}$')]
-    [string]$Version = "0.9.1",
+    [string]$Version,
     [switch]$SkipBuild,
     [int]$MemoryGB = 2
 )
@@ -79,6 +80,12 @@ if ("$serverOs".Trim() -ne "windows") {
 Write-Ok "Docker engine is running Windows containers"
 
 # ---- 1. Build ------------------------------------------------------------------
+if (-not $Version) {
+    if ((Get-Content -Raw (Join-Path $RepoRoot "CMakeLists.txt")) -notmatch 'project\(hkdfguard-native-windows\s+VERSION\s+(\d+\.\d+\.\d+)') {
+        throw "Could not read the project() VERSION from CMakeLists.txt; give -Version."
+    }
+    $Version = $Matches[1]
+}
 $msiPath = Join-Path $RepoRoot "dist\hkdfguard-native-windows-$Version-win-x64.msi"
 $testExes = @("test_roundtrip", "test_aead", "test_aead_sessions", "aead_unload_probe") |
     ForEach-Object { Join-Path $RepoRoot "build-release-x64\tests\$_.exe" }

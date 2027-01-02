@@ -38,6 +38,13 @@ namespace hkdfguard {
     // every refresh.
     void ReadWrappedKeyFile(const std::wstring &path, uint8_t *out, FILE_ID_INFO *file_id = nullptr);
 
+    // The same for a wrapped secret's file (hkdfguard_open_secret_file):
+    // every check on the path, its folders and the file, then exactly
+    // kSecretTotalLen (366) bytes, validated as a secret's payload. A
+    // secret has no fixed form to recognize, so nothing here is
+    // HKDFGUARD_ERR_FILE_PLAINTEXT_KEY: a file too short is only that.
+    void ReadWrappedSecretFile(const char *path, uint8_t *out);
+
     // Whether `path` (UTF-8, already checked by CheckKeyFilePath) depends on
     // the working directory: anything but "X:\..." and "\\..." (either
     // separator). Reads nothing.

@@ -261,7 +261,11 @@ namespace hkdfguard {
             if (entry.th32OwnerProcessID != pid) {
                 continue;
             }
-            HANDLE thread = OpenThread(WRITE_DAC, FALSE, entry.th32ThreadID);
+            // Opened by ID from the snapshot, so the ID may by now name a
+            // thread of another process (the snapshot's thread exited and
+            // the ID was reused). The handle pins the thread it opened, so
+            // its process is checked on the handle before anything is set.
+            HANDLE thread = OpenThread(WRITE_DAC | THREAD_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ThreadID);
             if (thread == nullptr) {
                 DWORD error = GetLastError();
                 // A thread that exited since the snapshot is fine. Access
@@ -275,6 +279,10 @@ namespace hkdfguard {
                 } else if (error != ERROR_INVALID_PARAMETER) {
                     failed = true;
                 }
+                continue;
+            }
+            if (GetProcessIdOfThread(thread) != pid) {
+                CloseHandle(thread); // not ours any more: ours exited, which is fine
                 continue;
             }
             if (SetSecurityInfo(thread, SE_KERNEL_OBJECT,

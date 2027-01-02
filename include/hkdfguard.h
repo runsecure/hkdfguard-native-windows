@@ -86,6 +86,21 @@ extern "C" {
  * fail with HKDFGUARD_ERR_PAYLOAD_MALFORMED and must be wrapped again. */
 #define HKDFGUARD_WRAPPED_MAX_LEN 140
 
+/* Longest secret hkdfguard_wrap_secret takes, in bytes, and the capacity
+ * hkdfguard_unwrap_secret requires of its `out` buffer. */
+#define HKDFGUARD_SECRET_MAX_LEN 256
+
+/* Longest secret name, in bytes (excluding the NUL). */
+#define HKDFGUARD_SECRET_NAME_MAX_LEN 64
+
+/* Largest wrapped payload hkdfguard_wrap_secret can produce - the same name
+ * as on Linux and macOS, with this platform's own value. Every secret is
+ * padded to HKDFGUARD_SECRET_MAX_LEN before encryption, so a payload's size
+ * never depends on the secret's length; on Windows every one is exactly this
+ * size: a wrapped DEK's fields, with a 258-byte ciphertext (the secret's
+ * 2-byte length and 256 bytes) in place of the 32-byte one. */
+#define HKDFGUARD_SECRET_WRAPPED_MAX_LEN 366
+
 // Status codes. HKDFGUARD_OK is 0 (following the common C convention that
 // "0 means success"); every failure is a distinct *negative* number, so a
 // caller can cheaply test "did this fail?" with `if (rc < 0)` without having
@@ -184,7 +199,9 @@ extern "C" {
 /* ---- Envelope delivery (-128..-143), common to all platforms ----
  * Reason codes of the `hkdfguard` command-line tool's signed, ML-KEM-
  * encrypted DEK delivery (`wrap --dek-envelope-*`, `delivery-key`,
- * `seal-dek`; docs/specs/dek-delivery-v1.md). NO FUNCTION IN THIS HEADER
+ * `seal-dek`; docs/specs/dek-delivery-v1.md) and of its delivery of sealed
+ * secrets (`protect --secret-envelope-*`;
+ * docs/specs/secret-delivery-v1.md). NO FUNCTION IN THIS HEADER
  * RETURNS ANY OF THEM: envelope delivery is a feature of the tool, not of
  * the C ABI. They are defined here so that the tool's messages and the
  * audit records (the `reason` of event 2012) use one name and one number
@@ -196,11 +213,12 @@ extern "C" {
 #define HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY (-132) /* CLI reason code: no function returns it. Sealed to a key that is not this service's current or previous one */
 #define HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED (-133)   /* CLI reason code: no function returns it. The signer is not pinned for this service */
 #define HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID (-134)  /* CLI reason code: no function returns it. The signature does not verify */
-#define HKDFGUARD_ERR_ENVELOPE_EXPIRED (-135)            /* CLI reason code: no function returns it. Expired, not yet valid, or a lifetime longer than the policy allows */
+#define HKDFGUARD_ERR_ENVELOPE_EXPIRED (-135)            /* CLI reason code: no function returns it. Past the sender's expiry, not yet valid, or older than the policy allows */
 #define HKDFGUARD_ERR_ENVELOPE_REPLAYED (-136)           /* CLI reason code: no function returns it. Already accepted, or older than one already accepted */
-#define HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED (-137)        /* CLI reason code: no function returns it. The DEK failed AES-GCM authentication after decapsulation */
-#define HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED (-138)    /* CLI reason code: no function returns it. A plaintext DEK was refused by the RequireSignedDelivery policy */
-/* -139..-143 reserved. */
+#define HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED (-137)        /* CLI reason code: no function returns it. The DEK or secret failed AES-GCM authentication after decapsulation */
+#define HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED (-138)    /* CLI reason code: no function returns it. A plaintext DEK or secret was refused by the RequireSignedDelivery or DeliveryRequireSignedSecrets policy */
+#define HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET (-139)       /* CLI reason code: no function returns it. Sealed under another secret name */
+/* -140..-143 reserved. */
 
 /*
  * Reports whether a persistent KEK already exists for `service`, without
@@ -467,6 +485,86 @@ HKDFGUARD_API int hkdfguard_unwrap_dek(
     uint8_t* out, int* out_len);
 
 /*
+ * Wraps a secret - a password, such as a certificate's or a vault's - of
+ * 1..=256 bytes under the persistent KEK identified by `service`, bound to
+ * the secret name `secret_name`.
+ *
+ * The wrapping key is derived under a label of the secret's own,
+ * "hkdfguard-secret-v1/" followed by `secret_name`, instead of the DEK
+ * functions' "hkdfguard-wrap-v1". So the payload opens only through
+ * hkdfguard_unwrap_secret with the same `service` and the same
+ * `secret_name`: never through hkdfguard_unwrap_dek, and never as a secret
+ * of another name. The name is not stored in the payload; supply it again to
+ * unwrap.
+ *
+ * service      - see hkdfguard_wrap_dek.
+ * secret_name  - NUL-terminated, 1..=HKDFGUARD_SECRET_NAME_MAX_LEN bytes of
+ *                lowercase ASCII letters, digits, '.', '_' and '-' - e.g.
+ *                "vault.password", "ssl.certificate". Not normalized:
+ *                anything else, uppercase included, returns
+ *                HKDFGUARD_ERR_INVALID_ARGUMENT.
+ * secret       - pointer to `secret_len` bytes to wrap. Binary-safe; a
+ *                password needs no NUL terminator. Zero it yourself once you
+ *                are done with it: this function doesn't change it.
+ * secret_len   - 1..=HKDFGUARD_SECRET_MAX_LEN; anything else returns
+ *                HKDFGUARD_ERR_INVALID_ARGUMENT.
+ * out, out_len - as for hkdfguard_wrap_dek, with
+ *                HKDFGUARD_SECRET_WRAPPED_MAX_LEN as the capacity that
+ *                always fits (and the one a too-small capacity is answered
+ *                with, without reaching a provider).
+ *
+ * The payload records when it was wrapped, as a wrapped DEK does, but no age
+ * limit is ever applied to a secret. Writes event 1002, with the secret's
+ * name, on success.
+ *
+ * Returns HKDFGUARD_OK on success, or a negative HKDFGUARD_ERR_* code -
+ * those of hkdfguard_wrap_dek.
+ */
+HKDFGUARD_API int hkdfguard_wrap_secret(
+    const char* service,
+    const char* secret_name,
+    const uint8_t* secret, int secret_len,
+    uint8_t* out, int* out_len);
+
+/*
+ * Unwraps a payload produced by hkdfguard_wrap_secret for the same `service`
+ * and `secret_name`, recovering the secret.
+ *
+ * Errors are those of hkdfguard_unwrap_dek, HKDFGUARD_ERR_PAYLOAD_EXPIRED
+ * excepted: the policy's age limits are for DEKs. A `secret_name` (or
+ * `service`) other than the one used to wrap returns
+ * HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED, indistinguishable from tampering; a
+ * payload from hkdfguard_wrap_dek returns HKDFGUARD_ERR_PAYLOAD_MALFORMED.
+ *
+ * service, secret_name - as for hkdfguard_wrap_secret.
+ * wrapped     - pointer to the wrapped payload bytes. Read once, into the
+ *               library's own copy, before it is parsed.
+ * wrapped_len - length of `wrapped` in bytes. Anything but
+ *               HKDFGUARD_SECRET_WRAPPED_MAX_LEN returns
+ *               HKDFGUARD_ERR_PAYLOAD_MALFORMED before any of it is parsed.
+ * out         - buffer to receive the secret. NOT NUL-terminated: use
+ *               *out_len. May be the same buffer as `wrapped`.
+ * out_len     - in: capacity of `out`, which must be at least
+ *               HKDFGUARD_SECRET_MAX_LEN (256) - the secret's length isn't
+ *               known until it is decrypted. A smaller capacity returns
+ *               HKDFGUARD_ERR_BUFFER_TOO_SMALL with *out_len set to
+ *               HKDFGUARD_SECRET_MAX_LEN, before any provider is reached.
+ *               out: on HKDFGUARD_OK, the secret's length. Left unchanged on
+ *               every other failure.
+ *
+ * On ANY non-OK return, every byte of the caller's originally-declared `out`
+ * capacity is zeroed, exactly as for hkdfguard_unwrap_dek. Zero the secret
+ * yourself once you are done with it.
+ *
+ * Returns HKDFGUARD_OK on success, or a negative HKDFGUARD_ERR_* code.
+ */
+HKDFGUARD_API int hkdfguard_unwrap_secret(
+    const char* service,
+    const char* secret_name,
+    const uint8_t* wrapped, int wrapped_len,
+    uint8_t* out, int* out_len);
+
+/*
  * Generates a fresh random 32-byte DEK and wraps it, in one call; the
  * plaintext DEK never leaves the library. `service`, `out` and `out_len`
  * behave exactly as on hkdfguard_wrap_dek, including the required capacity
@@ -589,9 +687,13 @@ HKDFGUARD_API int hkdfguard_key_file_principal_trusted(
  *           The file, and every folder above it up to the drive root,
  *           must be owned by SYSTEM, BUILTIN\Administrators,
  *           TrustedInstaller or - by security model, see
- *           hkdfguard_security_model - a deployer group or a direct member
- *           of one (production, the default) or the account this process
- *           runs as (developer), and
+ *           hkdfguard_security_model - a direct member of a deployer group
+ *           (production, the default) or the account this process runs as
+ *           (developer). A group is never accepted as an owner: Windows
+ *           grants a group's rights to the members of every group nested in
+ *           it. Under production a deployer group may hold one right, to
+ *           create files and folders in a folder below the drive root. And
+ *           the file and its folders
  *           must grant no other account the right to change it: on the
  *           file, write, append, write attributes or extended attributes,
  *           delete, change permissions or take ownership; on a folder,
@@ -680,6 +782,27 @@ HKDFGUARD_API int hkdfguard_open_file(
     uint8_t* out, int* out_len);
 
 /*
+ * hkdfguard_open_file, for a file holding a payload from
+ * hkdfguard_wrap_secret - as `hkdfguard protect --key-file-path` writes.
+ * Reading it never unwraps it: pass the bytes to hkdfguard_unwrap_secret.
+ *
+ * The same path, ownership, permission, folder and KeyRootPaths checks as
+ * hkdfguard_open_file, and the same status codes, with these differences:
+ *   - sizes: HKDFGUARD_SECRET_WRAPPED_MAX_LEN is the capacity that always
+ *     fits, and the one a too-small capacity is answered with; the file must
+ *     be exactly that size;
+ *   - no HKDFGUARD_ERR_FILE_PLAINTEXT_KEY: a secret has no fixed form to
+ *     recognize. A secret saved unwrapped is shorter than any secret
+ *     payload, so it is HKDFGUARD_ERR_FILE_TOO_SHORT; if that is what the
+ *     file holds, treat the secret as exposed;
+ *   - a wrapped DEK's file is HKDFGUARD_ERR_FILE_TOO_SHORT here, and a
+ *     secret's file is HKDFGUARD_ERR_FILE_TOO_LONG for hkdfguard_open_file.
+ */
+HKDFGUARD_API int hkdfguard_open_secret_file(
+    const char* path,
+    uint8_t* out, int* out_len);
+
+/*
  * Hardens the calling process against disclosure of its memory - where DEKs
  * and wrapping keys live while a call is in progress. The Windows
  * counterpart of the Linux build's function of the same name (which turns
@@ -704,10 +827,13 @@ HKDFGUARD_API int hkdfguard_open_file(
  * administrators:
  *   - Administrators holding SeDebugPrivilege, SYSTEM, and kernel code
  *     bypass a DACL entirely.
- *   - Threads created after the call keep the default thread DACL; their
- *     registers stay readable, and their execution redirectable, by the
- *     same user (the process's memory does not). Call again after starting
- *     threads to cover them, or pass
+ *   - Threads created after the call keep the default thread DACL, so
+ *     the same user can read their registers and redirect their execution.
+ *     Redirecting a thread is running code in this process, so through
+ *     such a thread the process's memory, keys included, is exposed too:
+ *     the process DACL does not hold against it. The threads that refresh
+ *     this library's encrypt/decrypt sessions start later too. Call again
+ *     after starting threads to cover those running then, or pass
  *     HKDFGUARD_HARDEN_REQUIRE_PROTECTED_SIGNATURE (below), which covers
  *     them for good.
  *   - Handles to the process or its threads opened *before* the call keep
@@ -742,7 +868,8 @@ HKDFGUARD_API int hkdfguard_harden_process(void);
  *     process.
  *       macOS: that depends on the host executable's code signature, which
  *         the library can only check.
- *       Linux: PR_SET_DUMPABLE already guarantees it; no further check.
+ *       Linux: PR_SET_DUMPABLE already guarantees it; the flag also fails
+ *         if a debugger is already attached.
  *       Windows: the three steps above leave threads created after the
  *         call open (see "Limits"), so this flag adds two more, applied
  *         first:
@@ -924,8 +1051,8 @@ HKDFGUARD_API int hkdfguard_harden_process_with_flags(unsigned int flags);
  * the session; HKDFGUARD_ERR_KEY_ROTATION_REQUIRED past
  * PayloadEncryptMaxAgeSeconds, while decryption still works); the key's
  * encryption budget (HKDFGUARD_ERR_ENCRYPTION_LIMIT_REACHED). The budget is 2^31
- * encryptions per key and algorithm per process, kept across idle
- * evictions; rotate the DEK to reset it. An RNG or cipher failure is
+ * encryptions per key and algorithm per process, and ending the key's
+ * sessions doesn't reset it. Rotate the DEK to start a new one. An RNG or cipher failure is
  * HKDFGUARD_ERR_CRYPTO_ERROR.
  */
 HKDFGUARD_API int hkdfguard_encrypt(

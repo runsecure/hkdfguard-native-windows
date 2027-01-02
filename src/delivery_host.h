@@ -4,7 +4,8 @@
 // sections 5 and 7; docs/specs/dek-delivery-v1-windows.md): the delivery
 // key lifecycle, the plaintext refusal, and `wrap` from an envelope - the
 // fixed order of checks that verifies everything public before any secret
-// is touched.
+// is touched. `protect` from a sealed secret (docs/specs/secret-delivery-v1.md
+// section 7) is the same code.
 //
 // Compiled into hkdfguard.exe (and the tests), never into HkdfGuard.dll:
 // no C function delivers an envelope or consults the delivery policy
@@ -16,7 +17,7 @@
 #include "delivery_policy.h" // Fingerprint
 #include "delivery_store.h"  // FileLock
 #include "event_log.h"       // EnvelopeAuditFields
-#include "wire_format.h"     // kTotalLen
+#include "wire_format.h"     // kTotalLen, kSecretTotalLen
 
 #include <array>
 #include <cstdint>
@@ -73,17 +74,27 @@ namespace hkdfguard::delivery {
     // HKDFGUARD_ERR_POLICY_INVALID.
     bool PlaintextDeliveryAllowed(const std::string &service);
 
-    // A DEK wrapped from an envelope whose key file is not yet written. It
-    // holds the service's delivery lock. Commit() records the envelope (step
-    // 11) and writes event 1015; destroying it uncommitted records nothing
-    // and releases the lock, so the envelope may be delivered again.
+    // The same for `protect` and the secret `secret_name`:
+    // DeliveryRequireSignedSecrets.
+    bool PlaintextSecretAllowed(const std::string &service, const std::string &secret_name);
+
+    // A DEK or a secret wrapped from a delivery whose output is not yet
+    // written. It holds the service's delivery lock. Commit() records the
+    // envelope (step 11) and writes event 1015, or 1017 for a sealed secret;
+    // destroying it uncommitted records nothing in the replay state and
+    // releases the lock, so the envelope may be delivered again - and writes
+    // event 2015, so that a delivery decrypted but never recorded still
+    // leaves an audit record (remediation DEL-7). Only a destructor that
+    // runs writes it: a process that is killed leaves none.
     class PendingDelivery {
     public:
         PendingDelivery(const PendingDelivery &) = delete;
         PendingDelivery &operator=(const PendingDelivery &) = delete;
         PendingDelivery(PendingDelivery &&) = default;
-        PendingDelivery &operator=(PendingDelivery &&) = default;
-        ~PendingDelivery() = default;
+        // Not assignable: assigning over an uncommitted delivery would drop
+        // it without its 2015.
+        PendingDelivery &operator=(PendingDelivery &&) = delete;
+        ~PendingDelivery();
 
         [[nodiscard]] std::span<const uint8_t, kEnvelopeIdLen> envelope_id() const {
             return std::span<const uint8_t, kEnvelopeIdLen>(record_.envelope_id, kEnvelopeIdLen);
@@ -92,24 +103,24 @@ namespace hkdfguard::delivery {
             return std::span<const uint8_t, kFingerprintLen>(record_.signer, kFingerprintLen);
         }
 
-        // Records the envelope in the service's replay state, writes event
-        // 1015 and releases the lock. Throws HKDFGUARD_ERR_PROVIDER_ERROR
+        // Records the envelope in its replay state, writes event 1015 or
+        // 1017 and releases the lock. Throws HKDFGUARD_ERR_PROVIDER_ERROR
         // (audited) if it can't be recorded. Once only.
         void Commit();
 
     private:
-        friend PendingDelivery WrapFromEnvelope(const std::string &, std::span<const uint8_t>,
-                                                std::span<uint8_t, hkdfguard::kTotalLen>);
+        friend struct DeliveryAccess; // delivery_host.cpp: builds one
         PendingDelivery() = default;
 
         FileLock lock_;
         std::string service_;
+        std::string secret_name_; // empty for a DEK
         std::unique_ptr<StateDir> state_dir_;
         ReplayState next_state_;
         EnvelopeAuditFields record_;
         uint8_t provider_type_ = 0;
         uint8_t kek_fingerprint_[32] = {};
-        std::array<uint8_t, hkdfguard::kTotalLen> payload_{};
+        std::vector<uint8_t> payload_;
         bool committed_ = false;
     };
 
@@ -121,11 +132,21 @@ namespace hkdfguard::delivery {
     PendingDelivery WrapFromEnvelope(const std::string &service, std::span<const uint8_t> envelope,
                                      std::span<uint8_t, hkdfguard::kTotalLen> payload_out);
 
+    // The same for `sealed` (docs/specs/secret-delivery-v1.md section 7.1),
+    // which the CLI read for `service` and the valid name `secret_name`: the
+    // secret's payload into `payload_out`, the secret itself never. Its
+    // replay state is its own; its lock is the service's.
+    PendingDelivery WrapFromSealedSecret(const std::string &service, const std::string &secret_name,
+                                         std::span<const uint8_t> sealed,
+                                         std::span<uint8_t, hkdfguard::kSecretTotalLen> payload_out);
+
     // ---- Exposed for the tests ------------------------------------------
 
     // Seals a 64-byte seed under the service's version 2 KEK, under the
-    // delivery-key label (sp800_108.h): the 172-byte wrapped seed.
-    void SealSeed(const std::string &service, std::span<const uint8_t, kKemSeedLen> seed,
+    // delivery-key label (sp800_108.h): the 172-byte wrapped seed. The
+    // sealing key and CNG's key object are placed in `staging` and wiped
+    // before this returns.
+    void SealSeed(const std::string &service, std::span<const uint8_t, kKemSeedLen> seed, Staging &staging,
                   std::span<uint8_t, kWrappedSeedLen> out);
 
     // Reverses SealSeed, as UnwrapCore reverses a wrap: the KEK the routing

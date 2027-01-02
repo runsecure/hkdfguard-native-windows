@@ -36,7 +36,16 @@ namespace hkdfguard {
     // under this label instead of kWrapLabel, so no wrapping key of one can
     // ever be the other's.
     constexpr std::string_view kDeliveryKeyLabel = "hkdfguard-delivery-key-v1";
+    // A wrapped secret (hkdfguard_wrap_secret): this, then the secret's name,
+    // in place of kWrapLabel. '/' can be in no name and in no other label, so
+    // no DEK's or seed's wrapping key, and no other secret's, is ever this
+    // one's.
+    constexpr std::string_view kSecretLabelPrefix = "hkdfguard-secret-v1/";
     constexpr uint32_t kKdfOutputBits = 256; // [L]_32: every output is 32 bytes
+
+    // The label of the secret named `secret_name` (already valid:
+    // service_name.h's IsValidSecretName).
+    std::string SecretWrapLabel(std::string_view secret_name);
 
     // One SP 800-108 counter-mode block for `label` and `context`.
     std::vector<uint8_t> Sp800108Block(uint32_t counter, std::string_view label, const uint8_t *context, size_t context_len);

@@ -40,6 +40,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "KeyRootPaths.ps1") # Set-TestKeyRootPaths, Restore-TestKeyRootPaths
+. (Join-Path $PSScriptRoot "CliProcess.ps1") # Start-ProcessWithRawStdIn
 $failures = 0
 function Check([bool]$Condition, [string]$What) {
     if ($Condition) { Write-Host "[PASS] $What" } else { Write-Host "[FAIL] $What"; $script:failures++ }
@@ -56,7 +57,7 @@ function Format-CliArg([string]$arg) {
 # Runs the CLI with stdin redirected (and closed after $StdInBytes), and
 # returns its exit code, stdout as bytes and as UTF-8 text, and stderr.
 # Bytes go straight to the pipe, around Windows PowerShell's habit of writing
-# a byte-order mark first (see test_cli.ps1's Invoke-Cli).
+# a byte-order mark first (see CliProcess.ps1).
 function Invoke-Cli {
     param([string[]]$CliArgs, [byte[]]$StdInBytes = @())
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -67,22 +68,7 @@ function Invoke-Cli {
     $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
     $psi.RedirectStandardInput = $true
     $psi.UseShellExecute = $false
-    $savedInputEncoding = $null
-    try {
-        $savedInputEncoding = [Console]::InputEncoding
-        if ($savedInputEncoding.GetPreamble().Length -gt 0) {
-            [Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)
-        } else {
-            $savedInputEncoding = $null
-        }
-    } catch {
-        $savedInputEncoding = $null
-    }
-    try {
-        $proc = [System.Diagnostics.Process]::Start($psi)
-    } finally {
-        if ($null -ne $savedInputEncoding) { try { [Console]::InputEncoding = $savedInputEncoding } catch { } }
-    }
+    $proc = Start-ProcessWithRawStdIn $psi
     $errTask = $proc.StandardError.ReadToEndAsync()
     $stdinStream = $proc.StandardInput.BaseStream
     try {

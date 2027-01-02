@@ -82,7 +82,7 @@ function Get-ArtifactSigningSignTool {
 
 # The signtool plugin, from Microsoft's NuGet package - the same one the
 # release workflow uses (keep the two pins in step with
-# .github/workflows/release.yml). Not the winget client tools: that
+# .github/actions/artifact-signing-plugin/action.yml). Not the winget client tools: that
 # installer ships the plugin unsigned, so nothing could tell it from a
 # replacement planted in the user-writable folder it lives in. The plugin
 # runs inside signtool with the signer's Azure sign-in and chooses the digest

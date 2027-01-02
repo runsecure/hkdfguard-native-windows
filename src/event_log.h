@@ -27,6 +27,10 @@ namespace hkdfguard {
         EncryptWrapped, // hkdfguard_encrypt_wrapped (ADR-0005)
         DecryptWrapped, // hkdfguard_decrypt_wrapped
         Rewrap,         // hkdfguard_rewrap_dek, and hkdfguard.exe rewrap
+        WrapSecret,     // hkdfguard_wrap_secret
+        UnwrapSecret,   // hkdfguard_unwrap_secret
+        OpenFile,       // hkdfguard_open_file
+        OpenSecretFile, // hkdfguard_open_secret_file
         SessionRefresh, // an encrypt/decrypt session's refresher (session_refresh)
         // Envelope delivery (docs/specs/dek-delivery-v1.md section 11), all
         // hkdfguard.exe's: the library's C functions never deliver.
@@ -35,6 +39,9 @@ namespace hkdfguard {
         DeliveryKeyRotate,    // delivery-key rotate
         DeliveryKeyRetire,    // delivery-key retire
         WrapPlaintextRefused, // a plaintext DEK refused by RequireSignedDelivery
+        // The same for secrets (docs/specs/secret-delivery-v1.md section 11).
+        ProtectEnvelope,         // protect from a sealed secret
+        ProtectPlaintextRefused, // a plaintext secret refused by DeliveryRequireSignedSecrets
     };
 
     // A KEK was newly created (not merely found already present).
@@ -68,6 +75,19 @@ namespace hkdfguard {
         const uint8_t *payload,
         size_t payloadLen) noexcept;
 
+    // The same for a secret (op WrapSecret or UnwrapSecret): the DEK
+    // events' IDs and fields, plus the secret's name, which is public. Never
+    // the secret, nor its length.
+    void LogSecretOperation(
+        AuditOp op,
+        const std::string &service,
+        const std::string &secretName,
+        uint8_t providerType,
+        uint8_t payloadVersion,
+        const uint8_t *kekFingerprint,
+        const uint8_t *payload,
+        size_t payloadLen) noexcept;
+
     // An ABI call failed with `code`. Only security- or operations-relevant
     // codes produce an event; caller mistakes (bad arguments, buffer too
     // small, malformed service name) and "not provisioned yet" do not.
@@ -83,12 +103,25 @@ namespace hkdfguard {
     // administrator can find the file; none of its contents are logged.
     void LogPlaintextKeyFile(const std::wstring &path) noexcept;
 
-    // hkdfguard_open_file refused `path` as outside every key file root
+    // `op` - OpenFile (hkdfguard_open_file) or OpenSecretFile
+    // (hkdfguard_open_secret_file) - refused `path` as outside every key file root
     // (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS): 2003, warning, naming the path
     // and the roots in force (`roots`, as KeyFileOutsideRoots gives them),
     // so an administrator can tell a misplaced file from a misconfigured
     // KeyRootPaths. The file was not opened.
-    void LogKeyFileOutsideRoots(const std::wstring &path, const std::wstring &roots) noexcept;
+    void LogKeyFileOutsideRoots(AuditOp op, const std::wstring &path, const std::wstring &roots) noexcept;
+
+    // `op` - OpenFile or OpenSecretFile - refused `path` for a reason that
+    // points at tampering rather than a setup mistake: 2003, warning, for
+    // HKDFGUARD_ERR_FILE_UNTRUSTED (someone the security model doesn't trust
+    // could have written or replaced it, or the path is a link, a second
+    // name, a short name or not local) and for a file that isn't a
+    // well-formed payload (FILE_MALFORMED, FILE_TOO_SHORT, FILE_TOO_LONG),
+    // as Linux's key_file_refused writes them (remediation KEY-10). Other
+    // codes write nothing here: FILE_PLAINTEXT_KEY has LogPlaintextKeyFile,
+    // FILE_OUTSIDE_ROOTS LogKeyFileOutsideRoots, and a missing or unreadable
+    // file is a setup mistake. Names the file; none of its contents are logged.
+    void LogKeyFileRefused(AuditOp op, const std::wstring &path, int32_t code) noexcept;
 
     // This process has just made its (`calls` + 1)th setup call
     // (hkdfguard_create_kek / hkdfguard_kek_exists), each held to at least
@@ -224,14 +257,15 @@ namespace hkdfguard {
     void LogRewrapNotWritten(const std::string &service, const std::wstring &keyFile) noexcept;
 
     // A Software KSP payload was unwrapped or re-wrapped for `service`, which
-    // also has a TPM KEK, under PreferTpm (1017, warning; Windows only, see
+    // also has a TPM KEK, under PreferTpm (1018, warning; Windows only, see
     // docs/specs/aead-sessions-v1-windows.md section 7). The caller writes it
     // once per process.
     void LogLowerProviderPayload(const std::string &service) noexcept;
 
     // ---- Envelope delivery (docs/specs/dek-delivery-v1.md section 11).
     // Written by hkdfguard.exe (delivery_host.cpp); their messages live in
-    // this DLL's table. Nothing secret is passed to any of these.
+    // this DLL's table. Nothing secret is passed to any of these. The sealed
+    // secret's are docs/specs/secret-delivery-v1.md section 11's.
 
     // The public fields of an envelope, for its records. Until its signature
     // has verified they are whatever its sender wrote: logged as hex or as
@@ -239,6 +273,7 @@ namespace hkdfguard {
     // the service-name character set) quoted.
     struct EnvelopeAuditFields {
         std::string envelope_service;
+        std::string envelope_secret; // the name a sealed secret was sealed under; empty for a DEK's
         uint8_t envelope_id[16] = {};
         uint8_t signer[32] = {}; // SHA-256 of the signer's public key, pinned or not
         uint8_t delivery_key_id[32] = {};
@@ -263,11 +298,34 @@ namespace hkdfguard {
                             uint8_t payloadVersion, const uint8_t kekFingerprint[32],
                             const uint8_t *payload, size_t payloadLen) noexcept;
 
+    // The secret `secretName` was wrapped from a sealed secret and that
+    // recorded (1017, information): 1015's fields, and the name. In place of
+    // 1002.
+    void LogSealedSecretWrapped(const std::string &service, const std::string &secretName,
+                                const EnvelopeAuditFields &sealed, uint8_t providerType, uint8_t payloadVersion,
+                                const uint8_t kekFingerprint[32], const uint8_t *payload, size_t payloadLen) noexcept;
+
+    // A delivery was decrypted and wrapped - into the payload whose hash is
+    // logged - but abandoned before it was recorded: no 1015 or 1017 will
+    // follow, and the envelope may be delivered again (2015, warning;
+    // remediation DEL-7). `secretName` is empty for a DEK's envelope. Written
+    // by PendingDelivery's destructor, so a process that is killed writes
+    // nothing.
+    void LogDeliveryNotRecorded(const std::string &service, const std::string &secretName,
+                                const EnvelopeAuditFields &envelope, uint8_t providerType, uint8_t payloadVersion,
+                                const uint8_t kekFingerprint[32], const uint8_t *payload, size_t payloadLen) noexcept;
+
     // An envelope for `service` was refused for `reason`, an envelope
     // reason (IsEnvelopeReason). `envelope` holds its fields when it parsed,
     // else null. 2012: error for SIGNER_UNTRUSTED, SIGNATURE_INVALID,
     // REPLAYED and AUTH_FAILED, warning for the rest.
     void LogEnvelopeRefused(const std::string &service, int32_t reason, const EnvelopeAuditFields *envelope) noexcept;
+
+    // A sealed secret for `service` and the name `secretName` was refused:
+    // the same event and severities, with the name asked for and, once it
+    // parsed, the name it was sealed under.
+    void LogSealedSecretRefused(const std::string &service, const std::string &secretName, int32_t reason,
+                                const EnvelopeAuditFields *sealed) noexcept;
 
     // Whether `code` is one event 2012 records: an envelope that was looked
     // at and turned down, as opposed to a host that could not look.
@@ -276,6 +334,10 @@ namespace hkdfguard {
     // A plaintext DEK for `service` was refused by RequireSignedDelivery
     // before it was read (2013, warning).
     void LogPlaintextDeliveryRefused(const std::string &service) noexcept;
+
+    // A plaintext secret for `service` was refused by
+    // DeliveryRequireSignedSecrets before it was read (2013, warning).
+    void LogPlaintextSecretRefused(const std::string &service, const std::string &secretName) noexcept;
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
     // Test seam: every record written while capture is on, as written -

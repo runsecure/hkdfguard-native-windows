@@ -129,7 +129,7 @@ target_include_directories(test_aead PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../src
 )
 target_compile_definitions(test_aead PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
-target_link_libraries(test_aead PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib wer.lib crypt32.lib)
+target_link_libraries(test_aead PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib wer.lib crypt32.lib userenv.lib)
 hkdfguard_apply_warnings(test_aead)
 add_test(NAME aead COMMAND test_aead)
 set_tests_properties(aead PROPERTIES
@@ -167,10 +167,11 @@ set_tests_properties(aead_sessions PROPERTIES
     TIMEOUT 900
 )
 
-# test_delivery: envelope delivery of DEKs (docs/specs/dek-delivery-v1.md,
+# test_delivery: envelope delivery of DEKs and of secrets
+# (docs/specs/dek-delivery-v1.md, docs/specs/secret-delivery-v1.md,
 # docs/adr/0004-signed-ml-kem-dek-delivery.md) - the vectors (through
-# tests/delivery_vectors.h, which tests/gen_delivery_vectors.py writes from
-# the spec's JSON), the policy and replay rules, the host procedure, the
+# tests/delivery_vectors.h and tests/secret_vectors.h, which
+# tests/gen_delivery_vectors.py writes from the specs' JSON), the policy and replay rules, the host procedure, the
 # delivery key's lifecycle and the plaintext refusal. It compiles the
 # delivery sources with the test seams, as hkdfguard.exe compiles them
 # without, and runs the host side against a fake version 2 KEK under
@@ -193,7 +194,7 @@ target_include_directories(test_delivery PRIVATE
 target_compile_definitions(test_delivery PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
 target_link_libraries(test_delivery PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib
     wer.lib crypt32.lib shell32.lib ole32.lib)
-# delivery_vectors.h is a megabyte of string literals.
+# The two vectors headers are megabytes of string literals.
 target_compile_options(test_delivery PRIVATE /bigobj)
 hkdfguard_apply_warnings(test_delivery)
 add_test(NAME delivery COMMAND test_delivery)
@@ -207,6 +208,26 @@ add_test(NAME delivery_unsupported COMMAND test_delivery --simulate-unsupported)
 set_tests_properties(delivery_unsupported PROPERTIES
     ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
     TIMEOUT 600
+)
+
+# test_cli_unit compiles hkdfguard_cli.cpp into itself, with the same src/
+# files as the tool, to check what running hkdfguard.exe can't reach (see the
+# comment at the top of the .cpp).
+get_target_property(HKDFGUARD_CLI_SOURCES hkdfguard-cli SOURCES)
+list(FILTER HKDFGUARD_CLI_SOURCES INCLUDE REGEX "/src/[a-z0-9_]+\\.cpp$")
+add_executable(test_cli_unit test_cli_unit.cpp ${HKDFGUARD_CLI_SOURCES})
+target_include_directories(test_cli_unit PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src
+)
+target_compile_definitions(test_cli_unit PRIVATE HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE UNICODE _UNICODE)
+target_link_libraries(test_cli_unit PRIVATE hkdfguard ncrypt.lib bcrypt.lib advapi32.lib netapi32.lib ntdll.lib
+    wer.lib shell32.lib ole32.lib)
+hkdfguard_apply_warnings(test_cli_unit)
+add_test(NAME cli_unit COMMAND test_cli_unit)
+set_tests_properties(cli_unit PROPERTIES
+    ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
+    TIMEOUT 300
 )
 
 # test_no_seams.ps1: none of the test seams (spec 11.3) is in HkdfGuard.dll
@@ -297,11 +318,12 @@ if(HKDFGUARD_BUILD_FUZZERS AND MSVC)
     # The SP 800-108 framing's injectivity.
     hkdfguard_add_fuzzer(fuzz_v2_kdf 100000 1025
         SOURCES sp800_108.cpp)
-    # Envelope delivery's parsers - the envelope, the delivery key file, the
+    # Envelope delivery's parsers - the envelope, the sealed secret (9338 bytes
+    # at most, after the byte that picks the parser), the delivery key file, the
     # replay state, a signer's public key - and replay acceptance: the bytes
-    # wrap reads before any signature is checked.
-    hkdfguard_add_fuzzer(fuzz_delivery_formats 50000 9100
-        SOURCES delivery_format.cpp service_name.cpp)
+    # wrap and protect read before any signature is checked.
+    hkdfguard_add_fuzzer(fuzz_delivery_formats 50000 9400
+        SOURCES delivery_format.cpp service_name.cpp wire_format.cpp)
 
     # ---- The C ABI under attack (fuzz/fuzz_abi.h) ----
     #
@@ -497,7 +519,8 @@ set_tests_properties(cli_v2 PROPERTIES
 )
 
 # test_cli_delivery.ps1: hkdfguard.exe's envelope delivery commands
-# (docs/specs/dek-delivery-v1.md section 8). The pipeline commands, against
+# (docs/specs/dek-delivery-v1.md section 8), and protect
+# (docs/specs/secret-delivery-v1.md section 8.2). The pipeline commands, against
 # the spec's vectors, and wrap's envelope refusals at any privilege level;
 # elevated, the whole host flow on the software key store, with every policy
 # value it sets restored.
@@ -507,6 +530,7 @@ add_test(
             -File "${CMAKE_CURRENT_SOURCE_DIR}/test_cli_delivery.ps1"
             -CliExePath "$<TARGET_FILE:hkdfguard-cli>"
             -VectorsPath "${CMAKE_CURRENT_SOURCE_DIR}/../docs/specs/dek-delivery-v1-vectors.json"
+            -SecretVectorsPath "${CMAKE_CURRENT_SOURCE_DIR}/../docs/specs/secret-delivery-v1-vectors.json"
 )
 set_tests_properties(cli_delivery PROPERTIES
     ENVIRONMENT "PATH=$<TARGET_FILE_DIR:hkdfguard>\\;${HKDFGUARD_TEST_PATH}"
@@ -579,5 +603,5 @@ set_tests_properties(roles PROPERTIES
 # policy under another mid-run. A shared lock makes ctest run them one at a
 # time, whatever -j says. harden_process, delivery and
 # delivery_unsupported touch none of it.
-set_tests_properties(roundtrip cli cli_v2 cli_decrypt cli_delivery roles v2_kek aead aead_sessions
+set_tests_properties(roundtrip cli cli_unit cli_v2 cli_decrypt cli_delivery roles v2_kek aead aead_sessions
                      PROPERTIES RESOURCE_LOCK HkdfGuardMachineState)

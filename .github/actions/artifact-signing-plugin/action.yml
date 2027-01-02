@@ -4,7 +4,7 @@
 # runners. signtool itself comes from the runner's Windows SDK. Sets
 # HKDFGUARD_SIGNING_DLIB for the job's later steps.
 #
-# Shared by release.yml's two signing jobs. Pinned by version and by the
+# Shared by sign.yml's two signing jobs. Pinned by version and by the
 # package's SHA-256, and the plugin must carry a valid Microsoft Authenticode
 # signature. To move to a newer version, update both, check the new
 # package's plugin the same way, and update the same pins (plus the plugin's

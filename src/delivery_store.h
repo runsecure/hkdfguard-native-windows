@@ -8,8 +8,10 @@
 //   <key_dir>\<service>.dk         current delivery key
 //   <key_dir>\<service>.dk-prev    previous delivery key, after a rotation
 //   <key_dir>\state\               SYSTEM, Administrators: full; HkdfGuardDeployers: modify
-//   <key_dir>\state\<service>.state  replay state
-//   <key_dir>\state\<service>.lock   the service's delivery lock
+//   <key_dir>\state\<service>.state  replay state of the service's DEK
+//   <key_dir>\state\<service>@<secret name>.state  and of each of its secrets
+//   <key_dir>\state\<service>.lock   the service's delivery lock, which
+//                                     deliveries of both kinds take
 //
 // key_dir and every folder above it, and the .dk files, are held to the
 // KekAdmins trust rule (key_file.h): owned and writable only by SYSTEM,
@@ -86,7 +88,9 @@ namespace hkdfguard::delivery {
         // key-file rule. Missing: HKDFGUARD_ERR_PROVIDER_ERROR saying how to
         // create it.
         [[nodiscard]] StateDir OpenState() const;
-        [[nodiscard]] std::optional<StateDir> OpenStateIfPresent() const;
+        // The same, or std::nullopt when it is missing. With `to_list`, also
+        // opened for listing its names, which only RemoveServiceFiles needs.
+        [[nodiscard]] std::optional<StateDir> OpenStateIfPresent(bool to_list = false) const;
 
     private:
         DeliveryDir() = default;
@@ -99,14 +103,15 @@ namespace hkdfguard::delivery {
     public:
         [[nodiscard]] const std::wstring &path() const { return path_; }
 
-        // <service>.state; std::nullopt when there is none (nothing has been
-        // accepted). Same refusals as DeliveryDir::ReadKeyFile, under the
-        // key-file rule.
-        [[nodiscard]] std::optional<ReplayState> ReadState(const std::string &service) const;
+        // <item>.state, `item` being delivery_format.h's StateItem - the
+        // service, or service@name for a secret; std::nullopt when there is
+        // none (nothing has been accepted). Same refusals as
+        // DeliveryDir::ReadKeyFile, under the key-file rule.
+        [[nodiscard]] std::optional<ReplayState> ReadState(const std::string &item) const;
 
-        // Replaces <service>.state: a new file, flushed, renamed over it.
+        // Replaces <item>.state: a new file, flushed, renamed over it.
         // Throws HKDFGUARD_ERR_PROVIDER_ERROR (with the reason) on failure.
-        void WriteState(const std::string &service, const ReplayState &state) const;
+        void WriteState(const std::string &item, const ReplayState &state) const;
 
         // The service's delivery lock, <state>\<service>.lock, created on
         // first use (inheriting the state directory's ACL). Waits up to
@@ -114,8 +119,10 @@ namespace hkdfguard::delivery {
         // file.
         [[nodiscard]] FileLock LockService(const std::string &service) const;
 
-        // Removes <service>.state and <service>.lock; returns one sentence
-        // per file that could not be removed.
+        // Removes every replay state file of exactly this service
+        // (IsStateFileOf) - its DEK's and each of its secrets' - and
+        // <service>.lock; returns one sentence per file that could not be
+        // removed. For a StateDir opened with `to_list`.
         [[nodiscard]] std::vector<std::string> RemoveServiceFiles(const std::string &service) const;
 
     private:
@@ -129,11 +136,23 @@ namespace hkdfguard::delivery {
     // `folder`, replacing an existing file when `replace` is set, through
     // NtSetInformationFile(FileRenameInformation) with `folder` as
     // RootDirectory: nothing is looked up by path. Returns the Win32 error.
-    // Shared with the CLI's `rewrap`.
+    // Waits for an oplock on the replaced file only as SetRenameInformation
+    // does. Shared with the CLI's `rewrap`.
     DWORD RenameThroughHandle(HANDLE handle, HANDLE folder, const std::wstring &name, bool replace);
 
-    // Removes a service's delivery files - both key files, its replay state
-    // and its delivery lock - after its KEK was retired. Takes no lock.
+    // NtSetInformationFile for a rename: `info`, `length` bytes, is the
+    // FILE_RENAME_INFORMATION (or its Ex form) that `information_class`
+    // names. Returns the Win32 error.
+    //
+    // A replacing rename waits until whoever holds an oplock on the replaced
+    // file gives it up, and anyone who can read the file can hold one. Unlike
+    // an open, a rename has no FILE_COMPLETE_IF_OPLOCKED, so one still
+    // waiting after a second is cancelled: ERROR_SHARING_VIOLATION, as a
+    // refused open gives, with both files as they were (review finding W-2).
+    DWORD SetRenameInformation(HANDLE handle, void *info, ULONG length, ULONG information_class);
+
+    // Removes a service's delivery files - both key files, the replay state
+    // of its DEK and of its secrets, and its delivery lock - after its KEK was retired. Takes no lock.
     // Best effort: one sentence per file that could not be removed; a
     // missing delivery directory has none.
     std::vector<std::string> RemoveServiceFiles(const std::wstring &key_dir, const std::string &service);

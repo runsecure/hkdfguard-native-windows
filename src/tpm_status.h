@@ -3,6 +3,10 @@
 #include <windows.h>
 #include <ncrypt.h>
 
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+#include <optional>
+#endif
+
 #ifndef TBS_E_TPM_NOT_FOUND
 #define TBS_E_TPM_NOT_FOUND ((SECURITY_STATUS)0x8028400FL)
 #endif
@@ -45,5 +49,41 @@ namespace hkdfguard {
             default:
                 return false;
         }
+    }
+
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+    // Test only: whether TPM Base Services is taken to report a TPM device,
+    // so that one that is there but turned off can be tested on a machine
+    // without one.
+    inline std::optional<bool> g_test_tpm_device_present;
+#endif
+
+    // Whether `status`, from opening the Platform Crypto Provider or a key
+    // on it, means this machine has no TPM device. The provider reports that
+    // in more than one way (NTE_DEVICE_NOT_READY among them, which a TPM that
+    // is there but not ready gives too), so a status that doesn't say so by
+    // itself is settled by asking TPM Base Services. False if that can't say.
+    inline bool MeansNoTpmDevice(long status) noexcept {
+        if (status == TBS_E_TPM_NOT_FOUND || status == NTE_DEVICE_NOT_FOUND) {
+            return true;
+        }
+#ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
+        if (g_test_tpm_device_present.has_value()) {
+            return !*g_test_tpm_device_present;
+        }
+#endif
+        // Loaded by name from System32 rather than linked: it is needed only
+        // when the Platform Crypto Provider can't be opened.
+        HMODULE tbs = LoadLibraryExW(L"tbs.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (tbs == nullptr) {
+            return false;
+        }
+        using GetDeviceInfo = UINT32(WINAPI *)(UINT32 size, PVOID info);
+        const auto query = reinterpret_cast<GetDeviceInfo>(GetProcAddress(tbs, "Tbsi_GetDeviceInfo"));
+        UINT32 info[4] = {}; // TPM_DEVICE_INFO: structVersion, tpmVersion, tpmInterfaceType, tpmImpRevision
+        const bool none = query != nullptr &&
+                          query(sizeof(info), info) == static_cast<UINT32>(TBS_E_TPM_NOT_FOUND);
+        FreeLibrary(tbs);
+        return none;
     }
 } // namespace hkdfguard

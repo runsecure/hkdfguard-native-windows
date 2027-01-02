@@ -17,17 +17,20 @@
 #include "reveal_core.h"    // UnwrapCore, RequirePayloadVersion - shared with encrypt/decrypt sessions
 #include "reveal_staging.h" // StackStaging, kRevealStagingBytes
 #include "secure_buffer.h"
-#include "service_name.h"   // NormalizeService, ServiceToWide
+#include "secure_pages.h"   // SecurePages - hkdfguard_generate_and_wrap_dek's DEK
+#include "service_name.h"   // NormalizeService, RequireSecretName, ServiceToWide
 #include "wire_format.h"
-#include "wrap_core.h"      // WrapPayload - shared with hkdfguard.exe's envelope path
+#include "wrap_core.h"      // WrapPayload, WrapSecretBlock - shared with hkdfguard.exe's envelope path
 #include "dek_age.h"        // EnforceMaxAge - hkdfguard_unwrap_dek's age limit
 #include "rewrap.h"         // RewrapCore - hkdfguard_rewrap_dek, shared with hkdfguard.exe rewrap
 #include "wall_clock.h"     // FirstWrapTime, WallClockNow
+#include "stack_scrub.h"    // WithStackScrubbed - after wrap and unwrap, as delivery
 
 // bcrypt.h: BCryptGenRandom for hkdfguard_generate_and_wrap_dek's new DEK.
 #include <windows.h>
 #include <bcrypt.h>
 #include <sddl.h> // ConvertStringSidToSidA - hkdfguard_key_file_principal_trusted
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -38,6 +41,9 @@
 #include <utility> // std::forward
 
 using namespace hkdfguard;
+
+static_assert(HKDFGUARD_SECRET_MAX_LEN == kSecretMaxLen && HKDFGUARD_SECRET_NAME_MAX_LEN == kMaxSecretNameLen &&
+              HKDFGUARD_SECRET_WRAPPED_MAX_LEN == kSecretTotalLen);
 
 namespace {
     // Serializes every setup call (hkdfguard_create_kek,
@@ -101,6 +107,33 @@ namespace {
         std::forward<F>(f)();
     }
 
+
+    // The caller's service, copied once at the ABI boundary: every later
+    // read - the call's own and its audit event's - is of this copy, so a
+    // caller changing its buffer meanwhile can't make the event name
+    // another service than the one used. At most kMaxServiceLen + 1
+    // characters are copied, so a name too long stays too long. A null
+    // service stays null. Never throws.
+    class ServiceArg {
+    public:
+        explicit ServiceArg(const char *service) noexcept : null_(service == nullptr) {
+            if (!null_) {
+                const size_t len = strnlen(service, kMaxServiceLen + 1);
+                std::memcpy(copy_, service, len);
+                copy_[len] = '\0';
+            }
+        }
+        ServiceArg(const ServiceArg &) = delete;
+        ServiceArg &operator=(const ServiceArg &) = delete;
+        ServiceArg(ServiceArg &&) = delete;
+        ServiceArg &operator=(ServiceArg &&) = delete;
+        ~ServiceArg() = default;
+        [[nodiscard]] const char *get() const noexcept { return null_ ? nullptr : copy_; }
+
+    private:
+        bool null_;
+        char copy_[kMaxServiceLen + 2] = {};
+    };
 
     // Records a failed call in the event log (see event_log.h for which codes
     // produce an event) and hands `code` straight back, so every ABI entry
@@ -168,17 +201,108 @@ namespace {
         // itself (wrap_core.h) - the same code hkdfguard.exe's envelope path
         // runs - straight into the caller's buffer.
         // A first wrap: stamped with the wall clock, which must be set.
-        const WrapResult wrapped = WrapPayload(RequirePayloadVersion(), normalized_service,
-                                               std::span<const uint8_t, 32>(dek, HKDFGUARD_DEK_LEN),
-                                               FirstWrapTime(), std::span<uint8_t, kTotalLen>(out, kTotalLen));
-        *out_len = static_cast<int32_t>(kTotalLen);
+        // Into a buffer of this call's own, hashed for the event, then copied
+        // out: the event hashes exactly the payload this call produced,
+        // whatever the caller does to `out` meanwhile.
+        // The stack CNG used below this frame is scrubbed afterwards, as
+        // delivery does (stack_scrub.h), on success and failure alike.
+        std::array<uint8_t, kTotalLen> payload{};
+        const WrapResult wrapped = delivery::WithStackScrubbed([&] {
+            return WrapPayload(RequirePayloadVersion(), normalized_service,
+                               std::span<const uint8_t, 32>(dek, HKDFGUARD_DEK_LEN), FirstWrapTime(),
+                               std::span<uint8_t, kTotalLen>(payload));
+        });
 
         // Audit: who wrapped, for which service, in which version, under
         // which KEK, and a hash of the exact payload produced (public bytes
         // only - see event_log.h).
-        LogDekOperation(op, normalized_service, wrapped.provider_type, wrapped.version, wrapped.fingerprint, out,
-                        kTotalLen);
+        LogDekOperation(op, normalized_service, wrapped.provider_type, wrapped.version, wrapped.fingerprint,
+                        payload.data(), payload.size());
+        std::memcpy(out, payload.data(), payload.size());
+        *out_len = static_cast<int32_t>(kTotalLen);
         return HKDFGUARD_OK;
+    }
+
+    // hkdfguard_wrap_secret, as WrapDekCore is hkdfguard_wrap_dek: the same
+    // checks in the same order, with the secret's name after the service.
+    int32_t WrapSecretCore(const char *service, const char *secret_name, const uint8_t *secret, int32_t secret_len,
+                           uint8_t *out, int32_t *out_len) {
+        if (secret == nullptr || out_len == nullptr) {
+            return HKDFGUARD_ERR_INVALID_ARGUMENT;
+        }
+        if (secret_len < 1 || secret_len > HKDFGUARD_SECRET_MAX_LEN) {
+            return HKDFGUARD_ERR_INVALID_ARGUMENT;
+        }
+        const int32_t capacity = *out_len;
+        if (capacity < 0) {
+            return HKDFGUARD_ERR_INVALID_ARGUMENT;
+        }
+        const std::string normalized_service = NormalizeService(service);
+        const std::string name = RequireSecretName(secret_name);
+        if (out == nullptr && capacity > 0) {
+            return HKDFGUARD_ERR_INVALID_ARGUMENT;
+        }
+        if (capacity < HKDFGUARD_SECRET_WRAPPED_MAX_LEN) {
+            *out_len = HKDFGUARD_SECRET_WRAPPED_MAX_LEN;
+            return HKDFGUARD_ERR_BUFFER_TOO_SMALL;
+        }
+
+        const uint8_t version = RequirePayloadVersion();
+        WrapResult wrapped;
+        std::array<uint8_t, kSecretTotalLen> payload{}; // as WrapDekCore: hashed, then copied out
+        {
+            // The padded block: the one copy of the secret made here, wiped
+            // as soon as it is wrapped, or if wrapping it throws.
+            SecureBuffer<kSecretBlockLen> block;
+            FillSecretBlock(std::span(secret, static_cast<size_t>(secret_len)), block.span());
+            wrapped = delivery::WithStackScrubbed([&] {
+                return WrapSecretBlock(version, normalized_service, name, block.span(), FirstWrapTime(),
+                                       std::span<uint8_t, kSecretTotalLen>(payload));
+            });
+        }
+        LogSecretOperation(AuditOp::WrapSecret, normalized_service, name, wrapped.provider_type, wrapped.version,
+                           wrapped.fingerprint, payload.data(), payload.size());
+        std::memcpy(out, payload.data(), payload.size());
+        *out_len = HKDFGUARD_SECRET_WRAPPED_MAX_LEN;
+        return HKDFGUARD_OK;
+    }
+
+    // A key file refused for a reason that points at tampering (FILE_UNTRUSTED,
+    // FILE_MALFORMED, FILE_TOO_SHORT, FILE_TOO_LONG): 2003, for either open
+    // call (remediation KEY-10). Never throws, as AuditOutsideRoots.
+    void AuditKeyFileRefused(AuditOp op, const char *path, int32_t code) noexcept {
+        try {
+            std::wstring loggable;
+            try {
+                loggable = KeyFilePathToWide(path); // already succeeded once to get this far
+            } catch (const HkdfGuardError &) {
+                loggable = L"(unprintable path)";
+            }
+            LogKeyFileRefused(op, loggable, code);
+        } catch (...) {
+            // best-effort, as every audit record: the refusal stands either way
+        }
+    }
+
+    // A key file outside every root (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS): 2003,
+    // for either open call. Never throws: building a string can throw
+    // bad_alloc, and an event that can't be built is not written.
+    void AuditOutsideRoots(AuditOp op, const char *path) noexcept {
+        try {
+            std::wstring loggable;
+            try {
+                loggable = KeyFilePathToWide(path); // already succeeded once to get this far
+            } catch (const HkdfGuardError &) {
+                loggable = L"(unprintable path)";
+            }
+            std::wstring roots;
+            for (const std::wstring &root : LoadKeyFileRootsPolicy().value_or(std::vector<std::wstring>{})) {
+                roots += (roots.empty() ? L"" : L"; ") + root;
+            }
+            LogKeyFileOutsideRoots(op, loggable, roots);
+        } catch (...) {
+            // best-effort, as every audit record: the refusal stands either way
+        }
     }
 
 } // namespace
@@ -188,9 +312,11 @@ namespace {
 // hkdfguard.h). Each one catches every exception and returns a status code:
 // no C++ exception crosses the ABI.
 extern "C" HKDFGUARD_API int hkdfguard_wrap_dek(
-    const char *service,
+    const char *service_arg,
     const uint8_t *dek, int dek_len,
     uint8_t *out, int *out_len) {
+    const ServiceArg service_copy(service_arg);
+    const char *const service = service_copy.get();
     try {
         return WrapDekCore(AuditOp::Wrap, service, dek, dek_len, out, out_len);
     } catch (const HkdfGuardError &e) {
@@ -204,8 +330,10 @@ extern "C" HKDFGUARD_API int hkdfguard_wrap_dek(
 }
 
 extern "C" HKDFGUARD_API int hkdfguard_kek_exists(
-    const char *service,
+    const char *service_arg,
     int *out_exists) {
+    const ServiceArg service_copy(service_arg);
+    const char *const service = service_copy.get();
     if (out_exists == nullptr) {
         return HKDFGUARD_ERR_INVALID_ARGUMENT;
     }
@@ -231,8 +359,10 @@ extern "C" HKDFGUARD_API int hkdfguard_kek_exists(
 }
 
 extern "C" HKDFGUARD_API int hkdfguard_kek_fingerprint(
-    const char *service,
+    const char *service_arg,
     uint8_t *out, int *out_len) {
+    const ServiceArg service_copy(service_arg);
+    const char *const service = service_copy.get();
     // The same argument order as hkdfguard_wrap_dek: out_len, capacity, the
     // service name, then the buffer - so a size probe touches no provider.
     if (out_len == nullptr) {
@@ -272,7 +402,9 @@ extern "C" HKDFGUARD_API int hkdfguard_kek_fingerprint(
 }
 
 extern "C" HKDFGUARD_API int hkdfguard_create_kek(
-    const char *service) {
+    const char *service_arg) {
+    const ServiceArg service_copy(service_arg);
+    const char *const service = service_copy.get();
     try {
         std::wstring service_name =
                 ValidateAndConvertService(service);
@@ -299,13 +431,19 @@ extern "C" HKDFGUARD_API int hkdfguard_create_kek(
 }
 
 extern "C" HKDFGUARD_API int hkdfguard_generate_and_wrap_dek(
-    const char *service,
+    const char *service_arg,
     uint8_t *out, int *out_len) {
+    const ServiceArg service_copy(service_arg);
+    const char *const service = service_copy.get();
     try {
         // The only copy of the generated plaintext DEK: never returned to
-        // the caller (see hkdfguard.h) and zeroed on every exit path,
-        // including an exception from WrapDekCore.
-        SecureBuffer<HKDFGUARD_DEK_LEN> dek;
+        // the caller (see hkdfguard.h), in locked (where Windows allows),
+        // dump-excluded pages between guard pages, as RewrapCore keeps the
+        // DEK it re-wraps, and wiped and freed on every exit path, including
+        // an exception from WrapDekCore. Locking is best effort here: a
+        // first wrap held the DEK in the caller's memory anyway.
+        SecurePages pages = SecurePages::Allocate(HKDFGUARD_DEK_LEN, /*require_locked=*/false);
+        const std::span<uint8_t, HKDFGUARD_DEK_LEN> dek(pages.bytes().data(), HKDFGUARD_DEK_LEN);
 
         // The OS CSPRNG, the same source AesGcmEncrypt uses for nonces
         // (see aes_gcm.cpp).
@@ -324,9 +462,11 @@ extern "C" HKDFGUARD_API int hkdfguard_generate_and_wrap_dek(
 }
 
 extern "C" HKDFGUARD_API int hkdfguard_unwrap_dek(
-    const char *service,
+    const char *service_arg,
     const uint8_t *wrapped, int wrapped_len,
     uint8_t *out, int *out_len) {
+    const ServiceArg service_copy(service_arg);
+    const char *const service = service_copy.get();
     // Checked first: everything below, including `fail`, reads *out_len.
     if (out_len == nullptr) {
         return HKDFGUARD_ERR_INVALID_ARGUMENT;
@@ -401,13 +541,13 @@ extern "C" HKDFGUARD_API int hkdfguard_unwrap_dek(
         // The payload as UnwrapCore read and authenticated it: the age check
         // and the audit use its copy, never `wrapped` again (remediation
         // ABI-1, ABI-2).
-        RevealedPayload revealed;
-        {
+        // The stack CNG used below this frame is scrubbed afterwards, as
+        // delivery does (stack_scrub.h), on success and failure alike.
+        RevealedPayload revealed = delivery::WithStackScrubbed([&] {
             StackStaging<kRevealStagingBytes> staging;
-            revealed = UnwrapCore(
-                normalized_service, std::span(wrapped, static_cast<size_t>(wrapped_len)), staging.get(),
-                std::span<uint8_t, HKDFGUARD_DEK_LEN>(out, HKDFGUARD_DEK_LEN));
-        } // staging is wiped here.
+            return UnwrapCore(normalized_service, std::span(wrapped, static_cast<size_t>(wrapped_len)), staging.get(),
+                              std::span<uint8_t, HKDFGUARD_DEK_LEN>(out, HKDFGUARD_DEK_LEN));
+        }); // staging is wiped as the lambda returns, then the stack below it
 
         // The payload has authenticated, so its dek_created_at is the one
         // it was wrapped with: past PayloadMaxAgeSeconds, or dated ahead
@@ -446,6 +586,87 @@ extern "C" HKDFGUARD_API int hkdfguard_unwrap_dek(
     }
 }
 
+extern "C" HKDFGUARD_API int hkdfguard_wrap_secret(
+    const char *service_arg,
+    const char *secret_name,
+    const uint8_t *secret, int secret_len,
+    uint8_t *out, int *out_len) {
+    const ServiceArg service_copy(service_arg);
+    const char *const service = service_copy.get();
+    try {
+        return WrapSecretCore(service, secret_name, secret, secret_len, out, out_len);
+    } catch (const HkdfGuardError &e) {
+        return Audit(AuditOp::WrapSecret, service, e.code());
+    } catch (...) {
+        return Audit(AuditOp::WrapSecret, service, HKDFGUARD_ERR_INTERNAL_ERROR);
+    }
+}
+
+extern "C" HKDFGUARD_API int hkdfguard_unwrap_secret(
+    const char *service_arg,
+    const char *secret_name,
+    const uint8_t *wrapped, int wrapped_len,
+    uint8_t *out, int *out_len) {
+    const ServiceArg service_copy(service_arg);
+    const char *const service = service_copy.get();
+    if (out_len == nullptr) {
+        return HKDFGUARD_ERR_INVALID_ARGUMENT;
+    }
+    // As hkdfguard_unwrap_dek: on any failure the whole declared capacity of
+    // `out` is zeroed, whatever it held.
+    const int32_t capacity = *out_len;
+    auto fail = [&](int32_t code) {
+        if (out != nullptr && capacity > 0) {
+            SecureZero(out, static_cast<size_t>(capacity));
+        }
+        return code;
+    };
+
+    try {
+        if (wrapped == nullptr || wrapped_len < 0 || capacity < 0) {
+            return fail(HKDFGUARD_ERR_INVALID_ARGUMENT);
+        }
+        const std::string normalized_service = NormalizeService(service);
+        const std::string name = RequireSecretName(secret_name);
+        // The longest secret must fit: how long this one is isn't known
+        // until it is decrypted.
+        if (capacity < HKDFGUARD_SECRET_MAX_LEN) {
+            *out_len = HKDFGUARD_SECRET_MAX_LEN;
+            return fail(HKDFGUARD_ERR_BUFFER_TOO_SMALL);
+        }
+        if (out == nullptr) {
+            return fail(HKDFGUARD_ERR_INVALID_ARGUMENT);
+        }
+
+        // Decrypted into this frame's block, which is wiped on every way
+        // out, and copied to the caller only once it has authenticated and
+        // is a padded secret. The payload was read once, into `revealed`,
+        // before anything is written to `out`, so the two may be the same
+        // buffer. No age limit: PayloadMaxAgeSeconds is for DEKs.
+        SecureBuffer<kSecretBlockLen> block;
+        RevealedSecret revealed;
+        {
+            StackStaging<kRevealStagingBytes> staging;
+            revealed = UnwrapSecretCore(normalized_service, name,
+                                        std::span(wrapped, static_cast<size_t>(wrapped_len)), staging.get(),
+                                        block.span());
+        } // staging is wiped here.
+        std::memcpy(out, block.data() + 2, revealed.secret_len);
+        *out_len = static_cast<int>(revealed.secret_len);
+
+        if (LoadAuditUnwrapSuccess()) {
+            LogSecretOperation(AuditOp::UnwrapSecret, normalized_service, name, revealed.provider_type,
+                               revealed.version, revealed.fingerprint.data(), revealed.bytes.data(),
+                               revealed.bytes.size());
+        }
+        return HKDFGUARD_OK;
+    } catch (const HkdfGuardError &e) {
+        return Audit(AuditOp::UnwrapSecret, service, fail(e.code()));
+    } catch (...) {
+        return Audit(AuditOp::UnwrapSecret, service, fail(HKDFGUARD_ERR_INTERNAL_ERROR));
+    }
+}
+
 extern "C" HKDFGUARD_API int hkdfguard_open_file(
     const char *path,
     uint8_t *out, int *out_len) {
@@ -466,12 +687,13 @@ extern "C" HKDFGUARD_API int hkdfguard_open_file(
         return code;
     };
 
-    // Mostly not audited: the event log records failures against a
-    // service's KEK, and a file read involves neither. The exceptions are
-    // a file that looks like an unwrapped DEK (HKDFGUARD_ERR_FILE_PLAINTEXT_KEY) - a possible key
-    // exposure an administrator needs to hear about - and a file outside
-    // every key file root (HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS, 2003, as on
-    // Linux), logged below.
+    // Audited, as on Linux, are the refusals an administrator needs to hear
+    // about: a file that looks like an unwrapped DEK
+    // (HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, 2006) - a possible key exposure - and
+    // those that point at tampering, 2003: a file outside every key file
+    // root, an untrusted file or path, and a file that isn't a well-formed
+    // payload (remediation KEY-10). A missing or unreadable file is a setup
+    // mistake, reported to the caller alone.
     try {
         // Check order matches the Linux build: capacity, then the path (null, empty,
         // too long or not UTF-8), then the buffer - all before anything is
@@ -514,21 +736,51 @@ extern "C" HKDFGUARD_API int hkdfguard_open_file(
                 // best-effort, as every audit record: the refusal stands either way
             }
         } else if (code == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) {
-            try {
-                std::wstring loggable;
-                try {
-                    loggable = KeyFilePathToWide(path);
-                } catch (const HkdfGuardError &) {
-                    loggable = L"(unprintable path)";
-                }
-                std::wstring roots;
-                for (const std::wstring &root : LoadKeyFileRootsPolicy().value_or(std::vector<std::wstring>{})) {
-                    roots += (roots.empty() ? L"" : L"; ") + root;
-                }
-                LogKeyFileOutsideRoots(loggable, roots);
-            } catch (...) {
-                // best-effort, as every audit record: the refusal stands either way
-            }
+            AuditOutsideRoots(AuditOp::OpenFile, path);
+        } else {
+            AuditKeyFileRefused(AuditOp::OpenFile, path, code); // writes only for the tampering codes
+        }
+        return code;
+    } catch (...) {
+        return fail(HKDFGUARD_ERR_INTERNAL_ERROR);
+    }
+}
+
+extern "C" HKDFGUARD_API int hkdfguard_open_secret_file(
+    const char *path,
+    uint8_t *out, int *out_len) {
+    if (out_len == nullptr) {
+        return HKDFGUARD_ERR_INVALID_ARGUMENT;
+    }
+    // hkdfguard_open_file's shape and order of checks, throughout.
+    const int32_t capacity = *out_len;
+    auto fail = [&](int32_t code) {
+        if (out != nullptr && capacity > 0) {
+            SecureZero(out, static_cast<size_t>(capacity));
+        }
+        return code;
+    };
+    try {
+        if (capacity < 0 || path == nullptr) {
+            return fail(HKDFGUARD_ERR_INVALID_ARGUMENT);
+        }
+        KeyFilePathToWide(path); // throws HKDFGUARD_ERR_INVALID_ARGUMENT
+        if (capacity < HKDFGUARD_SECRET_WRAPPED_MAX_LEN) {
+            *out_len = HKDFGUARD_SECRET_WRAPPED_MAX_LEN;
+            return fail(HKDFGUARD_ERR_BUFFER_TOO_SMALL);
+        }
+        if (out == nullptr) {
+            return fail(HKDFGUARD_ERR_INVALID_ARGUMENT);
+        }
+        ReadWrappedSecretFile(path, out);
+        *out_len = HKDFGUARD_SECRET_WRAPPED_MAX_LEN;
+        return HKDFGUARD_OK;
+    } catch (const HkdfGuardError &e) {
+        const int32_t code = fail(e.code());
+        if (code == HKDFGUARD_ERR_FILE_OUTSIDE_ROOTS) {
+            AuditOutsideRoots(AuditOp::OpenSecretFile, path);
+        } else {
+            AuditKeyFileRefused(AuditOp::OpenSecretFile, path, code); // writes only for the tampering codes
         }
         return code;
     } catch (...) {
@@ -720,7 +972,11 @@ extern "C" HKDFGUARD_API int hkdfguard_rewrap_dek(
     if (capacity < 0 || (out == nullptr && capacity > 0)) {
         return HKDFGUARD_ERR_INVALID_ARGUMENT;
     }
-    if (out != nullptr && capacity > 0) {
+    // Overlap is compared only for a payload of the one valid length, as
+    // unwrap does: any other length is PAYLOAD_MALFORMED, and a lying
+    // length (INT_MAX) must not turn that into INVALID_ARGUMENT by spanning
+    // some unrelated `out`.
+    if (out != nullptr && capacity > 0 && payload_len == HKDFGUARD_WRAPPED_MAX_LEN) {
         const auto po = reinterpret_cast<uintptr_t>(out);
         const auto pp = reinterpret_cast<uintptr_t>(payload);
         if (po < pp + static_cast<size_t>(payload_len) && pp < po + static_cast<size_t>(capacity)) {
@@ -751,12 +1007,15 @@ extern "C" HKDFGUARD_API int hkdfguard_rewrap_dek(
     }
 
     try {
+        // As WrapDekCore: into this call's own buffer, hashed, then copied out.
+        std::array<uint8_t, kTotalLen> fresh{};
         const RewrapResult result = RewrapCore(normalized_service, std::span(payload, static_cast<size_t>(payload_len)),
-                                               std::span<uint8_t, kTotalLen>(out, kTotalLen));
-        *out_len = static_cast<int>(kTotalLen);
+                                               std::span<uint8_t, kTotalLen>(fresh));
         // Through the C ABI, 1016 is written at once: the library can't know
         // what the caller does with the payload (spec 17.6).
-        LogRewrap(normalized_service, result, std::span<const uint8_t, kTotalLen>(out, kTotalLen), nullptr);
+        LogRewrap(normalized_service, result, std::span<const uint8_t, kTotalLen>(fresh), nullptr);
+        std::memcpy(out, fresh.data(), fresh.size());
+        *out_len = static_cast<int>(kTotalLen);
         return HKDFGUARD_OK;
     } catch (const HkdfGuardError &e) {
         // Zeroed before the event, as unwrap does; audited as the matching

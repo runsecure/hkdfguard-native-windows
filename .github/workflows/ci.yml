@@ -27,7 +27,7 @@ concurrency:
 jobs:
   # Checks the workflows and every PowerShell script in seconds, before the
   # long Windows jobs, so a broken workflow or script syntax error fails
-  # early. It is also release.yml's only check before a tag is pushed.
+  # early. It is also release.yml's only check before a release is run.
   lint:
     runs-on: ubuntu-latest
     permissions:
@@ -105,6 +105,17 @@ jobs:
           foreach ($arch in "x64", "ARM64") {
             & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-Msi.ps1 -Arch $arch -SkipBuild
             if ($LASTEXITCODE -ne 0) { throw "Build-Msi.ps1 -Arch $arch failed (exit $LASTEXITCODE)" }
+          }
+
+      # The content gate is what sign.yml signs an MSI on: check that it
+      # still refuses one that was tampered with.
+      - name: Check that the MSI gate refuses tampered MSIs
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($arch in "x64", "ARM64") {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\Test-MsiGate.ps1 -Arch $arch
+            if ($LASTEXITCODE -ne 0) { throw "Test-MsiGate.ps1 -Arch $arch failed (exit $LASTEXITCODE)" }
           }
 
       - name: Upload the unsigned MSIs

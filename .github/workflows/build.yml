@@ -7,7 +7,7 @@
 # checks the machine type, so the ARM64 leg really runs ARM64 code), then
 # builds the distributable binaries (Build-Dist.ps1) and uploads them
 # unsigned as "unsigned-win-x64" / "unsigned-win-arm64". Holds no signing
-# access; signing happens only in release.yml's sign job.
+# access; signing happens only in sign.yml, which release.yml calls.
 #
 # The ARM64 leg uses the "windows-11-arm" hosted runner label, whose
 # availability depends on the plan and repository visibility. Never
@@ -140,8 +140,7 @@ jobs:
         shell: powershell
         run: .\scripts\Build-Analysis.ps1
 
-      # Unsigned here on purpose: signing happens once, in release.yml's
-      # sign job, so build jobs never hold signing access and the ARM64
+      # Unsigned here on purpose: signing happens once, in sign.yml, so build jobs never hold signing access and the ARM64
       # runner never has to run the x64 signing plugin under emulation.
       - name: Build the distributable artifacts (${{ matrix.arch }}, unsigned)
         shell: powershell

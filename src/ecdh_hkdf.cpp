@@ -1,6 +1,7 @@
 #include "ecdh_hkdf.h"
 #include "hkdf_errors.h"
 #include "hash_to_curve.h" // PayloadEcdhPoint - H(salt)
+#include "ct_classify.h"   // CtAllZero
 #include "reveal_staging.h" // Staging, StackStaging, HKDFGUARD_REVEAL_PROBE
 #include <windows.h>
 #include <bcrypt.h>
@@ -42,22 +43,25 @@ namespace hkdfguard {
         // inputs. Its "v1" is the wrap protocol's version, matching the
         // payload's version byte. Cryptographic input: changing it changes
         // every wrapping key, and the golden-payload test
-        // (tests/test_roundtrip.cpp section 29) fails.
-        constexpr char kHkdfInfoPrefix[] = "hkdfguard-wrap-v1:";
+        // (tests/test_roundtrip.cpp section 29) fails. A DEK's is
+        // "hkdfguard-wrap-v1:"; a secret's "hkdfguard-secret-v1/<name>:". ':'
+        // is in no label, so the label's end is unambiguous.
+        constexpr char kHkdfLabelEnd = ':';
         constexpr size_t kSharedSecretLen = 32; // P-256 ECDH shared secret (X-coordinate)
 
-        // HKDF info = prefix || u16le(len(service)) || service ||
+        // HKDF info = label || ":" || u16le(len(service)) || service ||
         // authenticated (header || KEK fingerprint; see ecdh_hkdf.h). The
         // length prefix keeps the concatenation unambiguous. All of it is
         // public, so a plain vector rather than a SecureBuffer.
-        std::vector<uint8_t> BuildHkdfInfo(const std::string &service, const std::vector<uint8_t> &authenticated) {
-            constexpr size_t prefix_len = sizeof(kHkdfInfoPrefix) - 1; // exclude NUL
+        std::vector<uint8_t> BuildHkdfInfo(std::string_view label, const std::string &service,
+                                           const std::vector<uint8_t> &authenticated) {
             if (service.size() > 0xFFFF) {
                 throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "service name too long for the HKDF info");
             }
             std::vector<uint8_t> info;
-            info.reserve(prefix_len + 2 + service.size() + authenticated.size());
-            info.insert(info.end(), kHkdfInfoPrefix, kHkdfInfoPrefix + prefix_len);
+            info.reserve(label.size() + 1 + 2 + service.size() + authenticated.size());
+            info.insert(info.end(), label.begin(), label.end());
+            info.push_back(static_cast<uint8_t>(kHkdfLabelEnd));
             info.push_back(static_cast<uint8_t>(service.size() & 0xFF));
             info.push_back(static_cast<uint8_t>((service.size() >> 8) & 0xFF));
             info.insert(info.end(), service.begin(), service.end());
@@ -138,6 +142,14 @@ namespace hkdfguard {
                 out.data(), static_cast<DWORD>(out.size()), &result_len, 0);
             if (status != ERROR_SUCCESS || result_len != out.size()) {
                 throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "NCryptDeriveKey(raw secret) failed");
+            }
+            // At most two points of P-256 have an x-coordinate of zero, so a
+            // genuine Z is zero with negligible chance: a zero Z is a provider
+            // that reported success without writing - and a key derived from
+            // it would be computable from the payload alone (remediation
+            // KEK-10).
+            if (ct::CtAllZero(out.data(), out.size())) {
+                throw HkdfGuardError(HKDFGUARD_ERR_CRYPTO_ERROR, "NCryptDeriveKey(raw secret) returned no output");
             }
         }
 
@@ -313,9 +325,10 @@ namespace hkdfguard {
         NCRYPT_KEY_HANDLE kek_key,
         const std::string &service,
         const std::vector<uint8_t> &authenticated,
-        SecureBuffer<32> &wrapping_key_out) {
+        SecureBuffer<32> &wrapping_key_out,
+        std::string_view label) {
         StackStaging<kRevealStagingBytes> staging;
-        DeriveWrappingKey(provider, kek_key, service, authenticated, staging.get(), wrapping_key_out.span());
+        DeriveWrappingKey(provider, kek_key, service, authenticated, staging.get(), wrapping_key_out.span(), label);
     }
 
     void DeriveWrappingKey(
@@ -324,7 +337,8 @@ namespace hkdfguard {
         const std::string &service,
         const std::vector<uint8_t> &authenticated,
         Staging &staging,
-        std::span<uint8_t, 32> wrapping_key_out) {
+        std::span<uint8_t, 32> wrapping_key_out,
+        std::string_view label) {
         HKDFGUARD_REVEAL_PROBE(wrapping_key_out.data(), wrapping_key_out.size(), "K_wrap");
         if (authenticated.size() != kAuthenticatedLen) {
             throw HkdfGuardError(HKDFGUARD_ERR_INTERNAL_ERROR, "authenticated bytes have the wrong length");
@@ -385,10 +399,10 @@ namespace hkdfguard {
         HKDFGUARD_REVEAL_PROBE(z.data(), z.size(), "Z");
         std::ranges::reverse_copy(z_little_endian, z.begin());
 
-        // HKDF-SHA512(salt = the payload's salt, IKM = Z, info = prefix ||
+        // HKDF-SHA512(salt = the payload's salt, IKM = Z, info = label ||
         // service || authenticated) -> the 32-byte AES-256-GCM wrapping key,
         // written straight into the caller's buffer.
-        std::vector<uint8_t> info = BuildHkdfInfo(service, authenticated);
+        std::vector<uint8_t> info = BuildHkdfInfo(label, service, authenticated);
         HkdfSha512(staging, salt_copy, kSaltLen, z.data(), z.size(), info, wrapping_key_out);
     }
 } // namespace hkdfguard

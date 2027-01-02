@@ -1339,6 +1339,11 @@ int RunTests() {
             {L"S-1-5-1", "create_kek rejects NT AUTHORITY\\DIALUP (S-1-5-1)"},
             {L"S-1-5-1000", "create_kek rejects NT AUTHORITY\\OTHER ORGANIZATION (S-1-5-1000)"},
             {L"S-1-5-64-36", "create_kek rejects NT AUTHORITY\\Cloud Account Authentication (S-1-5-64-36)"},
+            {L"S-1-5-64-32", "create_kek rejects Microsoft account authentication (S-1-5-64-32)"},
+            {L"S-1-18-3", "create_kek rejects Fresh public key identity (S-1-18-3)"},
+            {L"S-1-18-4", "create_kek rejects Key trust identity (S-1-18-4)"},
+            {L"S-1-18-5", "create_kek rejects Key property MFA (S-1-18-5)"},
+            {L"S-1-18-6", "create_kek rejects Key property attestation (S-1-18-6)"},
         };
         for (const BroadPrincipal &p: broad) {
             hkdfguard::SetTestKeyUseGroupsOverride(std::vector<std::wstring>{p.sid});
@@ -1368,8 +1373,11 @@ int RunTests() {
         Check(over_broad(L"S-1-5-21-1-2-3-513") && over_broad(L"S-1-5-21-1-2-3-514") &&
                   over_broad(L"S-1-5-21-1-2-3-515"),
               "IsOverBroadSid: any domain's Users, Guests and Computers (RIDs 513, 514, 515)");
-        Check(!over_broad(L"S-1-5-21-1-2-3-512") && !over_broad(L"S-1-5-21-1-2-3-1001") && !over_broad(L"S-1-18-3"),
-              "IsOverBroadSid: Domain Admins, an ordinary group and S-1-18-3 are not over-broad");
+        Check(over_broad(L"S-1-18-3") && over_broad(L"S-1-18-6") && over_broad(L"S-1-5-64-32"),
+              "IsOverBroadSid: the key-trust identities (S-1-18-3 to -6) and Microsoft account authentication "
+              "(S-1-5-64-32), each every account that logged on that way");
+        Check(!over_broad(L"S-1-5-21-1-2-3-512") && !over_broad(L"S-1-5-21-1-2-3-1001") && !over_broad(L"S-1-18-7"),
+              "IsOverBroadSid: Domain Admins, an ordinary group and an unlisted S-1-18 SID are not over-broad");
     }
 
     // A new KEK's DACL must be exactly what ApplyKeyAcl wrote, as the
@@ -2131,6 +2139,87 @@ int RunTests() {
               "open_file: a non-UTF-8 path is reported before the size probe");
     }
 
+    // ---- 24a2. Wrapped secrets: hkdfguard_wrap_secret and _unwrap_secret. ----
+    // The arguments first, at any privilege level: every one is judged before
+    // a provider is reached (kServiceNoKek has no KEK), in the DEK functions'
+    // order.
+    {
+        const std::vector<uint8_t> password = {'h', 'u', 'n', 't', 'e', 'r', '2', 0x00, 0xFF};
+        const auto password_len = static_cast<int32_t>(password.size());
+        std::vector<uint8_t> buf(HKDFGUARD_SECRET_WRAPPED_MAX_LEN, 0xAA);
+        const auto wrap_as = [&](const char* name, int32_t secret_len) {
+            const std::vector<uint8_t> longest(HKDFGUARD_SECRET_MAX_LEN + 1, 'x');
+            int32_t len = static_cast<int32_t>(buf.size());
+            return hkdfguard_wrap_secret(kServiceNoKek, name, longest.data(), secret_len, buf.data(), &len);
+        };
+        int32_t probe = 0;
+        rc = hkdfguard_wrap_secret(kServiceNoKek, "db.password", password.data(), password_len, nullptr, &probe);
+        Check(rc == HKDFGUARD_ERR_BUFFER_TOO_SMALL && probe == HKDFGUARD_SECRET_WRAPPED_MAX_LEN,
+              "wrap_secret: a size probe reports HKDFGUARD_SECRET_WRAPPED_MAX_LEN without a provider");
+        probe = 0;
+        rc = hkdfguard_unwrap_secret(kServiceNoKek, "db.password", buf.data(), 7, nullptr, &probe);
+        Check(rc == HKDFGUARD_ERR_BUFFER_TOO_SMALL && probe == HKDFGUARD_SECRET_MAX_LEN,
+              "unwrap_secret: a size probe reports HKDFGUARD_SECRET_MAX_LEN before the payload is parsed");
+        probe = 0;
+        rc = hkdfguard_open_secret_file("C:\\hkdfguard-no-such-dir\\absent.pass", nullptr, &probe);
+        Check(rc == HKDFGUARD_ERR_BUFFER_TOO_SMALL && probe == HKDFGUARD_SECRET_WRAPPED_MAX_LEN,
+              "open_secret_file: a size probe reports HKDFGUARD_SECRET_WRAPPED_MAX_LEN without opening the file");
+        Check(wrap_as("db.password", 0) == HKDFGUARD_ERR_INVALID_ARGUMENT &&
+                  wrap_as("db.password", HKDFGUARD_SECRET_MAX_LEN + 1) == HKDFGUARD_ERR_INVALID_ARGUMENT &&
+                  wrap_as("db.password", -1) == HKDFGUARD_ERR_INVALID_ARGUMENT,
+              "wrap_secret: a secret of no bytes, or over 256, is an argument error");
+        const std::string name65(HKDFGUARD_SECRET_NAME_MAX_LEN + 1, 'a');
+        bool names_refused = wrap_as(nullptr, 1) == HKDFGUARD_ERR_INVALID_ARGUMENT;
+        for (const char* bad : {"", "Db.password", "db/password", "db password", "db@password", "d\xC3\xA9", name65.c_str()}) {
+            names_refused = wrap_as(bad, 1) == HKDFGUARD_ERR_INVALID_ARGUMENT && names_refused;
+        }
+        Check(names_refused, "wrap_secret: a name that is null, empty, too long, or has any other character is refused");
+        Check(wrap_as(std::string(HKDFGUARD_SECRET_NAME_MAX_LEN, 'a').c_str(), 1) == HKDFGUARD_ERR_KEK_NOT_FOUND,
+              "wrap_secret: a 64-byte name gets as far as the missing KEK");
+
+        // Against the real KEK: every length at the edges, one size.
+        bool round_trips = true;
+        bool one_size = true;
+        std::vector<uint8_t> payload(HKDFGUARD_SECRET_WRAPPED_MAX_LEN);
+        for (const size_t n : {size_t{1}, size_t{2}, size_t{31}, size_t{32}, size_t{255}, size_t{256}}) {
+            std::vector<uint8_t> secret(n);
+            for (size_t i = 0; i < n; ++i) secret[i] = static_cast<uint8_t>(0xFF - i);
+            int32_t len = static_cast<int32_t>(payload.size());
+            rc = hkdfguard_wrap_secret(kService, "db.password", secret.data(), static_cast<int32_t>(n), payload.data(), &len);
+            one_size = rc == HKDFGUARD_OK && len == HKDFGUARD_SECRET_WRAPPED_MAX_LEN && one_size;
+            std::vector<uint8_t> out(HKDFGUARD_SECRET_MAX_LEN, 0xAA);
+            int32_t out_len = static_cast<int32_t>(out.size());
+            rc = hkdfguard_unwrap_secret(kService, "db.password", payload.data(), len, out.data(), &out_len);
+            round_trips = rc == HKDFGUARD_OK && std::cmp_equal(out_len, n) &&
+                          std::equal(secret.begin(), secret.end(), out.begin()) && round_trips;
+        }
+        CheckNeedsElevation(round_trips, "wrap_secret then unwrap_secret returns secrets of 1, 2, 31, 32, 255 and 256 bytes");
+        CheckNeedsElevation(one_size, "every wrapped secret is 366 bytes, whatever its length");
+
+        // The last payload opens only as itself.
+        const auto refused_as = [&](const char* svc, const char* name, std::vector<uint8_t> bytes, int32_t expected) {
+            std::vector<uint8_t> out(HKDFGUARD_SECRET_MAX_LEN, 0xAA);
+            int32_t out_len = static_cast<int32_t>(out.size());
+            const int32_t got = hkdfguard_unwrap_secret(svc, name, bytes.data(), static_cast<int32_t>(bytes.size()),
+                                                        out.data(), &out_len);
+            return got == expected && AllZero(out.data(), out.size()) && out_len == HKDFGUARD_SECRET_MAX_LEN;
+        };
+        CheckNeedsElevation(refused_as(kService, "db.password2", payload, HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED),
+                            "a secret does not open under another secret name, and the buffer is zeroed");
+        std::vector<uint8_t> tampered = payload;
+        tampered[hkdfguard::kHeaderLen + hkdfguard::kNonceLen + 100] ^= 1;
+        CheckNeedsElevation(refused_as(kService, "db.password", tampered, HKDFGUARD_ERR_PAYLOAD_AUTH_FAILED),
+                            "a secret with one padding bit changed fails authentication");
+        std::vector<uint8_t> cut(payload.begin(), payload.end() - 1);
+        Check(refused_as(kService, "db.password", cut, HKDFGUARD_ERR_PAYLOAD_MALFORMED), "a truncated secret is malformed");
+        Check(refused_as(kService, "db.password", wrapped, HKDFGUARD_ERR_PAYLOAD_MALFORMED),
+              "a wrapped DEK never opens as a secret");
+        std::vector<uint8_t> dek_out(HKDFGUARD_DEK_LEN);
+        int32_t dek_out_len = static_cast<int32_t>(dek_out.size());
+        rc = hkdfguard_unwrap_dek(kService, payload.data(), static_cast<int32_t>(payload.size()), dek_out.data(), &dek_out_len);
+        Check(rc == HKDFGUARD_ERR_PAYLOAD_MALFORMED, "a wrapped secret never opens as a DEK");
+    }
+
     // ---- 24b. The ECDH construction: Z = ECDH(KEK private key, H(salt)). ----
     //          First the pieces with no KEK - hash-to-curve against RFC
     //          9380's vectors, and the point gate - then, against the
@@ -2416,6 +2505,36 @@ int RunTests() {
         Check(rc == HKDFGUARD_OK && std::memcmp(from_file_dek.data(), dek.data(), HKDFGUARD_DEK_LEN) == 0,
               "bytes from open_file unwrap to the original DEK in a separate unwrap call");
 
+        // hkdfguard_open_secret_file: the same reader for a secret's file,
+        // each refusing the other's.
+        {
+            std::vector<uint8_t> secret_payload(HKDFGUARD_SECRET_WRAPPED_MAX_LEN);
+            int32_t len = static_cast<int32_t>(secret_payload.size());
+            const std::vector<uint8_t> secret(20, 's');
+            rc = hkdfguard_wrap_secret(kService, "ssl.certificate", secret.data(), static_cast<int32_t>(secret.size()),
+                                       secret_payload.data(), &len);
+            Check(rc == HKDFGUARD_OK, "test setup: wrap a secret for a file");
+            const std::string file = fileFor(L"cert.pass", secret_payload);
+            const auto open_secret = [](const std::string& path) {
+                OpenResult s{0, HKDFGUARD_SECRET_WRAPPED_MAX_LEN, std::vector<uint8_t>(HKDFGUARD_SECRET_WRAPPED_MAX_LEN, 0xAA)};
+                s.rc = hkdfguard_open_secret_file(path.c_str(), s.out.data(), &s.len);
+                return s;
+            };
+            OpenResult s = open_secret(file);
+            Check(s.rc == HKDFGUARD_OK && s.len == HKDFGUARD_SECRET_WRAPPED_MAX_LEN && s.out == secret_payload,
+                  "open_secret_file returns a wrapped secret's file exactly as stored");
+            expectFailure(file, HKDFGUARD_ERR_FILE_TOO_LONG, "a secret's file is too long to be a DEK's");
+            s = open_secret(good);
+            Check(s.rc == HKDFGUARD_ERR_FILE_TOO_SHORT && AllZero(s.out.data(), s.out.size()),
+                  "open_secret_file: a DEK's file is too short to be a secret's, and the buffer is zeroed");
+            s = open_secret(fileFor(L"plain.pass", secret));
+            Check(s.rc == HKDFGUARD_ERR_FILE_TOO_SHORT, "open_secret_file: a secret saved unwrapped is FILE_TOO_SHORT");
+            std::vector<uint8_t> longer = secret_payload;
+            longer.push_back(0);
+            s = open_secret(fileFor(L"long.pass", longer));
+            Check(s.rc == HKDFGUARD_ERR_FILE_TOO_LONG, "open_secret_file: a file one byte too long is FILE_TOO_LONG");
+        }
+
         // Plaintext-key size, and the sizes either side of it.
         expectFailure(fileFor(L"plain.key", std::vector<uint8_t>(HKDFGUARD_DEK_LEN, 0x42)),
                       HKDFGUARD_ERR_FILE_PLAINTEXT_KEY, "a DEK-sized (32-byte) file is reported as a plaintext key");
@@ -2447,6 +2566,25 @@ int RunTests() {
                           "32 bytes ending in LF, + LF, are a plaintext key (no trimming)");
             expectFailure(fileFor(L"rawsplf.key", with(ends_space, {0x0A})), HKDFGUARD_ERR_FILE_PLAINTEXT_KEY,
                           "32 bytes ending in a space, + LF, are a plaintext key (no trimming)");
+            // A reader holding a byte-range lock can't hide one: the read
+            // that would tell fails, and that is FILE_IO, not TOO_SHORT.
+            {
+                const std::string locked = fileFor(L"rawlocked.key", with(raw_dek, {0x0A}));
+                HANDLE holder = CreateFileA(locked.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                            FILE_ATTRIBUTE_NORMAL, nullptr);
+                OVERLAPPED at{};
+                const bool held = holder != INVALID_HANDLE_VALUE &&
+                                  LockFileEx(holder, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD,
+                                             MAXDWORD, &at);
+                Check(held, "test setup: another handle holds an exclusive lock on a raw DEK + LF");
+                expectFailure(locked, HKDFGUARD_ERR_FILE_IO,
+                              "a plaintext key behind a byte-range lock is FILE_IO, not FILE_TOO_SHORT");
+                if (held) {
+                    OVERLAPPED again{};
+                    UnlockFileEx(holder, 0, MAXDWORD, MAXDWORD, &again);
+                }
+                if (holder != INVALID_HANDLE_VALUE) CloseHandle(holder);
+            }
             expectFailure(fileFor(L"rawcr.key", with(raw_dek, {0x0D})), HKDFGUARD_ERR_FILE_TOO_SHORT,
                           "32 bytes + CR alone (33 bytes) are just too short");
             expectFailure(fileFor(L"rawlflf.key", with(raw_dek, {0x0A, 0x0A})), HKDFGUARD_ERR_FILE_TOO_SHORT,
@@ -2986,6 +3124,27 @@ int RunTests() {
                 Skip("a file reached through a directory symbolic link is refused (needs SeCreateSymbolicLinkPrivilege)");
             } else {
                 Check(false, "test setup: create a directory symbolic link");
+            }
+
+            // A hard link is not a reparse point, and its name is inside
+            // this folder, so only the link count gives it away (remediation
+            // KEY-9). Both names are refused while there are two, and the
+            // original opens again once the link is gone.
+            {
+                const std::string original = fileFor(L"linked.key", wrapped);
+                const std::wstring original_w = dir + L"\\linked.key";
+                const std::wstring hard_link = dir + L"\\hardlink.key";
+                if (CreateHardLinkW(hard_link.c_str(), original_w.c_str(), nullptr)) {
+                    expectFailure(ToUtf8(hard_link), HKDFGUARD_ERR_FILE_UNTRUSTED,
+                                  "a hard link to a key file is refused");
+                    expectFailure(original, HKDFGUARD_ERR_FILE_UNTRUSTED,
+                                  "a key file that has a second name (a hard link) is refused by either name");
+                    DeleteFileW(hard_link.c_str());
+                    r = open(original);
+                    Check(r.rc == HKDFGUARD_OK && r.out == wrapped, "the same file opens once the hard link is gone");
+                } else {
+                    Check(false, "test setup: create a hard link");
+                }
             }
 
             // A SUBST drive aliases a directory; the handle's canonical path

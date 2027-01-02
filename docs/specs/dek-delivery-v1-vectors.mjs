@@ -18,77 +18,11 @@
 // Re-run only when the spec changes:
 //
 //   node docs/specs/dek-delivery-v1-vectors.mjs > docs/specs/dek-delivery-v1-vectors.json
-import { execFileSync } from "node:child_process";
+import { createCipheriv, createDecipheriv, createHmac, decapsulate, verify } from "node:crypto";
 import {
-  createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, decapsulate, verify,
-} from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-const OPENSSL = process.env.OPENSSL || "openssl";
-const version = execFileSync(OPENSSL, ["version"]).toString().trim();
-const [major, minor] = version.split(" ")[1].split(".").map(Number);
-if (major < 3 || (major === 3 && minor < 5)) throw new Error(`needs OpenSSL 3.5 or later, found: ${version}`);
-
-const work = mkdtempSync(join(tmpdir(), "dek-delivery-vectors-"));
-process.on("exit", () => rmSync(work, { recursive: true, force: true }));
-let fileCounter = 0;
-const tmp = (bytes) => { const p = join(work, `f${fileCounter++}`); if (bytes) writeFileSync(p, bytes); return p; };
-const openssl = (...args) => execFileSync(OPENSSL, args, { stdio: ["ignore", "pipe", "pipe"] });
-
-const hex = (b) => Buffer.from(b).toString("hex");
-const sha256 = (b) => createHash("sha256").update(b).digest();
-const shake256 = (b, len) => createHash("shake256", { outputLength: len }).update(b).digest();
-const u16le = (n) => { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; };
-const u32be = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
-const u64le = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
-const seq = (len, start) => Buffer.from(Array.from({ length: len }, (_, i) => (start + i) & 0xff));
-
-// ---- Sizes (spec §4.1) ----
-const EK_LEN = 1568, SIGNER_PK_LEN = 2592, KEM_CT_LEN = 1568, SIG_LEN = 4627, SPKI_PREFIX_LEN = 22;
-// The DER SubjectPublicKeyInfo prefix for id-ml-dsa-87 (RFC 9881; spec §8.5).
-const ML_DSA_87_SPKI_PREFIX = Buffer.from("30820a32300b060960864801650304031303820a2100", "hex");
-
-// ---- Keys, from seeds, by OpenSSL ----
-function kemKey(seed) {
-  const pem = tmp();
-  openssl("genpkey", "-algorithm", "ML-KEM-1024", "-pkeyopt", `hexseed:${hex(seed)}`, "-out", pem);
-  const pubPem = tmp();
-  openssl("pkey", "-in", pem, "-pubout", "-out", pubPem);
-  const der = openssl("pkey", "-in", pem, "-pubout", "-outform", "DER");
-  if (der.length !== SPKI_PREFIX_LEN + EK_LEN) throw new Error("unexpected ML-KEM-1024 SPKI length");
-  return { pem, pubPem, ek: der.subarray(SPKI_PREFIX_LEN), node: createPrivateKey(readFileSync(pem)) };
-}
-function dsaKey(seed) {
-  const pem = tmp();
-  openssl("genpkey", "-algorithm", "ML-DSA-87", "-pkeyopt", `hexseed:${hex(seed)}`, "-out", pem);
-  const der = openssl("pkey", "-in", pem, "-pubout", "-outform", "DER");
-  if (der.length !== SPKI_PREFIX_LEN + SIGNER_PK_LEN) throw new Error("unexpected ML-DSA-87 SPKI length");
-  if (!der.subarray(0, SPKI_PREFIX_LEN).equals(ML_DSA_87_SPKI_PREFIX)) throw new Error("unexpected ML-DSA-87 SPKI prefix");
-  return { pem, der, pk: der.subarray(SPKI_PREFIX_LEN), node: createPublicKey({ key: der, format: "der", type: "spki" }) };
-}
-
-// ML-KEM-1024.Encaps(ek) with the randomness m fixed (FIPS 203 Algorithm 17's m).
-function encapsulate(kem, m) {
-  const ct = tmp(), ss = tmp();
-  openssl("pkeyutl", "-encap", "-pubin", "-inkey", kem.pubPem, "-out", ct, "-secret", ss, "-pkeyopt", `hexikme:${hex(m)}`);
-  const out = { ct: readFileSync(ct), ss: readFileSync(ss) };
-  // Cross-check with Node's own decapsulation.
-  if (!decapsulate(kem.node, out.ct).equals(out.ss)) throw new Error("decapsulation disagrees");
-  return out;
-}
-
-// ML-DSA-87.Sign, deterministic variant (rnd = 0^32), pure, with `ctx`.
-function sign(signer, message, ctx = Buffer.alloc(0)) {
-  const args = ["pkeyutl", "-sign", "-inkey", signer.pem, "-in", tmp(message), "-rawin", "-pkeyopt", "deterministic:1"];
-  if (ctx.length) args.push("-pkeyopt", `hexcontext-string:${hex(ctx)}`);
-  return openssl(...args);
-}
-// The same, given only the 64-byte message representative mu.
-function signMu(signer, mu) {
-  return openssl("pkeyutl", "-sign", "-inkey", signer.pem, "-in", tmp(mu), "-rawin", "-pkeyopt", "deterministic:1", "-pkeyopt", "mu:1");
-}
+  dsaKey, encapsulate, generatedBy, hex, KEM_CT_LEN, kemKey, seq, sha256, shake256, SIG_LEN, sign,
+  SIGNER_PK_LEN, signMu, u16le, u32be, u64le,
+} from "./delivery-v1-vectors-common.mjs";
 
 // ---- The envelope (spec §4) ----
 const SIGN_LABEL = Buffer.concat([Buffer.from("hkdfguard-dek-delivery-v1", "ascii"), Buffer.from([0])]);
@@ -152,7 +86,7 @@ const longService = (() => {
 
 const out = {
   spec: "docs/specs/dek-delivery-v1.md",
-  generator: `docs/specs/dek-delivery-v1-vectors.mjs (Node ${process.versions.node} crypto / ${version.split(" ").slice(0, 2).join(" ")})`,
+  generator: generatedBy("docs/specs/dek-delivery-v1-vectors.mjs"),
   dek: hex(dek),
   delivery_key: { seed: hex(deliverySeed), ek: hex(kem.ek), id: hex(sha256(kem.ek)) },
   signer: {
@@ -286,7 +220,7 @@ invalid("sealed-for-another-service", "ENVELOPE_WRONG_SERVICE", resigned({ servi
 // Correctly signed, and wrong in time (the host's now, T and S are in `host`).
 invalid("expired", "ENVELOPE_EXPIRED", resigned({ createdAt: NOW - 1800, expiresAt: NOW }));
 invalid("not-yet-valid", "ENVELOPE_EXPIRED", resigned({ createdAt: NOW + 301, expiresAt: NOW + 900 }));
-invalid("lifetime-longer-than-the-policy-allows", "ENVELOPE_EXPIRED", resigned({ createdAt: NOW - 10, expiresAt: NOW - 10 + 3601 }));
+invalid("past-the-hosts-maximum-though-not-expired", "ENVELOPE_EXPIRED", resigned({ createdAt: NOW - 3600, expiresAt: NOW + 600 }));
 
 // Correctly signed over damaged ciphertext: only decryption can tell.
 // ML-KEM rejects implicitly, so the damaged KEM ciphertext yields another

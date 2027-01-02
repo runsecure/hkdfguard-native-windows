@@ -256,9 +256,11 @@ administrator.
   have their own gate.
 - The default `PreferTpm` fallback to software is a **design decision**:
   the policy is the administrator's to set. It falls back only when the TPM
-  is provably unusable for the service: the TPM provider cannot be opened,
-  the TPM reports no device (`TBS_E_TPM_NOT_FOUND`, `NTE_DEVICE_NOT_FOUND`),
-  or the TPM key was confirmed absent (`NTE_BAD_KEYSET`) and creating it
+  is provably unusable for the service: the TPM provider cannot be opened
+  with a status from the same allow-list (below), or TPM Base Services
+  confirm there is no TPM device (`Tbsi_GetDeviceInfo`); the TPM reports no
+  device (`TBS_E_TPM_NOT_FOUND`, `NTE_DEVICE_NOT_FOUND`); or the TPM key was
+  confirmed absent (`NTE_BAD_KEYSET`) and creating it
   failed, with the partly-created key successfully deleted. Creating it
   counts only when the failing step's status says the TPM can't hold the KEK
   at all (`src/tpm_status.h`: `NTE_NOT_SUPPORTED`, `NTE_BAD_ALGID`, the two
@@ -268,7 +270,12 @@ administrator.
   hardware backed). A busy, locked-out or not-ready TPM while creating, or a
   property it couldn't report, fails the create with
   `HKDFGUARD_ERR_PROVIDER_ERROR` instead of leaving a permanent software KEK
-  (remediation KEK-8; owner decision, 2026-12-18). Internally these
+  (remediation KEK-8; owner decision, 2026-12-18). The same holds for a
+  provider that can't be opened at all: a TPM that is there but not ready,
+  TBS still starting, or any other status off the allow-list fails the
+  create, the wrap and the existence check with
+  `HKDFGUARD_ERR_PROVIDER_ERROR` (remediation KEK-9), in both payload
+  versions. Internally these
   are the only failures thrown as `TpmUnusableError`; the public code is
   still `HKDFGUARD_ERR_PROVIDER_ERROR`. Everything else propagates, including an
   *existing* TPM KEK that fails property verification, any other error while
@@ -543,7 +550,12 @@ use) are still granted by *name*, now restricted to local groups.
   (2026-10-07: the same source gains speculation barriers in the linked
   runtime on both). The workflow's install branch has not yet run on a
   hosted runner. ARM64 builds still get no shadow-stack or EH-continuation
-  equivalent.
+  equivalent. DLL search: `HkdfGuard.dll` imports from System32 only
+  (`/DEPENDENTLOADFLAG:0x800`), and `hkdfguard.exe` from its own folder and
+  System32 only (`0xA00`), then restricts every later load to System32
+  (`SetDefaultDllDirectories`) before it reads its arguments, so neither
+  loads a DLL from the current folder or `PATH` (remediation BLD-1, CLI-7).
+  `Build-Dist.ps1` checks both flags.
 - Only one TPM vendor/firmware has been exercised (section 4); other
   Platform Crypto Provider backends may exhibit different quirks. Payload
   version 2's TPM KEK (section 17), an HMAC-SHA-256 key in the Platform
@@ -558,12 +570,17 @@ use) are still granted by *name*, now restricted to local groups.
   (`tests/v2_provider_probe.cpp`) and the suites on one before relying on it
   there.
 - Release binaries and MSIs are Authenticode-signed through Azure Artifact
-  Signing (`scripts/ArtifactSigning.ps1`), by a release-workflow job in the
-  "release" environment that signs in to Azure over OIDC: no signing
-  certificate or password is stored in the repository. There is no unsigned
+  Signing (`scripts/ArtifactSigning.ps1`), by a job of
+  `.github/workflows/sign.yml` in the "release" environment that signs in to
+  Azure over OIDC: no signing certificate or password is stored in the
+  repository. `release.yml` runs as the tagged commit holds it, so it calls
+  `sign.yml` at the default branch, which holds the tag-signature check, and
+  Azure's federated credential matches only `sign.yml` at `main`
+  (`job_workflow_ref`), so no other workflow can obtain a signing token. There is no unsigned
   fallback - a release whose signing fails is not published. Every release
   also gets a GitHub build provenance attestation for the signed files
-  (`gh attestation verify`), which needs a public repository or GitHub
+  (`gh attestation verify` with `--signer-workflow` and `--source-ref`, as the
+  admin guide gives it), which needs a public repository or GitHub
   Enterprise Cloud. Workflow actions are pinned to commit SHAs, and values a
   tag can influence reach scripts only through environment variables.
 
@@ -685,8 +702,11 @@ administrators and SYSTEM are trusted anyway. Specifically:
 - **Bypasses:** an administrator with `SeDebugPrivilege` enabled, SYSTEM and
   kernel code all get past it.
 - **Later threads:** a thread created after the call gets the token's
-  default DACL, so its registers are readable by the same account; the
-  process memory is not. The test pins this. The token default DACL is
+  default DACL, so the same account can read its registers and redirect its
+  execution. Redirecting a thread runs that account's code in this process,
+  so the process memory, keys included, is exposed through such a thread
+  even though the process DACL refuses a direct read. The test pins the
+  DACL. Strict mode (below) closes this. The token default DACL is
   deliberately left alone, because it applies to every unnamed object the
   host creates. Hosts should call the function again after starting worker
   threads.
@@ -968,8 +988,11 @@ a KEK.
 
 - **What isn't checked.** Folders that intermediate links point into are not
   walked: links anywhere in the path are refused outright, before anything
-  is opened through them. Neither are hard-link siblings: they share the
-  file's own ACL, which is checked.
+  is opened through them. A file with more than one name (a hard link) is
+  refused as `HKDFGUARD_ERR_FILE_UNTRUSTED` (remediation KEY-9): a link made
+  inside a key root to a key file kept elsewhere on the volume shares that
+  file's trusted ACL, and its name is inside the root, so no other check
+  would see it.
 - **Links to shares, verified 2026-10-19.** On this machine an unprivileged
   junction to `\??\UNC\...` or `\??\GLOBALROOT\Device\Mup\...` is stored by
   NTFS but refused by Windows on every open (`ERROR_INVALID_REPARSE_DATA`).
@@ -986,6 +1009,12 @@ a KEK.
   handle the payload is read through. Restricting read access to the key file
   (`wrap --group`) and its folder limits who can do it. Test 24c checks that
   an unacknowledged batch oplock is refused within a bounded time.
+- **Replacing a held file (2026-12-30).** The same reader can make `wrap --force`,
+  `rewrap` and the delivery store fail to replace the file, but never hang. A
+  replacing rename waits for an oplock break and has no
+  `FILE_COMPLETE_IF_OPLOCKED`, so it is cancelled after one second
+  (`SetRenameInformation`) and reported as a sharing violation, with the old
+  file left whole. `test_cli_unit` checks it.
 - **Window between check and read.** A folder's ACL could in principle be
   widened between the check and the read, but only by someone who already
   holds `WRITE_DAC` on it, which is what was just checked for.
@@ -1136,9 +1165,21 @@ payload format change is needed.
   group can create files and folders in a key folder. They are owned by that member,
   who is not trusted, so they are refused; it lets them clutter the folder, not
   substitute a key file.
+- **Nested members can hold the key folder's writer lock.** `.hkdfguard.lock` grants
+  read to each deployer group, which is all `LockFileEx` needs, and Windows grants a
+  group's ACE to members of nested groups too. Such a member can hold the lock, so every
+  `wrap --force` and `rewrap` in that folder fails after 30 seconds for as long as they
+  keep it. Nothing can be substituted that way. Accepted (owner decision, 2026-12-29,
+  remediation CLI-6): granting the resolved direct members instead would need the lock
+  rebuilt whenever membership changes. `setup-key-dir` creates the lock as
+  Administrators, and a lock anyone else can open is refused.
 - **The delivery state directory** still trusts the deployer groups fully, as its
   installer ACL grants them Modify. A member of a nested group could delete or rewrite
-  a service's replay state there. That is tracked separately from KEY-1.
+  a service's replay state there. That is tracked separately from KEY-1. Such a member's
+  own delivery creates the service's `state\<service>.lock` owned by them, which the
+  trust check refuses; that delivery fails, and the lock it created is deleted again, so
+  it doesn't refuse every later delivery for the service (remediation DEL-9). A lock that
+  was already there and can't be trusted is still refused and left for an administrator.
 - **Removed deployers.** Key files owned by a deployer who leaves the group stop being
   trusted. Redeploy them under a current deployer before removing one.
 
@@ -1401,6 +1442,19 @@ without the checks being run for it. The identity now also holds:
   `SecurityImpersonation` or above. An identification-level (or anonymous) token is
   never the identity of one that can act, so it can't reach a warm session, and its own
   open fails with `HKDFGUARD_ERR_KEK_ACCESS_DENIED` (spec §5.2 step 3.8).
+
+  **A client impersonated by reference (remediation AEAD-11).** A named-pipe, RPC or
+  ALPC client that connects with `SECURITY_CONTEXT_TRACKING` is impersonated through its
+  own token, not a copy. The level it allowed is kept on the thread. Verified on build
+  26300: through the pseudo-handles, such a token reads as `TokenPrimary` at
+  identification level as well as at impersonation level, so the token alone would say
+  "can act". When the effective token is a primary token and the thread is impersonating
+  (a query of the `GetCurrentThreadToken()` pseudo-handle succeeds), the level is read
+  from a real `OpenThreadToken` handle, which Windows copies at the thread's level. Only
+  this case opens a handle. An anonymous-level client's token can't be queried at all
+  (`ERROR_CANT_OPEN_ANONYMOUS`), so the call fails with `HKDFGUARD_ERR_INTERNAL_ERROR`
+  and nothing is shared. `test_aead` covers all three with a pipe client in the same
+  process.
 - **A SHA-256 digest of the token's access-relevant state**, over a tagged, counted
   encoding of: its groups with their attributes (enabled, deny-only, integrity), in the
   token's order; its restricting SIDs with their attributes; its enabled privileges, by
@@ -1408,6 +1462,38 @@ without the checks being run for it. The identity now also holds:
   and its AppContainer SID and capabilities. Two restricted tokens with different
   restricting SIDs, a token with a group disabled or set to deny-only, two AppContainers,
   and a token with a privilege enabled are each their own identity.
+- **More of that state, in the same digest (N-3 in the 27 December 2026 review).** On
+  build 26300, tokens that differed only in one of the first three below read as one
+  identity while Windows let one open a file and denied it to the other:
+  - whether the user's own SID is deny-only (`TOKEN_USER`'s attributes);
+  - whether the restricting SIDs apply to writes only (`WRITE_RESTRICTED`). This is bit
+    0x8 of `TOKEN_ACCESS_INFORMATION.Flags`, **a field Microsoft documents only as
+    reserved**;
+  - whether an AppContainer is a less-privileged one, which grants to ALL APPLICATION
+    PACKAGES don't reach: the attribute `WIN://NOALLAPPPKG` in `TokenSecurityAttributes`,
+    **also documented only as reserved**, so it is looked for by name and the buffer's
+    layout is not relied on (`TokenIsLessPrivilegedAppContainer`, in the SDK's header, fails
+    with `ERROR_INVALID_PARAMETER` on this build);
+  - its process trust level, user claims, device claims and device groups. **Not
+    verified on real tokens:** only a domain controller issues claims, and no token here
+    had any. Claims are encoded by content (`EncodeClaims`), tested on buffers built as
+    documented; one it can't interpret fails the call with `HKDFGUARD_ERR_INTERNAL_ERROR`;
+  - its mandatory policy (`TokenMandatoryPolicy`: no-write-up, new-process-min), which
+    decides whether it may write to an object labelled above its integrity level (added
+    from the 2026-12-29 review's info items).
+
+  A session's refresh token is checked against this identity when the session opens: the
+  identity is read before the token is opened, so another thread adjusting the shared
+  process token in between would otherwise cache a session whose refreshes run as
+  another identity. A mismatch fails the open with `HKDFGUARD_ERR_INTERNAL_ERROR`, and the
+  next call reads the identity again.
+
+  `test_aead`'s "narrower tokens" checks create the first three and fail if a Windows
+  build stops reporting them. If one did, those two tokens would share a session again;
+  nothing else would change. Still outside the identity: restricted claims (reserved) and
+  restricted device groups (`TokenRestrictedDeviceGroups` fails with
+  `ERROR_INVALID_PARAMETER` here), and other token attributes a conditional ACE could name,
+  such as a package identity (`WIN://SYSAPPID`).
 
 `TokenId` and `ModifiedId` stay out of the identity: a service impersonating its clients
 gets a new token object per call or connection, and keying sessions by it would make
@@ -1439,9 +1525,14 @@ already passed every check, so it gains no access it lacked.
 2026-12-16).** Every call queries `TokenStatistics`, which carries the token's
 `AuthenticationId`, `TokenId` and `ModifiedId`. The other queries (user, integrity
 level, AppContainer, groups, restricting SIDs, privileges, AppContainer SID and
-capabilities, token type and impersonation level) are made only when the thread's
+capabilities, access information, claims, device groups, token type and impersonation
+level) are made only when the thread's
 (`TokenId`, `ModifiedId`) differs from the one its last call saw
-(`src/aead_identity.cpp`, `ReadCallerIdentity`). This is sound because:
+(`src/aead_identity.cpp`, `ReadCallerIdentity`). The key also holds the thread's
+impersonation level when the token is impersonated by reference (AEAD-11, above). One
+token is then used at whatever level each client allowed, and an identification-level
+client of a token must not be served the answer cached for an impersonation-level client
+of the same token. This is sound because:
 
 - **`TokenId` names one token object.** It is a locally unique identifier, never reused
   before the next boot, so a different token on the thread (impersonating another
@@ -1451,10 +1542,11 @@ capabilities, token type and impersonation level) are made only when the thread'
   Verified on build 26300: lowering an impersonation token's integrity with
   `SetTokenInformation(TokenIntegrityLevel)` changed its `ModifiedId` and left its
   `TokenId` alone.
-- **The rest can't change without one of the two changing.** The user SID, the
-  restricting SIDs, the AppContainer SID and capabilities, the token type and the
-  impersonation level are fixed when a token is created; the integrity level, the
-  groups' attributes and the enabled privileges change only through
+- **The rest can't change without one of the two changing.** The user SID and its
+  attributes, the restricting SIDs, the AppContainer SID, capabilities and
+  less-privileged state, the token type and the impersonation level are fixed when a
+  token is created (except a level kept on the thread, which is part of the key); the integrity level, the groups' attributes, the enabled privileges
+  and the claims change only through
   `SetTokenInformation`, `AdjustTokenGroups` and `AdjustTokenPrivileges`, which update
   `ModifiedId`.
 
@@ -1542,6 +1634,14 @@ seams, so a broken search can't pass.
 
 **Residual risk.**
 
+- **Session limits are per process, not per caller.** `SessionMaxSessions` and
+  `SessionMaxWrappedSessions` count every identity's sessions together. In a service
+  that impersonates its clients, one authorised client can hold every slot by calling
+  once per `SessionIdleSeconds`, and each network logon of the same user is a new
+  identity, so a new session. Other callers then get
+  `HKDFGUARD_ERR_SESSION_LIMIT_REACHED` until a slot is free. Accepted (owner decision,
+  2026-12-29): a per-identity cap would diverge from the shared spec. A service exposed
+  to many clients should raise the limits or open sessions under its own identity.
 - **A cached DEK is in memory for the life of its session**, by design (ADR-0003). Locked
   pages keep it out of the page file, but not out of hibernation files, and not from the
   kernel, SYSTEM or an administrator. The VBS enclave mode that would (spec §7.5) is not
@@ -1577,13 +1677,23 @@ indistinguishable from one. The design is
 `docs/specs/dek-delivery-v1.md`, and the Windows specifics are
 `docs/specs/dek-delivery-v1-windows.md`.
 
+**Secrets.** `hkdfguard.exe protect --secret-envelope-*` holds a sealed secret to the same
+conditions, in the same order, and to one more: it was sealed under the secret name given
+(`docs/adr/0008-sealed-secrets.md`, `docs/specs/secret-delivery-v1.md`). Its magic, signing
+label and key-derivation label differ from an envelope's, so nothing made for one format is
+valid for the other. Its replay state is its own. The secret is wrapped under a label holding
+its name, so its payload opens under no other name and never as a DEK.
+
 **Verified** (`tests/test_delivery.cpp`, `tests/test_cli_delivery.ps1`,
 `fuzz_delivery_formats`):
 
 - **Vectors.** Every vector of `dek-delivery-v1-vectors.json` is reproduced byte for
   byte through CNG: key derivation from seeds, encapsulation, `K`, sealing, `M`, `mu`
   and signatures. `attach-signature` rebuilds the vector envelope from its unsigned form
-  and signature. Each invalid vector is refused with its own reason.
+  and signature. Each invalid vector is refused with its own reason. The vectors of
+  `secret-delivery-v1-vectors.json` are opened and refused the same way; Windows makes none.
+- **Time.** One rule for both formats, at each of its three boundaries: not from the
+  future, not past the sender's expiry, not as old as `DeliveryMaxEnvelopeLifetimeSeconds`.
 - **Order.** The order of checks holds with a counting fake KEK. An envelope refused
   at any of steps 1 to 7 makes no `LabeledKey` call. Each refusal writes exactly one
   2012 record with the right severity and leaves the replay state unchanged.
@@ -1594,10 +1704,14 @@ indistinguishable from one. The design is
   `FILE_MALFORMED`.
 - **Step 8 mapping.** The mapping is read-write while in use and no longer mapped
   afterwards (test seam `TestLastMapping`).
-- **Plaintext refusal.** `RequireSignedDelivery` refuses a plaintext DEK before it is
-  read, with event 2013. The policy rules of spec §6 hold, including that a requirement
-  without pins is invalid.
-- **Exports.** `HkdfGuard.dll` exports nothing new. The delivery sources are linked into
+- **Plaintext refusal.** `RequireSignedDelivery` refuses a plaintext DEK, and
+  `DeliveryRequireSignedSecrets` a plaintext secret, before it is read, with event 2013. The policy rules of spec §6 hold, including that a requirement
+  without pins is invalid, and that a value or subkey no part of the policy has is: a
+  misspelled requirement is refused, not ignored.
+- **The KEK used is named.** `wrap` and `protect` print the KEK's fingerprint and, with
+  `--fingerprint`, write and record nothing under any other. That is the operator's control
+  over `PreferTpm`'s software fallback, which is otherwise a design decision.
+- **Exports.** `HkdfGuard.dll` exports no delivery function. The delivery sources are linked into
   `hkdfguard.exe` and the tests only.
 - **File replacement.** Delivery files are replaced by renaming through the file's own
   handle relative to its folder handle (`NtSetInformationFile`, `RootDirectory`). A
@@ -1617,10 +1731,11 @@ indistinguishable from one. The design is
 
 **Residual risk.**
 
-- **`RequireSignedDelivery` binds the CLI only** (R6). An account allowed to call
-  `hkdfguard_wrap_dek` can still wrap a DEK of its choosing.
+- **`RequireSignedDelivery` and `DeliveryRequireSignedSecrets` bind the CLI only** (R6). An
+  account allowed to call `hkdfguard_wrap_dek` or `hkdfguard_wrap_secret` can still wrap a
+  DEK or secret of its choosing.
 - **A deployer can delete a service's replay state** (it must be able to write it).
-  Replay is then bounded by the envelope lifetime (`DeliveryMaxEnvelopeLifetimeSeconds`),
+  Replay is then bounded by the envelope's age (`DeliveryMaxEnvelopeLifetimeSeconds`),
   the pinned signature and the binding to this host's delivery key.
 - **A signer key must have no other use.** A KMS signing `mu` signs blind.
 - **The delivery folder must persist.** Losing it loses the delivery keys, and the
@@ -1674,7 +1789,7 @@ current KEK without it leaving protected memory and without changing its age. Th
 - **A re-wrap across key stores is visible** (spec 17.7, Linux F7).
   - Event 1016 names `old_provider` and is a warning when it differs from `provider`.
   - Under `PreferTpm`, the first Software KSP payload a process opens for a service that
-    also has a TPM KEK writes event 1017, once. Each service is probed at most once per
+    also has a TPM KEK writes event 1018, once. Each service is probed at most once per
     process, after the unwrap's transient secrets are wiped.
   - No policy blocks such payloads: `PreferTpm` hosts keep working while they migrate.
   - Tests: `test_aead_sessions` (lower provider, with a TPM) and `test_cli.ps1` 13c and

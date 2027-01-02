@@ -15,7 +15,7 @@
 #include "policy.h"
 #include "reveal_core.h"   // UnwrapCore
 #include "reveal_staging.h"
-#include "secure_buffer.h" // SecureZero
+#include "secure_buffer.h" // SecureZero, ScopedSecureZero
 #include "secure_pages.h"  // kMemProtLocked
 #include "service_name.h"  // NormalizeServiceInto
 #include "wall_clock.h"    // WallClockNow
@@ -23,6 +23,7 @@
 
 #include <windows.h>
 
+#include <array>
 #include <atomic>
 #include <climits> // INT_MAX
 #include <cstring>
@@ -234,7 +235,10 @@ namespace hkdfguard::aead {
             // lookup, the open and the publish make is of this copy, so a
             // caller changing its buffer meanwhile cannot make them disagree
             // (remediation AEAD-5).
-            const std::string key_bytes(key.bytes());
+            std::string key_bytes(key.bytes());
+            // Not secret (a path or a wrapped payload), but wiped like the
+            // stored copies (remediation AEAD-7).
+            const ScopedSecureZero wipe_copy(key_bytes.data(), key_bytes.size());
             if (key.kind == SessionKind::KeyFile && key_bytes.find('\0') != std::string::npos) {
                 // Shortened since its length was taken: the path the caller
                 // passed is no longer one string.
@@ -625,8 +629,12 @@ namespace hkdfguard::aead {
                 const size_t raw_len = plain_len + kOverhead;
                 auto *raw = reinterpret_cast<uint8_t *>(out) + (value_len - raw_len);
                 const PooledKey pooled(session->ActiveRegion(), algorithm, session->pool_lock, session->pool_free);
-                const std::span<uint8_t, kNonceLen> nonce(raw, kNonceLen);
+                // The nonce is made on this stack and copied out, never read
+                // back from `out`: two threads encrypting into one buffer (a
+                // caller's bug) could otherwise seal under one nonce twice.
+                std::array<uint8_t, kNonceLen> nonce{};
                 FillNonce(nonce);
+                std::memcpy(raw, nonce.data(), kNonceLen);
                 Seal(pooled.get(), nonce, std::span<const uint8_t>(aad, static_cast<size_t>(aad_len)),
                      std::span<const uint8_t>(plaintext, plain_len), raw + kNonceLen,
                      std::span<uint8_t, kTagLen>(raw + kNonceLen + plain_len, kTagLen));
@@ -679,6 +687,11 @@ namespace hkdfguard::aead {
             if ((aad == nullptr && aad_len > 0) || (value == nullptr && value_len > 0) ||
                 (out == nullptr && capacity > 0)) {
                 return fail(HKDFGUARD_ERR_INVALID_ARGUMENT);
+            }
+            // No value longer than encrypt can make: refused before a buffer
+            // the size of its decoding is allocated and zeroed.
+            if (std::cmp_greater(value_len, HKDFGUARD_AEAD_VALUE_LEN(HKDFGUARD_AEAD_MAX_PLAINTEXT_LEN))) {
+                return fail(HKDFGUARD_ERR_CIPHERTEXT_MALFORMED);
             }
             bool overlap = false;
             if (const int code = CheckPayloadArgument(key, out, capacity, overlap); code != HKDFGUARD_OK) {

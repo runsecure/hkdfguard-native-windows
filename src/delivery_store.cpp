@@ -2,17 +2,21 @@
 
 #include "../include/hkdfguard.h"
 #include "delivery_common.h" // Fail, Utf8, Win32Text, NotFound
+#include "delivery_crypto.h" // EncapsulationKeyIsValid
 #include "hkdf_errors.h"
 #include "key_file.h" // CheckObjectTrust, TrustScope
 #include "policy.h"   // LoadSecurityModel
 
 #include <windows.h>
+#include <aclapi.h> // SetSecurityInfo - resetting the key-management lock's DACL
 #include <bcrypt.h> // BCryptGenRandom - temporary file names
 #include <sddl.h>   // ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertSidToStringSidW
 
 #include <winternl.h> // IO_STATUS_BLOCK, FILE_INFORMATION_CLASS, RtlNtStatusToDosError
 
 #include <cstring>
+#include <memory>
+#include <system_error>
 #include <thread>
 
 // ntdll's, documented (ntifs.h) but not declared by winternl.h: the rename
@@ -32,6 +36,9 @@ namespace hkdfguard::delivery {
         constexpr wchar_t kKeyManagementLockName[] = L".lock";
         constexpr std::chrono::milliseconds kLockWait{30'000};
         constexpr std::chrono::milliseconds kLockPoll{50};
+        // How long a replacing rename may wait for an oplock (SetRenameInformation).
+        // A holder that means to give it up does so in milliseconds.
+        constexpr DWORD kRenameWaitMs = 1'000;
         constexpr ULONG kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 #ifdef HKDFGUARD_ENABLE_TEST_POLICY_OVERRIDE
@@ -54,6 +61,31 @@ namespace hkdfguard::delivery {
         std::string HowToCreate() {
             return "Repair HkdfGuard, which creates both, or run `hkdfguard setup-delivery-dirs` from an elevated "
                    "prompt";
+        }
+
+        // OpenRelative for an existing file someone else can read, so could
+        // hold an oplock on: a deployer can read the delivery key files and
+        // everything in state\. FILE_COMPLETE_IF_OPLOCKED makes an oplock
+        // break the holder never acknowledges a sharing violation instead of
+        // a wait that lasts as long as they like, and a sharing violation is
+        // retried briefly, for a backup or scanning tool that has the file
+        // open for a moment, as key_file.cpp does for key files (remediation
+        // DEL-4, KEY-3). So a deployer can make an administrator's command
+        // fail, never hang. The error is the last open's.
+        bool OpenUnheld(HANDLE parent, const std::wstring &name, ACCESS_MASK access, ULONG share, ULONG disposition,
+                        ULONG options, PSECURITY_DESCRIPTOR sd, Handle &out, DWORD &error) {
+            constexpr int kSharingRetries = 3;
+            constexpr auto kSharingRetryDelay = std::chrono::milliseconds(50);
+            for (int attempt = 0;; ++attempt) {
+                if (OpenRelative(parent, name, access, share, disposition, options | FILE_COMPLETE_IF_OPLOCKED, sd, out,
+                                 error)) {
+                    return true;
+                }
+                if (error != ERROR_SHARING_VIOLATION || attempt == kSharingRetries) {
+                    return false;
+                }
+                std::this_thread::sleep_for(kSharingRetryDelay);
+            }
         }
 
         // `handle` is a regular file, not a folder and not a reparse point
@@ -146,6 +178,13 @@ namespace hkdfguard::delivery {
                 why = "it could not be put in place: " + Win32Text(error);
                 return error;
             }
+            // Flushed again now that it has its final name, so the rename
+            // itself reaches storage, as spec 5.3 asks ("fsync of the
+            // directory"; on NTFS the handle's flush commits the metadata
+            // change too). Best effort: the file is already in place, and
+            // reporting failure now would say a delivery wasn't recorded when
+            // it was (remediation DEL-6).
+            static_cast<void>(FlushFileBuffers(file.get()));
             return ERROR_SUCCESS;
         }
 
@@ -154,8 +193,8 @@ namespace hkdfguard::delivery {
         bool RemoveChild(HANDLE folder, const std::wstring &name, std::string &why) {
             Handle file;
             DWORD error = 0;
-            if (!OpenRelative(folder, name, DELETE, kShareAll, FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr, file,
-                              error)) {
+            if (!OpenUnheld(folder, name, DELETE, kShareAll, FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr, file,
+                            error)) {
                 if (NotFound(error)) {
                     return false;
                 }
@@ -213,6 +252,33 @@ namespace hkdfguard::delivery {
             return sddl;
         }
 
+        // The names in the folder open as `folder`, which must have been
+        // opened with FILE_LIST_DIRECTORY. Read through the handle: nothing
+        // is looked up by path. Returns the Win32 error.
+        DWORD ListFolder(HANDLE folder, std::vector<std::wstring> &names) {
+            // Aligned for the FILE_ID_BOTH_DIR_INFO records it receives.
+            std::vector<uint64_t> buffer(64 * 1024 / sizeof(uint64_t));
+            const auto *const bytes = reinterpret_cast<const uint8_t *>(buffer.data());
+            FILE_INFO_BY_HANDLE_CLASS from = FileIdBothDirectoryRestartInfo;
+            while (GetFileInformationByHandleEx(folder, from, buffer.data(),
+                                                static_cast<DWORD>(buffer.size() * sizeof(uint64_t)))) {
+                from = FileIdBothDirectoryInfo;
+                size_t offset = 0;
+                while (true) {
+                    const auto *entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO *>(bytes + offset);
+                    if ((entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                        names.emplace_back(entry->FileName, entry->FileNameLength / sizeof(wchar_t));
+                    }
+                    if (entry->NextEntryOffset == 0) {
+                        break;
+                    }
+                    offset += entry->NextEntryOffset;
+                }
+            }
+            const DWORD error = GetLastError();
+            return error == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : error;
+        }
+
         std::wstring KeyFileName(const std::string &service, bool previous) {
             return Wide(service) + (previous ? L".dk-prev" : L".dk");
         }
@@ -234,11 +300,39 @@ namespace hkdfguard::delivery {
         info->RootDirectory = folder;
         info->FileNameLength = static_cast<DWORD>(name_bytes);
         std::memcpy(info->FileName, name.data(), name_bytes);
-        IO_STATUS_BLOCK io{};
-        const NTSTATUS status =
-            NtSetInformationFile(handle, &io, info, static_cast<ULONG>(buffer.size()),
-                                 static_cast<FILE_INFORMATION_CLASS>(kFileRenameInformation));
-        return status < 0 ? RtlNtStatusToDosError(status) : ERROR_SUCCESS;
+        return SetRenameInformation(handle, info, static_cast<ULONG>(buffer.size()), kFileRenameInformation);
+    }
+
+    DWORD SetRenameInformation(HANDLE handle, void *info, ULONG length, ULONG information_class) {
+        // The handle is synchronous, so the call itself blocks. It runs on a
+        // thread of its own, which this one can cancel.
+        NTSTATUS status = 0;
+        std::thread worker;
+        try {
+            worker = std::thread([&status, handle, info, length, information_class] {
+                IO_STATUS_BLOCK io{};
+                status = NtSetInformationFile(handle, &io, info, length,
+                                              static_cast<FILE_INFORMATION_CLASS>(information_class));
+            });
+        } catch (const std::system_error &) {
+            return ERROR_NOT_ENOUGH_MEMORY; // no thread: nothing was renamed
+        }
+        const HANDLE thread = worker.native_handle();
+        DWORD wait = kRenameWaitMs;
+        while (WaitForSingleObject(thread, wait) == WAIT_TIMEOUT) {
+            // Asked again until the thread ends: a request made while it
+            // isn't waiting in the rename finds nothing to cancel.
+            static_cast<void>(CancelSynchronousIo(thread));
+            wait = 50;
+        }
+        worker.join();
+        // The rename may still have won the race with the cancel, so only its
+        // own status says what happened.
+        if (status >= 0) {
+            return ERROR_SUCCESS;
+        }
+        const DWORD error = RtlNtStatusToDosError(status);
+        return error == ERROR_OPERATION_ABORTED ? ERROR_SHARING_VIOLATION : error;
     }
 
     std::chrono::milliseconds LockWait() {
@@ -317,8 +411,8 @@ namespace hkdfguard::delivery {
         const std::string what = "delivery key file " + Utf8(path_ + L"\\" + name);
         Handle file;
         DWORD error = 0;
-        if (!OpenRelative(chain_.parent(), name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
-                          FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
+        if (!OpenUnheld(chain_.parent(), name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
+                        FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
             if (NotFound(error)) {
                 return std::nullopt;
             }
@@ -336,6 +430,12 @@ namespace hkdfguard::delivery {
         std::optional<DeliveryKeyFile> parsed = ParseKeyFile(bytes, why);
         if (!parsed.has_value()) {
             Fail(HKDFGUARD_ERR_FILE_MALFORMED, what + " is not one this tool wrote: " + why);
+        }
+        // As Linux checks it at this point. Without it `delivery-key show`,
+        // which never unseals the seed, could hand out a key nobody can seal to.
+        if (!EncapsulationKeyIsValid(parsed->ek)) {
+            Fail(HKDFGUARD_ERR_FILE_MALFORMED,
+                 what + " is not one this tool wrote: its encapsulation key is not a valid ML-KEM-1024 key");
         }
         return parsed;
     }
@@ -370,37 +470,57 @@ namespace hkdfguard::delivery {
 
     FileLock DeliveryDir::LockKeyManagement() const {
         const std::wstring path = path_ + L"\\" + kKeyManagementLockName;
+        const std::string what = "the key-management lock " + Utf8(path);
         const std::wstring sddl = KeyManagementLockSddl();
-        PSECURITY_DESCRIPTOR sd = nullptr;
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        PSECURITY_DESCRIPTOR raw_sd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &raw_sd, nullptr)) {
             Fail(HKDFGUARD_ERR_INTERNAL_ERROR, "the lock file's security descriptor could not be built");
+        }
+        const std::unique_ptr<void, decltype(&LocalFree)> sd(raw_sd, &LocalFree);
+        BOOL present = FALSE;
+        BOOL defaulted = FALSE;
+        PACL dacl = nullptr;
+        if (!GetSecurityDescriptorDacl(sd.get(), &present, &dacl, &defaulted) || !present || dacl == nullptr) {
+            Fail(HKDFGUARD_ERR_INTERNAL_ERROR, "the lock file's security descriptor has no DACL");
         }
         Handle file;
         DWORD error = 0;
-        const bool opened = OpenRelative(chain_.parent(), kKeyManagementLockName, GENERIC_READ, kShareAll, FILE_OPEN_IF,
-                                         FILE_NON_DIRECTORY_FILE, sd, file, error);
-        LocalFree(sd);
-        if (!opened) {
+        if (!OpenUnheld(chain_.parent(), kKeyManagementLockName, GENERIC_READ | READ_CONTROL | WRITE_DAC, kShareAll,
+                        FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, sd.get(), file, error)) {
             if (error == ERROR_ACCESS_DENIED) {
                 Fail(HKDFGUARD_ERR_KEK_ACCESS_DENIED,
                      "the delivery directory's key-management lock " + Utf8(path) +
                          " can't be opened by this account: only an elevated administrator manages delivery keys");
             }
-            Fail(HKDFGUARD_ERR_PROVIDER_ERROR, "the key-management lock " + Utf8(path) + ": " + Win32Text(error));
+            Fail(HKDFGUARD_ERR_PROVIDER_ERROR, what + ": " + Win32Text(error));
         }
-        const std::string what = "the key-management lock " + Utf8(path);
         RequireRegularFile(file.get(), what);
         CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::KekAdmins, what + " can't be trusted: it");
+        // The descriptor above applies only when this call creates the file.
+        // One that was already there - restored from a backup, or copied -
+        // can carry the directory's inherited ACL, which lets deployers read
+        // it, and a read handle is all LockFileEx needs to hold the lock
+        // against every administrator. CheckObjectTrust looks at writers
+        // only, so the DACL is set again here, on the handle, every time
+        // (remediation DEL-5). A handle opened before this keeps its access,
+        // so a lock already held this way still times out, once.
+        const DWORD set = SetSecurityInfo(file.get(), SE_FILE_OBJECT,
+                                          DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+                                          nullptr, dacl, nullptr);
+        if (set != ERROR_SUCCESS) {
+            Fail(HKDFGUARD_ERR_PROVIDER_ERROR, what + ": its permissions could not be reset: " + Win32Text(set));
+        }
         return Acquire(std::move(file), path, "the delivery directory's key-management lock");
     }
 
-    std::optional<StateDir> DeliveryDir::OpenStateIfPresent() const {
+    std::optional<StateDir> DeliveryDir::OpenStateIfPresent(bool to_list) const {
         StateDir state;
         state.path_ = path_ + L"\\" + kStateDirName;
         const std::string shown = Utf8(state.path_);
         DWORD error = 0;
-        if (!OpenRelative(chain_.parent(), kStateDirName, READ_CONTROL, kShareAll, FILE_OPEN, FILE_DIRECTORY_FILE,
-                          nullptr, state.handle_, error)) {
+        const ACCESS_MASK access = to_list ? READ_CONTROL | FILE_LIST_DIRECTORY : READ_CONTROL;
+        if (!OpenRelative(chain_.parent(), kStateDirName, access, kShareAll, FILE_OPEN, FILE_DIRECTORY_FILE, nullptr,
+                          state.handle_, error)) {
             if (NotFound(error)) {
                 return std::nullopt;
             }
@@ -438,13 +558,13 @@ namespace hkdfguard::delivery {
         return std::move(*state);
     }
 
-    std::optional<ReplayState> StateDir::ReadState(const std::string &service) const {
-        const std::wstring name = Wide(service) + L".state";
+    std::optional<ReplayState> StateDir::ReadState(const std::string &item) const {
+        const std::wstring name = Wide(item) + L".state";
         const std::string what = "replay state file " + Utf8(path_ + L"\\" + name);
         Handle file;
         DWORD error = 0;
-        if (!OpenRelative(handle_.get(), name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
-                          FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
+        if (!OpenUnheld(handle_.get(), name, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_OPEN,
+                        FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
             if (NotFound(error)) {
                 return std::nullopt;
             }
@@ -464,13 +584,13 @@ namespace hkdfguard::delivery {
         return parsed;
     }
 
-    void StateDir::WriteState(const std::string &service, const ReplayState &state) const {
-        const std::wstring name = Wide(service) + L".state";
+    void StateDir::WriteState(const std::string &item, const ReplayState &state) const {
+        const std::wstring name = Wide(item) + L".state";
         const std::vector<uint8_t> bytes = SerializeState(state);
         std::string why;
         if (WriteReplacing(handle_.get(), name, bytes, true, why) != ERROR_SUCCESS) {
             Fail(HKDFGUARD_ERR_PROVIDER_ERROR,
-                 "the envelope could not be recorded in " + Utf8(path_ + L"\\" + name) + ": " + why);
+                 "the delivery could not be recorded in " + Utf8(path_ + L"\\" + name) + ": " + why);
         }
     }
 
@@ -480,8 +600,31 @@ namespace hkdfguard::delivery {
         const std::string what = "delivery lock file " + Utf8(path);
         Handle file;
         DWORD error = 0;
-        if (!OpenRelative(handle_.get(), name, GENERIC_READ, kShareAll, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, nullptr,
-                          file, error)) {
+        // Opened if it is there, else created - in two steps, not one
+        // FILE_OPEN_IF, so this call knows whether the file is its own. A
+        // lock it created and can't trust is deleted again (remediation
+        // DEL-9): a nested member of a deployer group creates one it owns,
+        // which the trust check refuses, and left in place it would refuse
+        // every later delivery for the service until an administrator
+        // removed it. One that was already there is left alone: it isn't
+        // this call's to remove. Another process creating it between the two
+        // steps sends this one round again.
+        bool created = false;
+        for (int attempt = 0;; ++attempt) {
+            if (OpenUnheld(handle_.get(), name, GENERIC_READ, kShareAll, FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr,
+                           file, error)) {
+                break;
+            }
+            if (NotFound(error)) {
+                if (OpenUnheld(handle_.get(), name, GENERIC_READ | DELETE, kShareAll, FILE_CREATE,
+                               FILE_NON_DIRECTORY_FILE, nullptr, file, error)) {
+                    created = true;
+                    break;
+                }
+                if ((error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) && attempt < 3) {
+                    continue;
+                }
+            }
             if (error == ERROR_ACCESS_DENIED) {
                 Fail(HKDFGUARD_ERR_FILE_ACCESS_DENIED,
                      what + " can't be opened by this account. Whoever delivers an envelope must be able to write "
@@ -489,14 +632,43 @@ namespace hkdfguard::delivery {
             }
             Fail(HKDFGUARD_ERR_PROVIDER_ERROR, what + " could not be opened: " + Win32Text(error));
         }
-        RequireRegularFile(file.get(), what);
-        CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::DeliveryState, what + " can't be trusted: it");
+        try {
+            RequireRegularFile(file.get(), what);
+            CheckObjectTrust(file.get(), KeyFileObject::File, TrustScope::DeliveryState,
+                             what + " can't be trusted: it");
+        } catch (...) {
+            if (created) {
+                DeleteThroughHandle(file.get()); // best effort; the refusal stands either way
+            }
+            throw;
+        }
         return Acquire(std::move(file), path, "the delivery lock of service \"" + service + "\"");
     }
 
     std::vector<std::string> StateDir::RemoveServiceFiles(const std::string &service) const {
         std::vector<std::string> problems;
-        for (const std::wstring &name : {Wide(service) + L".state", Wide(service) + L".lock"}) {
+        std::vector<std::wstring> mine = {Wide(service) + L".state", Wide(service) + L".lock"};
+        // The secrets' states, by the names that are there: the secrets'
+        // names are not recorded anywhere else.
+        std::vector<std::wstring> names;
+        const DWORD error = ListFolder(handle_.get(), names);
+        if (error != ERROR_SUCCESS) {
+            problems.push_back(Utf8(path_) + " could not be listed: " + Win32Text(error) + ". Delete " + service +
+                               "@*.state there by hand");
+        }
+        for (const std::wstring &name : names) {
+            std::string narrow;
+            for (const wchar_t ch : name) {
+                // Outside ASCII, '?', which is in no name this library writes.
+                narrow.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+            }
+            // Names on NTFS keep their case but don't differ by it; only the
+            // lower-case spelling this library writes is taken as its own.
+            if (IsStateFileOf(service, narrow) && name != mine.front()) {
+                mine.push_back(name);
+            }
+        }
+        for (const std::wstring &name : mine) {
             std::string why;
             try {
                 RemoveChild(handle_.get(), name, why);
@@ -525,7 +697,7 @@ namespace hkdfguard::delivery {
                     problems.push_back(std::string(e.what()) + ". Delete it by hand");
                 }
             }
-            const std::optional<StateDir> state = dir->OpenStateIfPresent();
+            const std::optional<StateDir> state = dir->OpenStateIfPresent(/*to_list=*/true);
             if (state.has_value()) {
                 for (std::string &problem : state->RemoveServiceFiles(service)) {
                     problems.push_back(std::move(problem));

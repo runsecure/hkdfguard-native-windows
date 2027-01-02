@@ -3,7 +3,7 @@
 // KEK, writing the wrapped payload to a file, and retires (deletes) a KEK
 // once nothing needs it.
 //
-// Five subcommands, strictly separated:
+// The main subcommands, strictly separated:
 //
 //   provision --service-name|-sn <name>
 //       Calls hkdfguard_create_kek, which creates the KEK if it is missing
@@ -35,14 +35,29 @@
 //       Read-only: never creates or deletes a key.
 //
 //   wrap --key-file-path|-kf <path> --service-name|-sn <name> \
-//        (--dek-stdin | --dek-file <path>) [--group|-g <name>] [--force|-f]
+//        (--dek-stdin | --dek-file <path>) [--group|-g <name>] [--force|-f] \
+//        [--fingerprint|-fp <hex>]
 //       Calls hkdfguard_wrap_dek against the service's *existing* KEK and
 //       writes the wrapped payload to <path>. Never provisions a KEK - if
 //       none exists yet for this service, this fails with KEK_NOT_FOUND and
 //       a hint to run "provision" first. The DEK (32 raw bytes,
 //       base64-encoded) is read from stdin or a file, never from argv, so it
 //       is not visible to other processes via a command-line/process listing
-//       (e.g. a WMI query).
+//       (e.g. a WMI query). Prints the fingerprint of the KEK used; with
+//       --fingerprint, writes nothing unless it is that one.
+//
+//   protect --service-name|-sn <name> --secret-name|-sid <name> \
+//           (--secret-stdin | --secret-file <path>) [--base64] |
+//            --secret-envelope-stdin | --secret-envelope-file <path> \
+//           (--key-file-path|-kf <path> [--group|-g <name>] [--force|-f] |
+//            --stdout) [--fingerprint|-fp <hex>]
+//       `wrap` for a secret (a password, 1 to 256 bytes), bound to a secret
+//       name that must be given again to unwrap it. Calls
+//       hkdfguard_wrap_secret - or, for a sealed secret
+//       (docs/specs/secret-delivery-v1.md), the library's own delivery code -
+//       and writes the payload exactly as wrap writes its key file, or
+//       prints it as base64 for the caller to store. Never provisions a KEK,
+//       and the plaintext never comes from argv.
 //
 //   decrypt --key-file-path|-kf <path> --service-name|-sn <name> \
 //           --algorithm|-alg aesgcm256|chachapoly \
@@ -59,8 +74,8 @@
 //       and use the KEK.
 //
 // Calls into HkdfGuard.dll through its stable C ABI - hkdfguard_kek_exists,
-// hkdfguard_create_kek, hkdfguard_kek_fingerprint, hkdfguard_wrap_dek and
-// hkdfguard_decrypt - for everything it does with the KEK the policy selects. retire and status
+// hkdfguard_create_kek, hkdfguard_kek_fingerprint, hkdfguard_wrap_dek,
+// hkdfguard_wrap_secret and hkdfguard_decrypt - for everything it does with the KEK the policy selects. retire and status
 // need more than the ABI gives - one provider's key, and a delete - because
 // the ABI deliberately has no way to delete a key or address one provider's
 // copy. For a payload version 1 KEK they open the persisted key directly
@@ -126,7 +141,7 @@
 #include "delivery_policy.h" // EffectiveDeliveryKeyDir - setup-delivery-dirs
 #include "delivery_seal.h"   // SealUnsigned, SignEnvelope, AttachSignature
 #include "delivery_setup.h"  // SetUpDeliveryDirs - setup-delivery-dirs
-#include "delivery_store.h"  // RenameThroughHandle - rewrap's replacement of the key file
+#include "delivery_store.h"  // RenameThroughHandle, SetRenameInformation - replacing a key file
 #include "service_name.h"    // NormalizeService
 #include "status_names.h"    // StatusCodeName - decrypt's messages name the code
 #include "wire_format.h"     // kTotalLen
@@ -157,6 +172,7 @@
 #include <cwchar> // std::swprintf
 #include <exception>
 #include <cctype>
+#include <memory> // std::unique_ptr
 #include <optional>
 #include <span>
 #include <string>
@@ -169,11 +185,6 @@
 #pragma comment(lib, "advapi32.lib")
 
 
-// ntdll's, documented (ntifs.h) but not declared by winternl.h: wrap
-// --force's replacing rename (RenameReplacingPosix).
-extern "C" NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock,
-                                                        PVOID FileInformation, ULONG Length,
-                                                        FILE_INFORMATION_CLASS FileInformationClass);
 namespace {
     constexpr wchar_t kProgramName[] = L"hkdfguard";
     // Narrow twin of kProgramName, for the tool's narrow (std::string)
@@ -235,6 +246,15 @@ namespace {
         }
     };
 
+    // The TPM can't be searched for a KEK because it, or TPM Base Services,
+    // is turned off (tpm_status.h's IsNoUsableTpmStatus): a lasting state, in
+    // which the library uses the software key store under PreferTpm. A KEK may
+    // still be on the TPM, so this is never "absent": FindKeks and FindV2Keks
+    // pass it on unless their caller says what it does about it.
+    struct TpmTurnedOffError : CliError {
+        using CliError::CliError;
+    };
+
     // Renders a Win32 error code (from GetLastError(), or an NTSTATUS cast to
     // DWORD for a BCrypt failure) as a human-readable string.
     std::string FormatWin32Error(DWORD code) {
@@ -275,6 +295,9 @@ namespace {
         std::string serviceName;
     };
 
+    constexpr size_t kFingerprintLen = HKDFGUARD_KEK_FINGERPRINT_LEN;
+    using Fingerprint = std::array<uint8_t, kFingerprintLen>;
+
     struct WrapArgs {
         std::string keyFilePath;
         std::string serviceName;
@@ -286,12 +309,31 @@ namespace {
         // signed, ML-KEM-encrypted envelope (docs/specs/dek-delivery-v1.md).
         bool dekEnvelopeStdin = false;
         std::optional<std::string> dekEnvelopeFile;
+        std::optional<Fingerprint> fingerprint; // the KEK the DEK must be wrapped under
 
         [[nodiscard]] bool envelope() const { return dekEnvelopeStdin || dekEnvelopeFile.has_value(); }
     };
 
-    constexpr size_t kFingerprintLen = HKDFGUARD_KEK_FINGERPRINT_LEN;
-    using Fingerprint = std::array<uint8_t, kFingerprintLen>;
+    // `protect`: wrap, for a secret (a password) bound to a secret name.
+    struct ProtectArgs {
+        std::string serviceName;
+        std::string secretName;
+        // Exactly one of these four sources.
+        bool secretStdin = false;
+        std::optional<std::string> secretFile;
+        // The secret arrives sealed: signed and ML-KEM-encrypted
+        // (docs/specs/secret-delivery-v1.md).
+        bool secretEnvelopeStdin = false;
+        std::optional<std::string> secretEnvelopeFile;
+        bool base64 = false; // a plaintext source holds base64 of the secret, not the secret
+        // Where the payload goes: a key file, or - without one - stdout.
+        std::optional<std::string> keyFilePath;
+        std::optional<std::string> groupName;
+        bool force = false;
+        std::optional<Fingerprint> fingerprint; // the KEK the secret must be wrapped under
+
+        [[nodiscard]] bool envelope() const { return secretEnvelopeStdin || secretEnvelopeFile.has_value(); }
+    };
 
     // The two key storage providers a service's KEK can live on.
     enum class KekProvider { Tpm, Software };
@@ -356,7 +398,12 @@ namespace {
             L"  %ls provision --service-name|-sn <name>\n"
             L"  %ls wrap --key-file-path|-kf <path> --service-name|-sn <name>\n"
             L"       (--dek-stdin | --dek-file <path> | --dek-envelope-stdin | --dek-envelope-file <path>)\n"
-            L"       [--group|-g <name>] [--force|-f]\n"
+            L"       [--group|-g <name>] [--force|-f] [--fingerprint|-fp <hex>]\n"
+            L"  %ls protect --service-name|-sn <name> --secret-name|-sid <name>\n"
+            L"       (--secret-stdin | --secret-file <path>) [--base64]\n"
+            L"        | --secret-envelope-stdin | --secret-envelope-file <path>\n"
+            L"       (--key-file-path|-kf <path> [--group|-g <name>] [--force|-f] | --stdout)\n"
+            L"       [--fingerprint|-fp <hex>]\n"
             L"  %ls retire --service-name|-sn <name> (--fingerprint|-fp <hex> | --corrupt)\n"
             L"       [--provider tpm|software] [--version 1|2]\n"
             L"  %ls status --service-name|-sn <name>\n"
@@ -376,6 +423,7 @@ namespace {
             L"        | --unsigned --signer-public-key <path> --message-out <path> --mu-out <path>)\n"
             L"  %ls attach-signature --envelope <unsigned-envelope-file> --signature <path> --out <path>\n"
             L"  %ls setup-delivery-dirs\n"
+            L"  %ls setup-key-dir --path <folder>\n"
             L"\n"
             L"provision  ensures a KEK exists for the service. Run once, at deployment time, from an\n"
             L"           elevated prompt; this is the only command that creates keys. Prints the\n"
@@ -383,7 +431,16 @@ namespace {
             L"           version: 2 (post-quantum) unless ClassicalMode is 1.\n"
             L"wrap       wraps a DEK under the service's existing KEK and writes the payload to\n"
             L"           --key-file-path, readable by its owner only, or also by --group's\n"
-            L"           members (read-only). Fails if the KEK has not been provisioned.\n"
+            L"           members (read-only). Fails if the KEK has not been provisioned. With\n"
+            L"           --fingerprint, writes nothing unless that is the KEK used.\n"
+            L"protect    wraps a secret (a password, 1 to 256 bytes) under the service's existing\n"
+            L"           KEK, bound to --secret-name (lowercase letters, digits, '.', '_', '-'),\n"
+            L"           which must be given again to unwrap it. Writes it to --key-file-path as\n"
+            L"           wrap does (for hkdfguard_open_secret_file), or prints it as base64 with\n"
+            L"           --stdout: then store it where only an administrator or a deployer can\n"
+            L"           write. The secret is read as is (one trailing newline ignored), or as\n"
+            L"           base64 with --base64 -- needed for a binary secret or one ending in a\n"
+            L"           newline. With --fingerprint, writes nothing unless that is the KEK used.\n"
             L"retire     deletes the service's KEK, only if its fingerprint matches <hex> (64 hex\n"
             L"           characters, as printed by provision). The only command that deletes keys;\n"
             L"           needs an elevated prompt. Everything wrapped under that KEK becomes\n"
@@ -416,8 +473,10 @@ namespace {
             L"Delivering a DEK in an envelope: the DEK is encrypted to an ML-KEM-1024 key this host\n"
             L"holds for the service and signed with an ML-DSA-87 key the policy pins, so no plaintext\n"
             L"DEK travels. wrap --dek-envelope-* verifies the signature before any key is touched, and\n"
-            L"wraps the DEK as it wraps a plaintext one. Needs Windows 11 24H2 or Windows Server 2025\n"
-            L"(CNG ML-KEM and ML-DSA) and payload version 2.\n"
+            L"wraps the DEK as it wraps a plaintext one. protect --secret-envelope-* does the same\n"
+            L"with a secret sealed for one secret name. Either is accepted once, and only until it\n"
+            L"expires or is older than the policy allows. Needs Windows 11 24H2 or Windows Server\n"
+            L"2025 (CNG ML-KEM and ML-DSA) and payload version 2.\n"
             L"delivery-key     (host, elevated) create makes the service's delivery key, or returns the\n"
             L"                 one it has: it writes the public key to --public-key-out and prints its\n"
             L"                 fingerprint, which the pipeline pins. rotate makes a new current key and\n"
@@ -435,24 +494,33 @@ namespace {
             L"setup-delivery-dirs (host, elevated; every install, upgrade and repair runs it) creates\n"
             L"                 the delivery directory and its state folder if they are missing, and\n"
             L"                 resets the owner and permissions of both. Takes no arguments; refuses a\n"
-            L"                 folder that is a junction or other link, changing nothing.\n"
+            L"                 folder that is a junction or other link, or that another account\n"
+            L"                 made, changing nothing.\n"
+            L"setup-key-dir    (host, elevated) creates a folder for key files, such as\n"
+            L"                 C:\\HkdfGuardKeys, then one inside it for each application: owned by\n"
+            L"                 Administrators, read by Users, and (under the production security model)\n"
+            L"                 HkdfGuardDeployers may create files in it. The folder above must exist.\n"
+            L"                 Refuses one that already exists.\n"
             L"\n"
             L"The DEK is base64 of exactly 32 bytes, read from stdin or a file -- never\n"
             L"from a command-line argument or an environment variable, both of which are\n"
-            L"readable by other processes of the same user.\n"
+            L"readable by other processes of the same user. So is protect's secret.\n"
             L"\n"
             L"Examples:\n"
             L"  %ls provision -sn svc\n"
             L"  $dekBase64 | %ls wrap -kf C:\\HkdfGuardKeys\\app\\key.bin -sn svc --dek-stdin\n"
             L"  %ls wrap -kf C:\\HkdfGuardKeys\\app\\key.bin -sn svc --dek-file C:\\Users\\me\\dek.b64\n"
             L"  %ls wrap -kf C:\\HkdfGuardKeys\\app\\key.bin -sn svc --dek-envelope-file dek.envelope\n"
+            L"  %ls protect -sn svc -sid vault.password --secret-file C:\\Users\\me\\vault.txt --stdout\n"
+            L"  %ls protect -sn svc -sid ssl.certificate --secret-envelope-file cert.sealed\n"
+            L"         -kf C:\\HkdfGuardKeys\\app\\cert.pass\n"
             L"\n"
             L"Every folder above --key-file-path, up to but not including the drive root, must let\n"
             L"no account but SYSTEM, Administrators, TrustedInstaller and the reader create, delete\n"
-            L"or rename entries in it -- so not C:\\ProgramData or C:\\Windows\\Temp. Prepare a folder\n"
+            L"or rename entries in it -- so not C:\\ProgramData or C:\\Windows\\Temp. Create a folder\n"
             L"of its own from an elevated prompt:\n"
-            L"  icacls C:\\HkdfGuardKeys /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F\n"
-            L"         *S-1-5-32-545:(OI)(CI)RX\n"
+            L"  %ls setup-key-dir --path C:\\HkdfGuardKeys\n"
+            L"  %ls setup-key-dir --path C:\\HkdfGuardKeys\\app\n"
             L"  %ls status -sn svc\n"
             L"  %ls rewrap -kf C:\\HkdfGuardKeys\\app\\key.bin -sn svc -fp <fingerprint printed by provision>\n"
             L"  %ls retire -sn svc -fp <fingerprint printed by provision>\n"
@@ -467,7 +535,7 @@ namespace {
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
             kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName,
-            kProgramName, kProgramName);
+            kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName, kProgramName);
     }
 
     // An argument as an error message may show it: as given if it could be
@@ -490,7 +558,7 @@ namespace {
     // The subcommand list every "missing/unknown subcommand" error names.
     // The other platforms' tools word it the same way (tests/test_cli.ps1).
     constexpr char kSubcommandList[] =
-        "`provision`, `wrap`, `rewrap`, `retire`, `status` or `decrypt`, or a delivery command (`delivery-key`, "
+        "`provision`, `wrap`, `rewrap`, `protect`, `retire`, `status` or `decrypt`, or a delivery command (`delivery-key`, "
         "`delivery-signer`, `signer-key`, `seal-dek`, `attach-signature`)";
 
     // Stores a flag's value, refusing a second one rather than letting the
@@ -503,6 +571,23 @@ namespace {
             throw CliError(std::string("give ") + flag + " at most once");
         }
         slot = value;
+    }
+
+    // Reads a flag's value (argv[i + 1]), refusing a missing or empty one.
+    // A value starting with '-' is refused for every flag: otherwise
+    // `wrap -kf --force ...` names a file "--force" and drops the flag.
+    std::string FlagValue(int argc, char *argv[], int &i, const std::string &flag, const char *longName) {
+        if (i + 1 >= argc) {
+            throw CliError(flag + " requires a value");
+        }
+        std::string value = argv[++i];
+        if (value.empty()) {
+            throw CliError(std::string(longName) + " must not be empty");
+        }
+        if (value.front() == '-') {
+            throw CliError(flag + " requires a value, but the next argument starts with '-'");
+        }
+        return value;
     }
 
     // Throws CliError on any parse failure; returns ParseOutcome::Help if
@@ -519,13 +604,7 @@ namespace {
                 return ParseOutcome::Help;
             }
             if (arg == "--service-name" || arg == "-sn") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--service-name must not be empty");
-                }
+                std::string value = FlagValue(argc, argv, i, arg, "--service-name");
                 SetOnce(serviceName, "--service-name", value);
             } else if (arg == "--key-file-path" || arg == "-kf" || arg == "--dek-stdin" || arg == "--dek-file" ||
                        arg == "--dek-envelope-stdin" || arg == "--dek-envelope-file" || arg == "--force" ||
@@ -539,113 +618,6 @@ namespace {
         if (!serviceName) throw CliError("provision: missing required --service-name|-sn");
 
         out.serviceName = *serviceName;
-        return ParseOutcome::Run;
-    }
-
-    // Same argv[2]-onward convention as ParseProvisionArgs above.
-    ParseOutcome ParseWrapArgs(int argc, char *argv[], WrapArgs &out) {
-        std::optional<std::string> keyFilePath;
-        std::optional<std::string> serviceName;
-        std::optional<std::string> groupName;
-        bool force = false;
-        bool dekStdin = false;
-        std::optional<std::string> dekFile;
-        bool dekEnvelopeStdin = false;
-        std::optional<std::string> dekEnvelopeFile;
-        // Rejects a second DEK source rather than letting the last one win:
-        // silently ignoring one of two explicitly requested inputs is exactly
-        // the kind of ambiguity that leads to wrapping the wrong key.
-        auto oneSource = [&]() {
-            if (dekStdin || dekFile || dekEnvelopeStdin || dekEnvelopeFile) {
-                throw CliError(
-                    "give exactly one of --dek-stdin, --dek-file, --dek-envelope-stdin or --dek-envelope-file");
-            }
-        };
-
-        for (int i = 2; i < argc; ++i) {
-            std::string arg = argv[i];
-            if (arg == "--help" || arg == "-h") {
-                return ParseOutcome::Help;
-            }
-            if (arg == "--force" || arg == "-f") {
-                if (force) {
-                    throw CliError("give --force at most once");
-                }
-                force = true;
-            } else if (arg == "--dek-stdin") {
-                oneSource();
-                dekStdin = true;
-            } else if (arg == "--dek-file") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--dek-file must not be empty");
-                }
-                oneSource();
-                dekFile = value;
-            } else if (arg == "--dek-envelope-stdin") {
-                oneSource();
-                dekEnvelopeStdin = true;
-            } else if (arg == "--dek-envelope-file") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--dek-envelope-file must not be empty");
-                }
-                oneSource();
-                dekEnvelopeFile = value;
-            } else if (arg == "--key-file-path" || arg == "-kf") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--key-file-path must not be empty");
-                }
-                SetOnce(keyFilePath, "--key-file-path", value);
-            } else if (arg == "--service-name" || arg == "-sn") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--service-name must not be empty");
-                }
-                SetOnce(serviceName, "--service-name", value);
-            } else if (arg == "--group" || arg == "-g") {
-                if (i + 1 >= argc) {
-                    throw CliError(arg + " requires a value");
-                }
-                std::string value = argv[++i];
-                if (value.empty()) {
-                    throw CliError("--group must not be empty");
-                }
-                SetOnce(groupName, "--group", value);
-            } else {
-                throw CliError("unrecognized argument for `wrap`: " + ShownArgument(arg));
-            }
-        }
-
-        if (!keyFilePath) throw CliError("wrap: missing required --key-file-path|-kf");
-        if (!serviceName) throw CliError("wrap: missing required --service-name|-sn");
-        if (!dekStdin && !dekFile && !dekEnvelopeStdin && !dekEnvelopeFile) {
-            throw CliError(
-                "wrap: missing required --dek-stdin or --dek-file <path> (or, for a DEK delivered in an envelope, "
-                "--dek-envelope-stdin or --dek-envelope-file <path>)");
-        }
-
-        out.keyFilePath = *keyFilePath;
-        out.serviceName = *serviceName;
-        out.groupName = groupName;
-        out.force = force;
-        out.dekStdin = dekStdin;
-        out.dekFile = dekFile;
-        out.dekEnvelopeStdin = dekEnvelopeStdin;
-        out.dekEnvelopeFile = dekEnvelopeFile;
         return ParseOutcome::Run;
     }
 
@@ -676,16 +648,179 @@ namespace {
         return bytes;
     }
 
-    // Reads a flag's value (argv[i + 1]), refusing a missing or empty one.
-    std::string FlagValue(int argc, char *argv[], int &i, const std::string &flag, const char *longName) {
-        if (i + 1 >= argc) {
-            throw CliError(flag + " requires a value");
+    // Same argv[2]-onward convention as ParseProvisionArgs above.
+    ParseOutcome ParseWrapArgs(int argc, char *argv[], WrapArgs &out) {
+        std::optional<std::string> keyFilePath;
+        std::optional<std::string> serviceName;
+        std::optional<std::string> groupName;
+        bool force = false;
+        bool dekStdin = false;
+        std::optional<std::string> dekFile;
+        bool dekEnvelopeStdin = false;
+        std::optional<std::string> dekEnvelopeFile;
+        std::optional<std::string> fingerprintText;
+        // Rejects a second DEK source rather than letting the last one win:
+        // silently ignoring one of two explicitly requested inputs is exactly
+        // the kind of ambiguity that leads to wrapping the wrong key.
+        auto oneSource = [&]() {
+            if (dekStdin || dekFile || dekEnvelopeStdin || dekEnvelopeFile) {
+                throw CliError(
+                    "give exactly one of --dek-stdin, --dek-file, --dek-envelope-stdin or --dek-envelope-file");
+            }
+        };
+
+        for (int i = 2; i < argc; ++i) {
+            std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                return ParseOutcome::Help;
+            }
+            if (arg == "--force" || arg == "-f") {
+                if (force) {
+                    throw CliError("give --force at most once");
+                }
+                force = true;
+            } else if (arg == "--dek-stdin") {
+                oneSource();
+                dekStdin = true;
+            } else if (arg == "--dek-file") {
+                std::string value = FlagValue(argc, argv, i, arg, "--dek-file");
+                oneSource();
+                dekFile = value;
+            } else if (arg == "--dek-envelope-stdin") {
+                oneSource();
+                dekEnvelopeStdin = true;
+            } else if (arg == "--dek-envelope-file") {
+                std::string value = FlagValue(argc, argv, i, arg, "--dek-envelope-file");
+                oneSource();
+                dekEnvelopeFile = value;
+            } else if (arg == "--key-file-path" || arg == "-kf") {
+                std::string value = FlagValue(argc, argv, i, arg, "--key-file-path");
+                SetOnce(keyFilePath, "--key-file-path", value);
+            } else if (arg == "--service-name" || arg == "-sn") {
+                std::string value = FlagValue(argc, argv, i, arg, "--service-name");
+                SetOnce(serviceName, "--service-name", value);
+            } else if (arg == "--group" || arg == "-g") {
+                std::string value = FlagValue(argc, argv, i, arg, "--group");
+                SetOnce(groupName, "--group", value);
+            } else if (arg == "--fingerprint" || arg == "-fp") {
+                SetOnce(fingerprintText, "--fingerprint", FlagValue(argc, argv, i, arg, "--fingerprint"));
+            } else {
+                throw CliError("unrecognized argument for `wrap`: " + ShownArgument(arg));
+            }
         }
-        std::string value = argv[++i];
-        if (value.empty()) {
-            throw CliError(std::string(longName) + " must not be empty");
+
+        if (!keyFilePath) throw CliError("wrap: missing required --key-file-path|-kf");
+        if (!serviceName) throw CliError("wrap: missing required --service-name|-sn");
+        if (!dekStdin && !dekFile && !dekEnvelopeStdin && !dekEnvelopeFile) {
+            throw CliError(
+                "wrap: missing required --dek-stdin or --dek-file <path> (or, for a DEK delivered in an envelope, "
+                "--dek-envelope-stdin or --dek-envelope-file <path>)");
         }
-        return value;
+
+        out.keyFilePath = *keyFilePath;
+        out.serviceName = *serviceName;
+        out.groupName = groupName;
+        out.force = force;
+        out.dekStdin = dekStdin;
+        out.dekFile = dekFile;
+        out.dekEnvelopeStdin = dekEnvelopeStdin;
+        out.dekEnvelopeFile = dekEnvelopeFile;
+        if (fingerprintText) out.fingerprint = ParseFingerprintHex(*fingerprintText);
+        return ParseOutcome::Run;
+    }
+
+    // Same argv[2]-onward convention as ParseProvisionArgs above.
+    ParseOutcome ParseProtectArgs(int argc, char *argv[], ProtectArgs &out) {
+        std::optional<std::string> serviceName;
+        std::optional<std::string> secretName;
+        std::optional<std::string> keyFilePath;
+        std::optional<std::string> groupName;
+        std::optional<std::string> fingerprintText;
+        bool toStdout = false;
+        ProtectArgs parsed;
+        auto oneSource = [&](bool envelope) {
+            if (parsed.secretStdin || parsed.secretFile || parsed.envelope()) {
+                throw CliError(envelope || parsed.envelope()
+                                   ? "give exactly one of --secret-stdin, --secret-file, --secret-envelope-stdin or "
+                                     "--secret-envelope-file"
+                                   : "give exactly one of --secret-stdin or --secret-file");
+            }
+        };
+        auto setFlag = [](bool &flag, const char *name) {
+            if (flag) {
+                throw CliError(std::string("give ") + name + " at most once");
+            }
+            flag = true;
+        };
+
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                return ParseOutcome::Help;
+            }
+            if (arg == "--service-name" || arg == "-sn") {
+                SetOnce(serviceName, "--service-name", FlagValue(argc, argv, i, arg, "--service-name"));
+            } else if (arg == "--secret-name" || arg == "-sid") {
+                SetOnce(secretName, "--secret-name", FlagValue(argc, argv, i, arg, "--secret-name"));
+            } else if (arg == "--key-file-path" || arg == "-kf") {
+                SetOnce(keyFilePath, "--key-file-path", FlagValue(argc, argv, i, arg, "--key-file-path"));
+            } else if (arg == "--stdout") {
+                setFlag(toStdout, "--stdout");
+            } else if (arg == "--secret-stdin") {
+                oneSource(false);
+                parsed.secretStdin = true;
+            } else if (arg == "--secret-file") {
+                std::string value = FlagValue(argc, argv, i, arg, "--secret-file");
+                oneSource(false);
+                parsed.secretFile = std::move(value);
+            } else if (arg == "--secret-envelope-stdin") {
+                oneSource(true);
+                parsed.secretEnvelopeStdin = true;
+            } else if (arg == "--secret-envelope-file") {
+                std::string value = FlagValue(argc, argv, i, arg, "--secret-envelope-file");
+                oneSource(true);
+                parsed.secretEnvelopeFile = std::move(value);
+            } else if (arg == "--base64") {
+                setFlag(parsed.base64, "--base64");
+            } else if (arg == "--force" || arg == "-f") {
+                setFlag(parsed.force, "--force");
+            } else if (arg == "--group" || arg == "-g") {
+                SetOnce(groupName, "--group", FlagValue(argc, argv, i, arg, "--group"));
+            } else if (arg == "--fingerprint" || arg == "-fp") {
+                SetOnce(fingerprintText, "--fingerprint", FlagValue(argc, argv, i, arg, "--fingerprint"));
+            } else if (arg == "--dek-stdin" || arg == "--dek-file") {
+                throw CliError(arg + " is not valid for `protect`; give the secret with --secret-stdin or --secret-file");
+            } else {
+                throw CliError("unrecognized argument for `protect`: " + ShownArgument(arg));
+            }
+        }
+
+        if (!serviceName) throw CliError("protect: missing required --service-name|-sn");
+        if (!secretName) throw CliError("protect: missing required --secret-name|-sid");
+        if (!parsed.secretStdin && !parsed.secretFile && !parsed.envelope()) {
+            throw CliError(
+                "protect: missing required --secret-stdin or --secret-file <path> (or, for a secret delivered sealed, "
+                "--secret-envelope-stdin or --secret-envelope-file <path>)");
+        }
+        if (parsed.base64 && parsed.envelope()) {
+            throw CliError(
+                "protect: --base64 applies only to --secret-stdin and --secret-file: a sealed secret is raw bytes");
+        }
+        if (keyFilePath && toStdout) throw CliError("protect: give exactly one of --key-file-path or --stdout");
+        if (!keyFilePath && !toStdout) {
+            throw CliError("protect: missing required --key-file-path|-kf <path> or --stdout");
+        }
+        if (toStdout && (parsed.force || groupName)) {
+            throw CliError("protect: --force and --group apply only to --key-file-path");
+        }
+        if (fingerprintText) parsed.fingerprint = ParseFingerprintHex(*fingerprintText);
+
+        parsed.serviceName = *serviceName;
+        parsed.secretName = *secretName;
+        parsed.keyFilePath = keyFilePath;
+        parsed.groupName = groupName;
+        out = std::move(parsed);
+        return ParseOutcome::Run;
     }
 
     // Same argv[2]-onward convention as ParseProvisionArgs above.
@@ -742,7 +877,7 @@ namespace {
             } else if (*providerText == "software") {
                 out.provider = KekProvider::Software;
             } else {
-                throw CliError("--provider must be `tpm` or `software`, got \"" + *providerText + "\"");
+                throw CliError("--provider must be `tpm` or `software`, got " + ShownArgument(*providerText));
             }
         }
         if (versionText) {
@@ -751,7 +886,7 @@ namespace {
             } else if (*versionText == "2") {
                 out.version = 2;
             } else {
-                throw CliError("--version must be `1` or `2`, got \"" + *versionText + "\"");
+                throw CliError("--version must be `1` or `2`, got " + ShownArgument(*versionText));
             }
         }
         return ParseOutcome::Run;
@@ -789,17 +924,7 @@ namespace {
     // not base64, a service name, an algorithm or a purpose, and a path can
     // be written .\-name. The value itself is never echoed.
     std::string DecryptFlagValue(int argc, char *argv[], int &i, const std::string &flag, const char *longName) {
-        if (i + 1 >= argc) {
-            throw CliError(flag + " requires a value");
-        }
-        std::string value = argv[++i];
-        if (value.empty()) {
-            throw CliError(std::string(longName) + " must not be empty");
-        }
-        if (value.front() == '-') {
-            throw CliError(flag + " requires a value, but the next argument starts with '-'");
-        }
-        return value;
+        return FlagValue(argc, argv, i, flag, longName);
     }
 
     // rewrap (docs/specs/aead-sessions-v1.md section 17.6): every flag at
@@ -923,13 +1048,13 @@ namespace {
                 // Exactly these names. The older "aes-256-gcm" spellings
                 // name other formats elsewhere, so they are not aliases.
                 if (v != "aesgcm256" && v != "chachapoly") {
-                    throw CliError("--algorithm must be `aesgcm256` or `chachapoly`, got \"" + v + "\"");
+                    throw CliError("--algorithm must be `aesgcm256` or `chachapoly`, got " + ShownArgument(v));
                 }
                 SetOnce(algorithm, "--algorithm", v);
             } else if (arg == "--purpose") {
                 std::string v = DecryptFlagValue(argc, argv, i, arg, "--purpose");
                 if (v != "configuration" && v != "cache" && v != "none") {
-                    throw CliError("--purpose must be `configuration`, `cache` or `none`, got \"" + v + "\"");
+                    throw CliError("--purpose must be `configuration`, `cache` or `none`, got " + ShownArgument(v));
                 }
                 SetOnce(purpose, "--purpose", v);
             } else if (arg == "--value" || arg == "-v") {
@@ -1001,35 +1126,69 @@ namespace {
         return ParseOutcome::Run;
     }
 
-    // MARK: - The DEK's one buffer
+    // MARK: - The plaintext's one buffer
 
-    // Upper bound on how much DEK input "wrap" will accept. A 32-byte DEK is
-    // 44 base64 characters;
-    // 64 leaves room for a UTF-8 byte-order mark and a trailing CRLF, and
-    // nothing longer can be a valid DEK under the rules DecodeDek applies.
-    constexpr size_t kMaxDekStdinLen = 64;
+    // One kind of plaintext this tool reads from stdin or a file: `wrap`'s
+    // DEK (always base64), or `protect`'s secret. The messages are fixed: no
+    // error names a character, offset or bit pattern of the input, so a
+    // mistyped DEK or secret never puts part of itself into a log.
+    struct InputKind {
+        // The most text accepted.
+        size_t maxText;
+        const char *subject;   // "the DEK"
+        const char *stdinFlag; // "--dek-stdin"
+        const char *fileFlag;  // "--dek-file"
+        const char *fileKind;  // for RequireTrustedDekFile
+        const char *expected;  // completes "... is longer than N bytes; expected"
+        const char *invalidBase64;
+        const char *terminal; // refusing to read it from an interactive console
+        const char *utf16;    // refusing UTF-16 input
+    };
 
-    // Any DEK input that isn't strict, padded, standard base64. Deliberately
-    // fixed: it names no character, offset or bit pattern, so a mistyped DEK
-    // never puts part of itself into a log.
-    constexpr char kInvalidBase64DekMessage[] =
-            "the DEK input is not valid base64 (standard alphabet, padded, at most one trailing newline)";
-
-    // Refusing to read the DEK from an interactive console.
-    constexpr char kTerminalDekMessage[] =
+    // A 32-byte DEK is 44 base64 characters; 64 leaves room for a UTF-8
+    // byte-order mark and a trailing CRLF, and nothing longer can be a valid
+    // DEK under the rules DecodeBase64 applies.
+    constexpr InputKind kDekInput{
+        .maxText = 64,
+        .subject = "the DEK",
+        .stdinFlag = "--dek-stdin",
+        .fileFlag = "--dek-file",
+        .fileKind = "a plaintext DEK file",
+        .expected = "base64 of a 32-byte DEK",
+        .invalidBase64 =
+            "the DEK input is not valid base64 (standard alphabet, padded, at most one trailing newline)",
+        .terminal =
             "refusing to read the DEK from an interactive terminal, where it would be echoed and kept in the "
-            "scrollback; pipe it in instead, e.g. $dekBase64 | hkdfguard.exe wrap ... --dek-stdin";
-
-    // Refusing UTF-16 input.
-    constexpr char kUtf16DekMessage[] =
+            "scrollback; pipe it in instead, e.g. $dekBase64 | hkdfguard.exe wrap ... --dek-stdin",
+        .utf16 =
             "the DEK input is UTF-16 encoded; send it as ASCII or UTF-8 base64 text "
-            "(in PowerShell, set [Console]::OutputEncoding or $OutputEncoding to UTF-8)";
+            "(in PowerShell, set [Console]::OutputEncoding or $OutputEncoding to UTF-8)",
+    };
 
-    // Every copy of the DEK this program makes - the base64 text it reads
-    // from stdin, and the bytes that decodes to - lives in one fixed
+    // A UTF-8 byte-order mark, the base64 of the longest secret, and a CRLF.
+    constexpr InputKind kSecretInput{
+        .maxText = 3 + (HKDFGUARD_SECRET_MAX_LEN + 2) / 3 * 4 + 2,
+        .subject = "the secret",
+        .stdinFlag = "--secret-stdin",
+        .fileFlag = "--secret-file",
+        .fileKind = "a plaintext secret file",
+        .expected = "a secret of at most 256 bytes (or its base64, with --base64)",
+        .invalidBase64 =
+            "the secret input is not valid base64 (standard alphabet, padded, at most one trailing newline)",
+        .terminal =
+            "refusing to read the secret from an interactive terminal, where it would be echoed and kept in the "
+            "scrollback; pipe it in instead, e.g. $secret | hkdfguard.exe protect ... --secret-stdin",
+        .utf16 =
+            "the secret input is UTF-16 encoded; send it as UTF-8, or as base64 with --base64 "
+            "(in PowerShell, set [Console]::OutputEncoding or $OutputEncoding to UTF-8)",
+    };
+    static_assert(HKDFGUARD_SECRET_MAX_LEN == 256, "kSecretInput's message states the limit");
+
+    // Every copy of the plaintext this program makes - the text it reads,
+    // and the bytes that decodes to - lives in one fixed
     // allocation, never grown or moved, wiped before it's freed. It is
-    // locked into RAM with VirtualLock, so the DEK is never written to the
-    // page file. Two pages, well inside the default minimum working set
+    // locked into RAM with VirtualLock, so the plaintext is never written to
+    // the page file. One page, well inside the default minimum working set
     // VirtualLock draws on. One allocation, not one per buffer, because locks
     // work on whole pages.
     //
@@ -1037,47 +1196,51 @@ namespace {
     // lock, so the library's transient copies (on its stack, while it wraps)
     // are not locked; process hardening (see main) still keeps them out of
     // crash dumps and away from same-user processes.
-    class DekScratch {
+    class InputScratch {
     public:
+        const InputKind &input;
         // One byte more than accepted, so over-long input is detected
         // without reading past the buffer.
-        static constexpr size_t kTextCapacity = kMaxDekStdinLen + 1;
-        // Enough for any base64 decoding of kMaxDekStdinLen characters.
-        static constexpr size_t kDecodedCapacity = (kMaxDekStdinLen / 4) * 3 + 3;
+        const size_t textCapacity;
+        // Enough for any base64 decoding of input.maxText characters.
+        const size_t decodedCapacity;
 
-        DekScratch()
-            : base_(static_cast<BYTE *>(VirtualAlloc(nullptr, kSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) {
+        explicit InputScratch(const InputKind &kind)
+            : input(kind), textCapacity(kind.maxText + 1), decodedCapacity((kind.maxText / 4) * 3 + 3),
+              size_(textCapacity + decodedCapacity),
+              base_(static_cast<BYTE *>(VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE))) {
             if (base_ == nullptr) {
-                throw CliError("could not allocate the DEK's buffer: " + FormatWin32Error(GetLastError()));
+                throw CliError(std::string("could not allocate ") + kind.subject + "'s buffer: " + FormatWin32Error(GetLastError()));
             }
-            locked_ = VirtualLock(base_, kSize) != FALSE;
+            locked_ = VirtualLock(base_, size_) != FALSE;
             if (!locked_) {
+                const DWORD lockError = GetLastError();
                 Printf(stderr,
-                        "warning: could not lock the DEK's buffer into memory (VirtualLock: %s); it could be "
+                        "warning: could not lock %s's buffer into memory (VirtualLock: %s); it could be "
                         "written to the page file\n",
-                        FormatWin32Error(GetLastError()).c_str());
+                        kind.subject, FormatWin32Error(lockError).c_str());
             }
         }
 
-        ~DekScratch() {
-            SecureZeroMemory(base_, kSize);
+        ~InputScratch() {
+            SecureZeroMemory(base_, size_);
             if (locked_) {
-                VirtualUnlock(base_, kSize);
+                VirtualUnlock(base_, size_);
             }
             VirtualFree(base_, 0, MEM_RELEASE);
         }
 
-        DekScratch(const DekScratch &) = delete;
-        DekScratch &operator=(const DekScratch &) = delete;
-        DekScratch(DekScratch &&) = delete;
-        DekScratch &operator=(DekScratch &&) = delete;
+        InputScratch(const InputScratch &) = delete;
+        InputScratch &operator=(const InputScratch &) = delete;
+        InputScratch(InputScratch &&) = delete;
+        InputScratch &operator=(InputScratch &&) = delete;
 
         char *text() { return reinterpret_cast<char *>(base_); }
-        BYTE *decoded() { return base_ + kTextCapacity; }
+        BYTE *decoded() { return base_ + textCapacity; }
 
-        // Wipes the base64 text as soon as it has been decoded.
+        // Wipes the text as soon as it has been decoded.
         void WipeText() {
-            SecureZeroMemory(base_, kTextCapacity);
+            SecureZeroMemory(base_, textCapacity);
             textLen = 0;
         }
 
@@ -1085,20 +1248,20 @@ namespace {
         size_t decodedLen = 0;
 
     private:
-        static constexpr size_t kSize = kTextCapacity + kDecodedCapacity;
+        const size_t size_;
         BYTE *base_ = nullptr;
         bool locked_ = false;
     };
 
-    // Reads at most kMaxDekStdinLen bytes from `in` into scratch's text
+    // Reads at most input.maxText bytes from `in` into scratch's text
     // buffer, refusing more. `what` names the source in errors ("the DEK on
     // stdin", "--dek-file"). Uses ReadFile, not the C runtime's fread: the
     // CRT keeps its own buffer for a FILE stream, which would hold a copy of
-    // the DEK text this code could neither lock nor wipe.
-    void ReadBoundedInto(HANDLE in, const std::string &what, DekScratch &scratch) {
+    // the text this code could neither lock nor wipe.
+    void ReadBoundedInto(HANDLE in, const std::string &what, InputScratch &scratch) {
         for (;;) {
             DWORD got = 0;
-            DWORD room = static_cast<DWORD>(DekScratch::kTextCapacity - scratch.textLen);
+            DWORD room = static_cast<DWORD>(scratch.textCapacity - scratch.textLen);
             if (!ReadFile(in, scratch.text() + scratch.textLen, room, &got, nullptr)) {
                 DWORD err = GetLastError();
                 if (err == ERROR_BROKEN_PIPE) {
@@ -1110,36 +1273,36 @@ namespace {
                 break;
             }
             scratch.textLen += got;
-            if (scratch.textLen > kMaxDekStdinLen) {
-                // UTF-16 doubles the text, so it is over the limit long
-                // before DecodeDek could say why: name it here instead.
+            if (scratch.textLen > scratch.input.maxText) {
+                // UTF-16 doubles the text, so it may be over the limit
+                // before InputText could say why: name it here instead.
                 const auto *bytes = reinterpret_cast<const unsigned char *>(scratch.text());
                 if ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)) {
-                    throw CliError(kUtf16DekMessage);
+                    throw CliError(scratch.input.utf16);
                 }
-                throw CliError(
-                    what + " is longer than " + std::to_string(kMaxDekStdinLen) +
-                    " bytes; expected base64 of a 32-byte DEK");
+                throw CliError(what + " is longer than " + std::to_string(scratch.input.maxText) +
+                               " bytes; expected " + scratch.input.expected);
             }
         }
-        // Empty input is reported by DecodeDek.
+        // Empty input is reported by InputText.
     }
 
-    void ReadDekBase64FromStdin(DekScratch &scratch) {
+    void ReadInputFromStdin(InputScratch &scratch) {
         HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
         if (in == nullptr || in == INVALID_HANDLE_VALUE) {
-            throw CliError("no stdin to read the DEK from for --dek-stdin");
+            throw CliError(std::string("no stdin to read ") + scratch.input.subject + " from for " +
+                           scratch.input.stdinFlag);
         }
-        // A DEK typed or pasted at a console is echoed and stays in the
+        // A DEK or secret typed or pasted at a console is echoed and stays in the
         // console's scrollback: refuse a console outright rather than read
         // it. GetConsoleMode succeeds only on a console input handle - a pipe
         // or a file fails it - so this doesn't refuse NUL or other character
         // devices, which are not consoles.
         DWORD consoleMode = 0;
         if (GetConsoleMode(in, &consoleMode)) {
-            throw CliError(kTerminalDekMessage);
+            throw CliError(scratch.input.terminal);
         }
-        ReadBoundedInto(in, "the DEK on stdin", scratch);
+        ReadBoundedInto(in, std::string(scratch.input.subject) + " on stdin", scratch);
     }
 
     // All ones if `a` and `b` are both negative, else zero - without a
@@ -1167,7 +1330,7 @@ namespace {
         return value;
     }
 
-    // Decodes scratch's base64 text into its decoded bytes, by these rules:
+    // The input text without its framing:
     //
     //   - A leading UTF-8 byte-order mark (EF BB BF) is skipped: some
     //     PowerShell and .NET configurations prepend one when piping text to
@@ -1176,7 +1339,33 @@ namespace {
     //   - Exactly one trailing newline (LF or CRLF) is tolerated, as written
     //     by `echo`, `printf '%s\n'` or an editor. Nothing else: no other
     //     whitespace, anywhere.
-    //   - Then strict standard base64 (RFC 4648 section 4, the `+/` alphabet)
+    //
+    // What is left must not be empty.
+    std::span<const uint8_t> InputText(InputScratch &scratch) {
+        const auto *text = reinterpret_cast<const uint8_t *>(scratch.text());
+        size_t len = scratch.textLen;
+        if (len >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF) {
+            text += 3;
+            len -= 3;
+        } else if (len >= 2 && ((text[0] == 0xFF && text[1] == 0xFE) || (text[0] == 0xFE && text[1] == 0xFF))) {
+            throw CliError(scratch.input.utf16);
+        }
+        if (len >= 1 && text[len - 1] == '\n') {
+            --len;
+            if (len >= 1 && text[len - 1] == '\r') {
+                --len;
+            }
+        }
+        if (len == 0) {
+            throw CliError(std::string(scratch.input.subject) + " input is empty");
+        }
+        return {text, len};
+    }
+
+    // Decodes scratch's text into its decoded bytes: InputText's framing,
+    // then these rules:
+    //
+    //   - Strict standard base64 (RFC 4648 section 4, the `+/` alphabet)
     //     with canonical padding: a length that's a multiple of 4, `=` only
     //     as the last one or two characters, and the unused bits before the
     //     padding zero.
@@ -1190,35 +1379,20 @@ namespace {
     // input gets the same fixed message, which names no character, offset or
     // bit pattern. Decodes straight into the locked buffer, so no decoded
     // byte is ever anywhere else, and wipes its own temporaries.
-    void DecodeDek(DekScratch &scratch) {
-        const unsigned char *text = reinterpret_cast<const unsigned char *>(scratch.text());
-        size_t len = scratch.textLen;
-
-        if (len >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF) {
-            text += 3;
-            len -= 3;
-        } else if (len >= 2 && ((text[0] == 0xFF && text[1] == 0xFE) || (text[0] == 0xFE && text[1] == 0xFF))) {
-            throw CliError(kUtf16DekMessage);
-        }
-        if (len >= 1 && text[len - 1] == '\n') {
-            --len;
-            if (len >= 1 && text[len - 1] == '\r') {
-                --len;
-            }
-        }
-        if (len == 0) {
-            throw CliError("the DEK input is empty");
-        }
+    void DecodeBase64(InputScratch &scratch) {
+        const std::span<const uint8_t> framed = InputText(scratch);
+        const uint8_t *text = framed.data();
+        const size_t len = framed.size();
         if (len % 4 != 0) {
-            throw CliError(kInvalidBase64DekMessage);
+            throw CliError(scratch.input.invalidBase64);
         }
-        // How many '=' end the input. A valid DEK always ends in exactly one,
-        // so this decides nothing about the key; a data character there just
+        // How many '=' end the input: a public fact, the plaintext's length
+        // (a DEK's always ends in exactly one). A data character there just
         // means no padding, and is decoded like any other.
         const size_t padding = (text[len - 1] == '=') ? ((text[len - 2] == '=') ? 2 : 1) : 0;
         const size_t decodedLen = len / 4 * 3 - padding;
-        if (decodedLen > DekScratch::kDecodedCapacity) {
-            throw CliError(kInvalidBase64DekMessage);
+        if (decodedLen > scratch.decodedCapacity) {
+            throw CliError(scratch.input.invalidBase64);
         }
 
         BYTE *out = scratch.decoded();
@@ -1253,9 +1427,34 @@ namespace {
         if (bad != 0) {
             // The partly decoded bytes stay in the locked buffer, which its
             // destructor wipes as this exception unwinds.
-            throw CliError(kInvalidBase64DekMessage);
+            throw CliError(scratch.input.invalidBase64);
         }
         scratch.decodedLen = written;
+    }
+
+    // `protect`'s input as the secret it stands for, in scratch's decoded
+    // bytes: base64 of it with `base64`, otherwise the text itself, exactly,
+    // once InputText has taken its framing off - so a secret that really ends
+    // in a newline or starts with a byte-order mark needs --base64. 1 to 256
+    // bytes either way.
+    void DecodeSecret(InputScratch &scratch, bool base64) {
+        size_t len = 0;
+        if (base64) {
+            DecodeBase64(scratch);
+            len = scratch.decodedLen;
+        } else {
+            const std::span<const uint8_t> text = InputText(scratch);
+            len = text.size();
+            if (len <= HKDFGUARD_SECRET_MAX_LEN) {
+                std::memcpy(scratch.decoded(), text.data(), len);
+            }
+        }
+        scratch.WipeText(); // the text has served its only purpose
+        if (len == 0 || len > HKDFGUARD_SECRET_MAX_LEN) {
+            throw CliError("the secret must be 1 to " + std::to_string(HKDFGUARD_SECRET_MAX_LEN) + " bytes, got " +
+                           std::to_string(len));
+        }
+        scratch.decodedLen = len;
     }
 
     // MARK: - Wrap / provision
@@ -1318,12 +1517,20 @@ namespace {
             case HKDFGUARD_ERR_ENVELOPE_WRONG_DELIVERY_KEY: return "the envelope was sealed to a key that is not this service's current or previous delivery key";
             case HKDFGUARD_ERR_ENVELOPE_SIGNER_UNTRUSTED: return "the envelope's signer is not pinned for this service in the policy (HKLM\\Software\\Policies\\HkdfGuard\\PinnedSigners)";
             case HKDFGUARD_ERR_ENVELOPE_SIGNATURE_INVALID: return "the envelope's signature does not verify";
-            case HKDFGUARD_ERR_ENVELOPE_EXPIRED: return "the envelope has expired, is not yet valid, or lives longer than the policy allows";
+            case HKDFGUARD_ERR_ENVELOPE_EXPIRED: return "the envelope has expired, is not yet valid, or is older than the policy allows";
             case HKDFGUARD_ERR_ENVELOPE_REPLAYED: return "the envelope was accepted before, or is older than one that was";
-            case HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED: return "the envelope's DEK failed authentication after decapsulation";
-            case HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED: return "the policy (RequireSignedDelivery) requires this service's DEK to be delivered in a signed envelope";
+            case HKDFGUARD_ERR_ENVELOPE_AUTH_FAILED: return "the envelope's DEK or secret failed authentication after decapsulation";
+            case HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED: return "the policy (RequireSignedDelivery or DeliveryRequireSignedSecrets) requires this service's DEK or secrets to be delivered signed and sealed";
+            case HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET: return "the sealed secret was sealed under another secret name";
             default: return "unknown status code " + std::to_string(code);
         }
+    }
+
+    // The failure an operator is most likely to hit when wrapping, with the
+    // command that fixes it.
+    std::string NoKekMessage(const std::string &service) {
+        return "no KEK is provisioned for service \"" + service + "\"; run `" + kProgramNameNarrow +
+               " provision --service-name " + service + "` first";
     }
 
     // Calls hkdfguard_wrap_dek, retrying once at the library-reported required
@@ -1345,17 +1552,30 @@ namespace {
         }
 
         if (rc != HKDFGUARD_OK) {
-            // The failure an operator is most likely to hit, with the
-            // command that fixes it.
             if (rc == HKDFGUARD_ERR_KEK_NOT_FOUND) {
-                throw CliError(
-                    "no KEK is provisioned for service \"" + service + "\"; run `" + kProgramNameNarrow +
-                    " provision --service-name " + service + "` first");
+                throw CliError(NoKekMessage(service));
             }
             std::string message = "hkdfguard_wrap_dek failed: " + DescribeStatus(rc);
             throw CliError(message);
         }
 
+        wrapped.resize(static_cast<size_t>(wrappedLen));
+        return wrapped;
+    }
+
+    // The same for `protect`'s secret, bound to `secretName`.
+    std::vector<uint8_t> WrapSecret(const std::string &service, const std::string &secretName, const BYTE *secret,
+                                    size_t secretLen) {
+        std::vector<uint8_t> wrapped(HKDFGUARD_SECRET_WRAPPED_MAX_LEN);
+        int32_t wrappedLen = static_cast<int32_t>(wrapped.size());
+        const int32_t rc = hkdfguard_wrap_secret(service.c_str(), secretName.c_str(), secret,
+                                                 static_cast<int32_t>(secretLen), wrapped.data(), &wrappedLen);
+        if (rc == HKDFGUARD_ERR_KEK_NOT_FOUND) {
+            throw CliError(NoKekMessage(service));
+        }
+        if (rc != HKDFGUARD_OK) {
+            throw CliError("hkdfguard_wrap_secret failed: " + DescribeStatus(rc));
+        }
         wrapped.resize(static_cast<size_t>(wrappedLen));
         return wrapped;
     }
@@ -1772,12 +1992,18 @@ namespace {
     // no_follow_open.h), then refuses an 8.3 short name anywhere in those
     // folders - check (3) on the deepest one, whose canonical path spells
     // every folder above it. `what` names the path in messages. `full` must
-    // already have passed RequireLocalDrivePath.
-    hkdfguard_nofollow::FolderChain WalkToParent(const std::string &full, const std::string &what) {
+    // already have passed RequireLocalDrivePath. With `hideUnopened`, a
+    // folder the walk could not open is shown as "its folder": the path may
+    // be a secret typed where a path belongs (OpenInputFile), and a folder
+    // that isn't there is part of it. A link or file the walk found is a
+    // real entry on disk, and is named.
+    hkdfguard_nofollow::FolderChain WalkToParent(
+        const std::string &full, const std::string &what, bool hideUnopened = false) {
         hkdfguard_nofollow::FolderChain chain;
         hkdfguard_nofollow::Error error;
         if (!hkdfguard_nofollow::OpenFolderChain(Utf8ToWide(full), chain, error)) {
-            const std::string at = WideToUtf8(error.at);
+            const std::string found = WideToUtf8(error.at);
+            const std::string at = hideUnopened ? std::string("its folder") : found;
             switch (error.failure) {
                 case hkdfguard_nofollow::Failure::NotLocalDrive:
                     throw CliError(
@@ -1785,10 +2011,10 @@ namespace {
                         "refused)");
                 case hkdfguard_nofollow::Failure::ReparsePoint:
                     throw CliError(
-                        what + " resolves through a symbolic link, junction or other reparse point at \"" + at +
+                        what + " resolves through a symbolic link, junction or other reparse point at \"" + found +
                         "\"; it must be a real local path with no links in it (nothing was opened through the link)");
                 case hkdfguard_nofollow::Failure::NotADirectory:
-                    throw CliError(what + ": \"" + at + "\" is a file, not a folder");
+                    throw CliError(what + ": \"" + found + "\" is a file, not a folder");
                 case hkdfguard_nofollow::Failure::OpenFailed:
                     if (error.win32 == ERROR_FILE_NOT_FOUND || error.win32 == ERROR_PATH_NOT_FOUND) {
                         throw CliError("the directory for " + what + " (" + at + ") does not exist");
@@ -2031,6 +2257,28 @@ namespace {
         return same(env(L"ProgramData")) || same(env(L"PUBLIC")) || same(windowsTemp);
     }
 
+    // Opens a file that may already exist, as every open in this tool must:
+    // whoever can read a file can hold an oplock on it, and an ordinary open
+    // then waits for as long as they like - with the key folder's lock held,
+    // stopping every other writer too. FILE_COMPLETE_IF_OPLOCKED refuses at
+    // once instead (ERROR_SHARING_VIOLATION, OpenRelative), and that is retried
+    // briefly, for a backup or scanning tool that has the file for a moment -
+    // the library's own rule for reading a key file (key_file.cpp).
+    bool OpenExisting(HANDLE parent, const std::wstring &name, ACCESS_MASK access, ULONG share, ULONG disposition,
+                      ULONG options, PSECURITY_DESCRIPTOR sd, hkdfguard_nofollow::Handle &out, DWORD &err) {
+        constexpr int kSharingRetries = 3;
+        for (int attempt = 0;; ++attempt) {
+            if (hkdfguard_nofollow::OpenRelative(parent, name, access, share, disposition,
+                                                 options | FILE_COMPLETE_IF_OPLOCKED, sd, out, err)) {
+                return true;
+            }
+            if (err != ERROR_SHARING_VIOLATION || attempt == kSharingRetries) {
+                return false;
+            }
+            Sleep(50);
+        }
+    }
+
     // The fix for a folder that fails the rule, as icacls commands an
     // administrator can paste into an elevated prompt. /inheritance:r drops
     // every inherited ACE and /grant:r sets the three that are wanted; an
@@ -2039,22 +2287,26 @@ namespace {
     std::string KeyFolderFix(const std::string &folder, const std::string &explicitSid = std::string()) {
         if (IsSharedSystemFolder(folder)) {
             return "; " + folder + " is a shared system folder - do not change its permissions; keep key files in a "
-                   "folder of their own instead, for example one directly under the drive root, prepared from an "
+                   "folder of their own instead, for example one directly under the drive root, created from an "
                    "elevated prompt with:\n"
-                   "  mkdir C:\\HkdfGuardKeys\\<app>\n"
-                   "  icacls C:\\HkdfGuardKeys /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "
-                   "*S-1-5-32-545:(OI)(CI)RX HkdfGuardDeployers:(CI)(RX,WD,AD)\n"
-                   "  icacls C:\\HkdfGuardKeys /setowner *S-1-5-32-544 /T\n"
+                   "  " + kProgramNameNarrow + " setup-key-dir --path C:\\HkdfGuardKeys\n"
+                   "  " + kProgramNameNarrow + " setup-key-dir --path C:\\HkdfGuardKeys\\<app>\n"
                    "(see \"Where to keep key files\" in docs/admin-guide.md)";
         }
-        return "; remove every other account's rights to it, from an elevated prompt:\n" +
+        // Never /setowner: taking over a folder another account made only
+        // makes it, and what that account left in it, look trusted. The
+        // deployer group only under the production model, the only one that
+        // trusts it in a key folder.
+        const bool production = hkdfguard::LoadSecurityModel() == hkdfguard::SecurityModel::Production;
+        return "; if another account made this folder, or could have put files in it, delete it and create it again "
+               "with `" + std::string(kProgramNameNarrow) + " setup-key-dir --path \"" + folder + "\"`. If only its "
+               "permissions are wrong, remove every other account's rights to it, from an elevated prompt:\n" +
                (explicitSid.empty() ? std::string()
                                     : "  icacls \"" + folder + "\" /remove:g " + explicitSid + "\n") +
                "  icacls \"" + folder + "\" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F "
-               "*S-1-5-32-545:(OI)(CI)RX HkdfGuardDeployers:(CI)(RX,WD,AD)\n"
-               "  icacls \"" + folder + "\" /setowner *S-1-5-32-544 /T\n"
-               "then check that `icacls \"" + folder + "\"` lists only SYSTEM, Administrators, Users (RX) and "
-               "HkdfGuardDeployers (RX,WD,AD), and "
+               "*S-1-5-32-545:(OI)(CI)RX" + (production ? " HkdfGuardDeployers:(CI)(RX,WD,AD)" : "") + "\n"
+               "then check that `icacls \"" + folder + "\"` lists only SYSTEM, Administrators" +
+               (production ? ", Users (RX) and HkdfGuardDeployers (RX,WD,AD)" : " and Users (RX)") + ", and "
                "that every folder above it passes too (see \"Where to keep key files\" in docs/admin-guide.md)";
     }
 
@@ -2250,7 +2502,7 @@ namespace {
 
         hkdfguard_nofollow::Handle leaf;
         DWORD err = 0;
-        if (hkdfguard_nofollow::OpenRelative(
+        if (OpenExisting(
                 chain.parent(), chain.leaf, FILE_READ_ATTRIBUTES,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, 0, nullptr, leaf, err)) {
             RequireRealObjectAtExpectedPath(leaf.get(), full, path, /*allowDirectory=*/false);
@@ -2265,8 +2517,8 @@ namespace {
     void WriteWrappedKeyFile(const std::string &path, const std::vector<uint8_t> &bytes,
                              const KeyFileSecurity &security); // below
 
-    // The largest file `wrap --force` replaces: a key file is 140 bytes, so
-    // anything far larger is not one, and is refused rather than read.
+    // The largest file --force replaces: a key file is 140 bytes, or 366 for
+    // a secret's, so anything far larger is not one, and is refused rather than read.
     constexpr LONGLONG kMaxReplacedKeyFileLen = 4096;
 
     // Renames the staged file open as `staged` over `name` in the folder
@@ -2275,7 +2527,8 @@ namespace {
     // FILE_RENAME_POSIX_SEMANTICS): the replaced file is unlinked, but a
     // handle already open on it - opened sharing delete - stays valid, so
     // its old contents can still be overwritten afterwards. A Win32 error,
-    // or ERROR_SUCCESS.
+    // or ERROR_SUCCESS; ERROR_SHARING_VIOLATION if someone holds an oplock on
+    // the replaced file and won't give it up (SetRenameInformation).
     DWORD RenameReplacingPosix(HANDLE staged, HANDLE folder, const std::wstring &name) {
         constexpr ULONG kFileRenameInformationEx = 65; // FILE_INFORMATION_CLASS, ntifs.h
         constexpr ULONG kReplaceIfExists = 0x00000001;  // FILE_RENAME_REPLACE_IF_EXISTS
@@ -2293,10 +2546,8 @@ namespace {
         info->RootDirectory = folder;
         info->FileNameLength = static_cast<ULONG>(name_bytes);
         std::memcpy(info->FileName, name.data(), name_bytes);
-        IO_STATUS_BLOCK io{};
-        const NTSTATUS status = NtSetInformationFile(staged, &io, info, static_cast<ULONG>(buffer.size()),
-                                                     static_cast<FILE_INFORMATION_CLASS>(kFileRenameInformationEx));
-        return status < 0 ? RtlNtStatusToDosError(status) : ERROR_SUCCESS;
+        return hkdfguard::delivery::SetRenameInformation(staged, info, static_cast<ULONG>(buffer.size()),
+                                                         kFileRenameInformationEx);
     }
 
     // Overwrites the first `size` bytes of the file open as `file` -
@@ -2352,8 +2603,11 @@ namespace {
     // security model - read for each deployer group, which is all
     // LockFileEx needs. Nobody else can open it, so nobody else can hold
     // it, and only an account trusted to create files in a key folder can
-    // create it there. An existing one must pass the key-file owner and
-    // DACL test, as a key file must. It is never removed: a lock file that
+    // create it there. `setup-key-dir` creates it up front, as
+    // Administrators. An existing one must pass the key-file owner and
+    // DACL test, as a key file must, and grant nobody else anything at all:
+    // a key file may be readable by others, but whoever can read this one
+    // can hold it. It is never removed: a lock file that
     // came and went would let two writers lock two different files.
     class KeyFolderLock {
     public:
@@ -2395,6 +2649,53 @@ namespace {
         return sddl;
     }
 
+    // Refuses a lock file that gives any access to an account other than
+    // those KeyFolderLockSddl names, or its owner - trusted already, by
+    // CheckObjectTrust.
+    void RequireOnlyWritersMayOpen(HANDLE file, const std::wstring &sddl, const std::string &what) {
+        struct Free {
+            void operator()(void *p) const { LocalFree(p); }
+        };
+        PSECURITY_DESCRIPTOR raw = nullptr;
+        PSID owner = nullptr;
+        PACL dacl = nullptr;
+        const DWORD rc = GetSecurityInfo(file, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                         &owner, nullptr, &dacl, nullptr, &raw);
+        if (rc != ERROR_SUCCESS) {
+            throw CliError(what + ": its permissions could not be read: " + FormatWin32Error(rc));
+        }
+        const std::unique_ptr<void, Free> actual(raw);
+        raw = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &raw, nullptr)) {
+            throw CliError(what + ": its permissions could not be checked: " + FormatWin32Error(GetLastError()));
+        }
+        const std::unique_ptr<void, Free> expected(raw);
+        BOOL present = FALSE;
+        BOOL defaulted = FALSE;
+        PACL allowed = nullptr;
+        const std::string remedy =
+            ", so that account could hold it and stop every wrap --force and rewrap. Nothing was changed. Have an "
+            "administrator delete it; the next wrap --force or rewrap makes it again";
+        if (dacl == nullptr || !GetSecurityDescriptorDacl(expected.get(), &present, &allowed, &defaulted) ||
+            allowed == nullptr) {
+            throw CliError(what + " has no access list" + remedy);
+        }
+        const hkdfguard::DaclWalkResult walk =
+            hkdfguard::WalkAllowAces(dacl, [&](PSID sid, ACCESS_MASK mask, BYTE /*flags*/) {
+                bool known = mask == 0 || (owner != nullptr && EqualSid(sid, owner) != FALSE);
+                const hkdfguard::DaclWalkResult listed =
+                    hkdfguard::WalkAllowAces(allowed, [&](PSID named, ACCESS_MASK /*mask*/, BYTE /*flags*/) {
+                        known = known || EqualSid(sid, named) != FALSE;
+                    });
+                if (!known || listed != hkdfguard::DaclWalkResult::Complete) {
+                    throw CliError(what + " can be opened by " + AccountNameOf(sid) + remedy);
+                }
+            });
+        if (walk != hkdfguard::DaclWalkResult::Complete) {
+            throw CliError(what + " has an access list entry that can't be judged" + remedy);
+        }
+    }
+
     KeyFolderLock LockKeyFolder(const hkdfguard_nofollow::FolderChain &chain, const std::string &path) {
         static constexpr wchar_t kLockName[] = L".hkdfguard.lock";
         const size_t separator = path.find_last_of("\\/");
@@ -2409,7 +2710,7 @@ namespace {
         }
         hkdfguard_nofollow::Handle file;
         DWORD err = 0;
-        const bool opened = hkdfguard_nofollow::OpenRelative(
+        const bool opened = OpenExisting(
             chain.parent(), kLockName, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, sd, file, err);
         LocalFree(sd);
@@ -2435,6 +2736,7 @@ namespace {
         } catch (const hkdfguard::HkdfGuardError &e) {
             throw CliError(std::string(e.what()) + "; nothing was changed");
         }
+        RequireOnlyWritersMayOpen(file.get(), sddl, what);
         const auto deadline = std::chrono::steady_clock::now() + hkdfguard::delivery::LockWait();
         while (true) {
             OVERLAPPED at{};
@@ -2487,14 +2789,14 @@ namespace {
         hkdfguard_nofollow::Handle old;
         bool scrub = false;
         DWORD err = 0;
-        if (hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_WRITE_DATA, kShareAll, FILE_OPEN,
+        if (OpenExisting(chain.parent(), chain.leaf, FILE_WRITE_DATA, kShareAll, FILE_OPEN,
                                              FILE_NON_DIRECTORY_FILE, nullptr, old, err)) {
             scrub = true;
         } else if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
             // No write access to it: open it without any, to replace it
             // unscrubbed. Gone meanwhile is the same as never there.
             DWORD probeErr = 0;
-            if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, 0, kShareAll, FILE_OPEN,
+            if (!OpenExisting(chain.parent(), chain.leaf, 0, kShareAll, FILE_OPEN,
                                                   FILE_NON_DIRECTORY_FILE, nullptr, old, probeErr) &&
                 probeErr != ERROR_FILE_NOT_FOUND && probeErr != ERROR_PATH_NOT_FOUND) {
                 throw CliError("failed to open " + path + " to replace it: " + FormatWin32Error(probeErr));
@@ -2512,8 +2814,8 @@ namespace {
         const auto oldSize = std::bit_cast<LONGLONG>(sizeField);
         if (oldSize > kMaxReplacedKeyFileLen) {
             throw CliError(path + " is " + std::to_string(oldSize) + " bytes, far larger than a key file (" +
-                           std::to_string(HKDFGUARD_WRAPPED_MAX_LEN) +
-                           " bytes); --force replaces only a key file, so it was left unchanged");
+                           std::to_string(HKDFGUARD_WRAPPED_MAX_LEN) + " bytes, or " +
+                           std::to_string(HKDFGUARD_SECRET_WRAPPED_MAX_LEN) + " for a secret's); --force replaces only a key file, so it was left unchanged");
         }
 
         // 2. The new file, staged beside it.
@@ -2558,8 +2860,9 @@ namespace {
         }
 
         // 3. Renamed over the old one. A reader that has the old file open
-        // without sharing delete (hkdfguard_open_file, for a moment) makes
-        // the rename fail; it is retried briefly. A volume without POSIX
+        // without sharing delete (hkdfguard_open_file, for a moment), or
+        // holds an oplock on it, makes the rename fail; it is retried
+        // briefly, never waited on for as long as they like. A volume without POSIX
         // rename semantics gets a plain replacing rename, which needs the
         // old file's handle closed first, so its contents can't be
         // overwritten afterwards.
@@ -2790,7 +3093,8 @@ namespace {
 
     hkdfguard_nofollow::Handle OpenInputFile(const std::string &flag, const std::string &path);
 
-    // Reads the DEK's base64 text from --dek-file into `scratch`. The path
+    // Reads a plaintext DEK or secret from --dek-file or --secret-file into
+    // `scratch`. The path
     // rules are the key file's (see "The output path must be a real file"
     // above), checked before and on the open handle by OpenInputFile:
     //   - exact names, and on a local drive: never UNC, a mapped network
@@ -2801,14 +3105,23 @@ namespace {
     //     above it is ever followed, so nothing is opened on another machine;
     //   - a regular file, opened without following a reparse point;
     //   - no 8.3 short name anywhere in it;
-    // then RequireTrustedDekFile, then at most kMaxDekStdinLen bytes. Opened
+    // then RequireTrustedDekFile, then at most input.maxText bytes. Opened
     // with read sharing only, so nobody can change it while it's read.
     // Unlike the key file, a hard link isn't refused: nothing here writes
     // through it.
-    void ReadDekFile(const std::string &path, DekScratch &scratch) {
-        const hkdfguard_nofollow::Handle file = OpenInputFile("--dek-file", path);
-        RequireTrustedDekFile(file.get(), path);
-        ReadBoundedInto(file.get(), "--dek-file", scratch);
+    void ReadInputFile(const std::string &path, InputScratch &scratch) {
+        const hkdfguard_nofollow::Handle file = OpenInputFile(scratch.input.fileFlag, path);
+        RequireTrustedDekFile(file.get(), path, scratch.input.fileFlag, scratch.input.fileKind);
+        ReadBoundedInto(file.get(), scratch.input.fileFlag, scratch);
+    }
+
+    // The plaintext DEK or secret from `file`, or from stdin without one.
+    void ReadInput(const std::optional<std::string> &file, InputScratch &scratch) {
+        if (file) {
+            ReadInputFile(*file, scratch);
+        } else {
+            ReadInputFromStdin(scratch);
+        }
     }
 
     // MARK: - KEK inspection and retirement (retire and status only)
@@ -2889,10 +3202,6 @@ namespace {
         return FormatWin32Error(static_cast<DWORD>(status)) + " (" + code + ")";
     }
 
-#ifndef TBS_E_TPM_NOT_FOUND
-#define TBS_E_TPM_NOT_FOUND ((SECURITY_STATUS)0x8028400FL)
-#endif
-
     struct OpenedKek {
         KekProvider provider;
         ScopedNCryptHandle storage; // kept open for as long as the key handle
@@ -2901,20 +3210,25 @@ namespace {
 
     // Opens `service`'s KEK on `provider`, or returns nullopt when that
     // provider definitely holds none: the key name doesn't exist there
-    // (NTE_BAD_KEYSET), or - TPM only - this machine has no usable TPM
-    // provider at all, so nothing can be stored on it. Anything else
-    // (access denied, a TPM that is busy or errors) throws: a key may well
-    // be there, and "can't tell" must never be reported as "absent".
+    // (NTE_BAD_KEYSET), or - TPM only - this machine has no TPM device, so
+    // nothing can be stored on it. Anything else (access denied, a TPM that is
+    // busy, errors or can't be opened) throws: a key may well
+    // be there, and "can't tell" must never be reported as "absent". A TPM
+    // that is turned off throws TpmTurnedOffError.
     std::optional<OpenedKek> OpenKekDirect(const std::string &service, KekProvider provider) {
         OpenedKek result{provider, {}, {}};
         SECURITY_STATUS status = NCryptOpenStorageProvider(
             reinterpret_cast<NCRYPT_PROV_HANDLE *>(result.storage.put()), NCryptProviderName(provider), 0);
         if (status != ERROR_SUCCESS) {
-            if (provider == KekProvider::Tpm) {
+            if (provider == KekProvider::Tpm && hkdfguard::MeansNoTpmDevice(status)) {
                 return std::nullopt;
             }
-            throw CliError(
-                std::string("cannot open the ") + ProviderLabel(provider) + ": " + NCryptErrorText(status));
+            const std::string message =
+                std::string("cannot open the ") + ProviderLabel(provider) + ": " + NCryptErrorText(status);
+            if (provider == KekProvider::Tpm && hkdfguard::IsNoUsableTpmStatus(status)) {
+                throw TpmTurnedOffError(message);
+            }
+            throw CliError(message);
         }
 
         std::wstring name = KekKeyName(service);
@@ -2928,7 +3242,7 @@ namespace {
         if (status == NTE_BAD_KEYSET) {
             return std::nullopt;
         }
-        if (provider == KekProvider::Tpm && (status == TBS_E_TPM_NOT_FOUND || status == NTE_DEVICE_NOT_FOUND)) {
+        if (provider == KekProvider::Tpm && hkdfguard::MeansNoTpmDevice(status)) {
             return std::nullopt;
         }
         if (status == NTE_PERM || status == static_cast<SECURITY_STATUS>(ERROR_ACCESS_DENIED)) {
@@ -3016,19 +3330,30 @@ namespace {
     }
 
     // Every persisted key under `service`'s name, on both providers, in that
-    // order, each opened and inspected. `only` restricts it to one.
+    // order, each opened and inspected. `only` restricts it to one. With
+    // `tpmTurnedOff`, a TPM that is turned off is passed over and the reason
+    // stored there, for the caller to report; without it, that throws.
     struct FoundKek {
         OpenedKek opened;
         KeyInspection inspection;
     };
 
-    std::vector<FoundKek> FindKeks(const std::string &service, std::optional<KekProvider> only = std::nullopt) {
+    std::vector<FoundKek> FindKeks(const std::string &service, std::optional<KekProvider> only = std::nullopt,
+                                   std::optional<std::string> *tpmTurnedOff = nullptr) {
         std::vector<FoundKek> found;
         for (KekProvider p : {KekProvider::Tpm, KekProvider::Software}) {
             if (only && *only != p) {
                 continue;
             }
-            std::optional<OpenedKek> opened = OpenKekDirect(service, p);
+            std::optional<OpenedKek> opened;
+            try {
+                opened = OpenKekDirect(service, p);
+            } catch (const TpmTurnedOffError &e) {
+                if (tpmTurnedOff == nullptr) {
+                    throw;
+                }
+                *tpmTurnedOff = e.message;
+            }
             if (!opened) {
                 continue;
             }
@@ -3043,6 +3368,27 @@ namespace {
         return std::string(ProviderFlag(k.opened.provider)) + ": " +
                (k.inspection.isP256Ecdh ? "fingerprint " + HexString(k.inspection.fingerprint)
                                         : k.inspection.description);
+    }
+
+    // retire with no --provider on a host whose TPM is turned off: the KEK
+    // may be there, or a second one, so it says so, and goes on only with a
+    // software KEK the operator named by fingerprint. --corrupt names no
+    // key, so there it needs --provider.
+    void RequireUnambiguousWithoutTpm(const RetireArgs &args, const std::string &service, bool foundAny,
+                                      const std::optional<std::string> &tpmTurnedOff) {
+        if (!tpmTurnedOff) {
+            return;
+        }
+        if (!foundAny) {
+            throw CliError("no KEK for service \"" + service + "\" is in the software key store, and the TPM could not "
+                           "be checked: " + *tpmTurnedOff + "; nothing was deleted");
+        }
+        if (!args.fingerprint) {
+            throw CliError("the TPM could not be checked for a KEK for service \"" + service + "\": " + *tpmTurnedOff +
+                           "; nothing was deleted. To retire the corrupt key in the software key store, pass "
+                           "--provider software");
+        }
+        Printf(stderr, "note: the TPM could not be checked for a KEK under this name: %s\n", tpmTurnedOff->c_str());
     }
 
     bool ProcessIsElevated() {
@@ -3144,9 +3490,11 @@ namespace {
     // Every version 2 KEK under `service`'s name, on both providers in that
     // order; `only` restricts it to one. As FindKeks: only a definite answer
     // is accepted - a provider that can't be judged (access denied, a busy
-    // TPM) throws, so "can't tell" is never reported as "absent". A host with
-    // no usable TPM provider holds no TPM KEK, so it is absent there.
-    std::vector<FoundV2Kek> FindV2Keks(const std::string &service, std::optional<KekProvider> only = std::nullopt) {
+    // TPM, one that can't be opened) throws, so "can't tell" is never reported
+    // as "absent". A host with no TPM device holds no TPM KEK, so it is absent
+    // there. `tpmTurnedOff` is as FindKeks's.
+    std::vector<FoundV2Kek> FindV2Keks(const std::string &service, std::optional<KekProvider> only = std::nullopt,
+                                       std::optional<std::string> *tpmTurnedOff = nullptr) {
         std::vector<FoundV2Kek> found;
         for (KekProvider p : {KekProvider::Tpm, KekProvider::Software}) {
             if (only && *only != p) {
@@ -3156,6 +3504,15 @@ namespace {
             try {
                 inspection = hkdfguard::InspectV2Kek(Utf8ToWide(service), V2ProviderType(p));
             } catch (const hkdfguard::HkdfGuardError &e) {
+                // InspectV2Kek's code for a TPM that is turned off, and only
+                // for that (kek_v2.h).
+                if (p == KekProvider::Tpm && e.code() == HKDFGUARD_ERR_PROVIDER_UNAVAILABLE) {
+                    if (tpmTurnedOff == nullptr) {
+                        throw TpmTurnedOffError(e.what());
+                    }
+                    *tpmTurnedOff = e.what();
+                    continue;
+                }
                 throw CliError(
                     "cannot inspect the payload version 2 KEK for service \"" + service + "\" on the " +
                     V2ProviderLabel(p) + ": " + e.what() + " (" + DescribeStatus(e.code()) + ")");
@@ -3238,13 +3595,14 @@ namespace {
     // provider error), so scripts can tell "no key" from "can't tell".
     // The version 1 part of status: the KEK the KeyStoragePolicy selects,
     // and any other version 1 key under the service's name.
-    void RunStatusV1(const std::string &service) {
+    // `tpmTurnedOff` is FindKeks's: RunStatus reports it.
+    void RunStatusV1(const std::string &service, std::optional<std::string> &tpmTurnedOff) {
         int32_t exists = 0;
         int32_t rc = hkdfguard_kek_exists(service.c_str(), &exists);
         if (rc != HKDFGUARD_OK) {
             throw CliError("could not determine the KEK state for service \"" + service + "\": " + DescribeStatus(rc));
         }
-        std::vector<FoundKek> found = FindKeks(service);
+        std::vector<FoundKek> found = FindKeks(service, std::nullopt, &tpmTurnedOff);
 
         if (exists == 0) {
             Printf(stdout, "kek: absent\n");
@@ -3297,7 +3655,7 @@ namespace {
     // The version 2 part of status, in the same shape: the KEK the
     // KeyStoragePolicy selects (through the library's ABI), then every other
     // version 2 KEK under the service's name.
-    void RunStatusV2(const std::string &service) {
+    void RunStatusV2(const std::string &service, std::optional<std::string> &tpmTurnedOff) {
         int32_t exists = 0;
         int32_t rc = hkdfguard_kek_exists(service.c_str(), &exists);
         if (rc == HKDFGUARD_ERR_KEK_INVALID) {
@@ -3306,7 +3664,7 @@ namespace {
             // there - as version 1's status does for a corrupt key - but a
             // key whose only fault is its access list is not corrupt, and
             // its remedy is the opposite one.
-            const std::vector<FoundV2Kek> found = FindV2Keks(service);
+            const std::vector<FoundV2Kek> found = FindV2Keks(service, std::nullopt, &tpmTurnedOff);
             const bool any_corrupt = std::ranges::any_of(found, [](const FoundV2Kek &k) {
                 return k.inspection.state == hkdfguard::V2KekInspection::State::Invalid;
             });
@@ -3325,7 +3683,7 @@ namespace {
         if (rc != HKDFGUARD_OK) {
             throw CliError("could not determine the KEK state for service \"" + service + "\": " + DescribeStatus(rc));
         }
-        std::vector<FoundV2Kek> found = FindV2Keks(service);
+        std::vector<FoundV2Kek> found = FindV2Keks(service, std::nullopt, &tpmTurnedOff);
 
         if (exists == 0) {
             Printf(stdout, "kek: absent\n");
@@ -3376,10 +3734,11 @@ namespace {
         const int version = HostPayloadVersion();
         Printf(stdout, "payload version: %s\n", PayloadVersionDescription(version));
 
+        std::optional<std::string> tpmTurnedOff;
         if (version == 2) {
-            RunStatusV2(service);
+            RunStatusV2(service, tpmTurnedOff);
         } else {
-            RunStatusV1(service);
+            RunStatusV1(service, tpmTurnedOff);
         }
 
         // A KEK of the other payload version is never used on this host -
@@ -3388,12 +3747,12 @@ namespace {
         // is only a note.
         try {
             if (version == 2) {
-                for (const FoundKek &k : FindKeks(service)) {
+                for (const FoundKek &k : FindKeks(service, std::nullopt, &tpmTurnedOff)) {
                     Printf(stdout, "other key under this name (payload version 1, unused while ClassicalMode is absent or 0): %s\n",
                             DescribeFound(k).c_str());
                 }
             } else {
-                for (const FoundV2Kek &k : FindV2Keks(service)) {
+                for (const FoundV2Kek &k : FindV2Keks(service, std::nullopt, &tpmTurnedOff)) {
                     Printf(stdout, "other key under this name (payload version 2, unused while ClassicalMode is 1): %s\n",
                             DescribeFoundV2(k).c_str());
                 }
@@ -3401,6 +3760,9 @@ namespace {
         } catch (const CliError &e) {
             Printf(stdout, "note: could not check for payload version %d keys under this name: %s\n",
                     version == 2 ? 1 : 2, e.message.c_str());
+        }
+        if (tpmTurnedOff) {
+            Printf(stdout, "note: the TPM could not be checked for keys under this name: %s\n", tpmTurnedOff->c_str());
         }
     }
 
@@ -3468,7 +3830,10 @@ namespace {
     // again; replacing it in that window takes administrator rights, which
     // retire's caller has anyway.
     void RunRetireV2(const RetireArgs &args, const std::string &service) {
-        std::vector<FoundV2Kek> found = FindV2Keks(service, args.provider);
+        std::optional<std::string> tpmTurnedOff;
+        std::vector<FoundV2Kek> found =
+            FindV2Keks(service, args.provider, args.provider ? nullptr : &tpmTurnedOff);
+        RequireUnambiguousWithoutTpm(args, service, !found.empty(), tpmTurnedOff);
         if (found.empty()) {
             throw CliError(
                 "no payload version 2 KEK exists for service \"" + service + "\"" +
@@ -3589,7 +3954,9 @@ namespace {
             return;
         }
 
-        std::vector<FoundKek> found = FindKeks(service, args.provider);
+        std::optional<std::string> tpmTurnedOff;
+        std::vector<FoundKek> found = FindKeks(service, args.provider, args.provider ? nullptr : &tpmTurnedOff);
+        RequireUnambiguousWithoutTpm(args, service, !found.empty(), tpmTurnedOff);
         if (found.empty()) {
             throw CliError(
                 "no KEK exists for service \"" + service + "\"" +
@@ -3694,7 +4061,7 @@ namespace {
     std::string DeliveryFailure(const hkdfguard::HkdfGuardError &e) {
         const int code = e.code();
         std::string text = std::string(e.what()) + " (" + StatusName(code);
-        if (code <= HKDFGUARD_ERR_DELIVERY_UNSUPPORTED && code >= HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED) {
+        if (code <= HKDFGUARD_ERR_DELIVERY_UNSUPPORTED && code >= HKDFGUARD_ERR_ENVELOPE_WRONG_SECRET) {
             text += ": " + DescribeStatus(code);
         }
         return text + ")";
@@ -3712,21 +4079,28 @@ namespace {
     }
 
     // Opens an existing file for reading by the rules --dek-file is opened
-    // by (see ReadDekFile): exact names, a local drive, reached by the walk
+    // by (see ReadInputFile): exact names, a local drive, reached by the walk
     // without following a link, a regular file that is not itself a
     // reparse point, and no 8.3 short name. `what` is "<flag> <path>".
     // A folder opens, and is then refused as "not a regular file".
     hkdfguard_nofollow::Handle OpenInputFile(const std::string &flag, const std::string &path) {
+        // The path is shown only once a file has been opened there. Until
+        // then it may be a secret typed in its place (`--secret-file <the
+        // secret>`), and an error naming it would print the secret to the
+        // console and to CI logs.
         const std::string what = flag + " " + path;
-        RequireExactPathNames(path, what);
-        RequireLocalDrivePath(path, what);
+        const std::string unseen = flag + " " + ShownArgument(path) +
+                                   " (this flag takes the path of a file; if a path was meant, check that it "
+                                   "exists)";
+        RequireExactPathNames(path, unseen);
+        RequireLocalDrivePath(path, unseen);
         const std::string expected = FullPath(path);
-        hkdfguard_nofollow::FolderChain chain = WalkToParent(expected, what);
+        const hkdfguard_nofollow::FolderChain chain = WalkToParent(expected, unseen, /*hideUnopened=*/true);
         hkdfguard_nofollow::Handle file;
         DWORD err = 0;
-        if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, 0,
+        if (!OpenExisting(chain.parent(), chain.leaf, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, 0,
                                               nullptr, file, err)) {
-            throw CliError("failed to open " + what + ": " + FormatWin32Error(err));
+            throw CliError("failed to open " + unseen + ": " + FormatWin32Error(err));
         }
         if (GetFileType(file.get()) != FILE_TYPE_DISK) {
             throw CliError(what + " is not a regular file");
@@ -3781,37 +4155,137 @@ namespace {
         return bytes;
     }
 
-    // The envelope `wrap` was pointed at: raw bytes, read up to one more
-    // than the largest envelope (9048), so an over-long one is seen to be
-    // and refused by the parser as ENVELOPE_MALFORMED. Never base64; no
-    // newline stripped. Standard input may be a pipe or a file, never a
-    // console.
-    std::vector<uint8_t> ReadEnvelope(const WrapArgs &args) {
-        constexpr size_t kRead = hkdfguard::delivery::kMaxEnvelopeLen + 1;
-        if (args.dekEnvelopeFile) {
-            hkdfguard_nofollow::Handle file = OpenInputFile("--dek-envelope-file", *args.dekEnvelopeFile);
-            std::vector<uint8_t> bytes(kRead);
-            bytes.resize(ReadAllInto(file.get(), "--dek-envelope-file " + *args.dekEnvelopeFile, bytes.data(), kRead));
+    // One kind of sealed delivery the host reads.
+    struct SealedInput {
+        const char *subject; // "the envelope"
+        const char *stdinFlag;
+        const char *fileFlag;
+        size_t maxLen;
+    };
+    constexpr SealedInput kSealedDek{"the envelope", "--dek-envelope-stdin", "--dek-envelope-file",
+                                     hkdfguard::delivery::kMaxEnvelopeLen};
+    constexpr SealedInput kSealedSecret{"the sealed secret", "--secret-envelope-stdin", "--secret-envelope-file",
+                                        hkdfguard::delivery::kMaxSealedSecretLen};
+
+    // The envelope `wrap`, or the sealed secret `protect`, was pointed at:
+    // raw bytes from `file`, or from stdin without one, read up to one more
+    // than the largest there is, so an over-long one is seen to be and
+    // refused by the parser as ENVELOPE_MALFORMED. Never base64; no newline
+    // stripped. Standard input may be a pipe or a file, never a console.
+    std::vector<uint8_t> ReadSealed(const SealedInput &kind, const std::optional<std::string> &file) {
+        std::vector<uint8_t> bytes(kind.maxLen + 1);
+        if (file) {
+            const hkdfguard_nofollow::Handle opened = OpenInputFile(kind.fileFlag, *file);
+            bytes.resize(ReadAllInto(opened.get(), std::string(kind.fileFlag) + " " + *file, bytes.data(), bytes.size()));
             return bytes;
         }
+        const std::string subject = kind.subject;
         HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
         if (in == nullptr || in == INVALID_HANDLE_VALUE) {
-            throw CliError("no stdin to read the envelope from for --dek-envelope-stdin");
+            throw CliError("no stdin to read " + subject + " from for " + kind.stdinFlag);
         }
         DWORD consoleMode = 0;
         if (GetConsoleMode(in, &consoleMode)) {
-            throw CliError(
-                "refusing to read the envelope from an interactive terminal: it is binary; pipe it in, or use "
-                "--dek-envelope-file <path>");
+            throw CliError("refusing to read " + subject + " from an interactive terminal: it is binary; pipe it in, "
+                           "or use " + kind.fileFlag + " <path>");
         }
-        std::vector<uint8_t> bytes(kRead);
-        bytes.resize(ReadAllInto(in, "the envelope on stdin", bytes.data(), kRead));
+        bytes.resize(ReadAllInto(in, subject + " on stdin", bytes.data(), bytes.size()));
         return bytes;
     }
 
+    void WriteStdoutOnce(HANDLE out, const BYTE *data, size_t len, const char *what = "the plaintext"); // below
+
     // MARK: - Run: wrap
 
-    void RunWrapEnvelope(WrapArgs &args, const KeyFileSecurity &security, const std::string &service);
+    // Where `wrap`, or `protect --key-file-path`, will write its key file.
+    struct KeyFileTarget {
+        std::string path;
+        std::optional<std::string> groupName;
+        bool force;
+        KeyFileSecurity security;
+    };
+
+    // Checks where the key file is to go, before anything secret is read or a
+    // provider reached. `inputFlag` and `inputFile` are the plaintext's file,
+    // if it comes from one: its name is checked along with this one's.
+    KeyFileTarget PrepareKeyFileTarget(const std::string &path, const std::optional<std::string> &groupName, bool force,
+                                       const char *inputFlag, const std::optional<std::string> &inputFile) {
+        // Before anything touches a path: a UNC or mapped-drive path
+        // would make this process connect to the server it names. The same
+        // rule as hkdfguard_open_file. Before even that, the names
+        // themselves: the path is used exactly as typed or not at all.
+        RequireExactPathNames(path, "--key-file-path " + path);
+        if (inputFile) {
+            RequireExactPathNames(*inputFile, std::string(inputFlag) + " " + *inputFile);
+        }
+        RequireLocalDrivePath(path, path);
+        if (inputFile) {
+            RequireLocalDrivePath(*inputFile, std::string(inputFlag) + " " + *inputFile);
+        }
+
+        // The output path must be a real file at a real location - no
+        // symlink, junction, or other reparse point at or above it, and none
+        // followed to find out (see WalkToParent) - in folders
+        // hkdfguard_open_file would trust (RequireTrustedKeyFileFolders: no
+        // other account may create, delete or rename entries in any folder
+        // below the drive root). Checked here, before any KEK or DEK work,
+        // so a bad path is rejected cheaply; the write/overwrite code
+        // re-checks on its own handles regardless. wrap never creates a
+        // missing folder - a folder it made would inherit its parent's
+        // rights, create rights included - so the operator prepares the
+        // folder (docs/admin-guide.md) and a missing one is an error.
+        //
+        // Also fail before touching a key storage provider if the output
+        // path already exists and --force wasn't passed. WriteWrappedKeyFile's
+        // FILE_CREATE is the actual guarantee against the exists-then-create
+        // race; this is a fail-fast convenience.
+        const bool exists = ValidateOutputPathIsReal(path);
+        if (exists && !force) {
+            throw CliError(path + " already exists; pass --force|-f to overwrite");
+        }
+
+        // Resolved before any key storage provider work, so a bad --group
+        // name fails before an expensive (and, with --force, destructive)
+        // operation runs. Without --group: owner-only.
+        return {path, groupName, force,
+                KeyFileSecurity(GetProcessOwnerSid(), groupName ? std::optional<std::vector<BYTE>>(
+                                                                      ResolveGroupSid(*groupName))
+                                                                : std::nullopt)};
+    }
+
+    // Writes the key file; returns who may read it, for the report.
+    std::string WriteKeyFile(const KeyFileTarget &target, const std::vector<uint8_t> &wrapped) {
+        if (target.force) {
+            ReplaceWrappedKeyFile(target.path, wrapped, target.security);
+        } else {
+            WriteWrappedKeyFile(target.path, wrapped, target.security);
+        }
+        return target.groupName ? "owner read/write + " + *target.groupName + " read-only"
+                                : std::string("owner read/write");
+    }
+
+    // Checks that `wrapped` was made under the KEK --fingerprint names, if it
+    // was given, and returns the line that reports the KEK used. Called before
+    // the payload is written anywhere: under PreferTpm the KEK can be the
+    // software one a TPM failure fell back to, and this is what tells the
+    // operator, or stops it. `what` is "the DEK" or "the secret".
+    std::string ConfirmFingerprint(const std::vector<uint8_t> &wrapped, const std::optional<Fingerprint> &expected,
+                                   const std::string &service, const std::string &what) {
+        // Every payload ends in its KEK's fingerprint, inside what its tag
+        // authenticates.
+        Fingerprint used{};
+        std::copy(wrapped.end() - static_cast<ptrdiff_t>(kFingerprintLen), wrapped.end(), used.begin());
+        if (expected && used != *expected) {
+            throw CliError("fingerprint mismatch for service \"" + service + "\": the service's KEK is " +
+                           HexString(used) + ", not " + HexString(*expected) + "; nothing was written -- " + what +
+                           " was NOT committed to that key");
+        }
+        return "fingerprint: " + HexString(used) +
+               (expected ? " (confirmed)"
+                         : " -- confirm it matches the one recorded when this service was provisioned");
+    }
+
+    void RunWrapEnvelope(const WrapArgs &args, const KeyFileTarget &target, const std::string &service);
 
     void RunWrap(WrapArgs &args) {
         // The service name, then - for a plaintext DEK - the policy's
@@ -3837,49 +4311,11 @@ namespace {
             }
         }
 
-        // Before anything touches a path: a UNC or mapped-drive path
-        // would make this process connect to the server it names. The same
-        // rule as hkdfguard_open_file. Before even that, the names
-        // themselves: the path is used exactly as typed or not at all.
-        RequireExactPathNames(args.keyFilePath, "--key-file-path " + args.keyFilePath);
-        if (args.dekFile) {
-            RequireExactPathNames(*args.dekFile, "--dek-file " + *args.dekFile);
-        }
-        RequireLocalDrivePath(args.keyFilePath, args.keyFilePath);
-        if (args.dekFile) {
-            RequireLocalDrivePath(*args.dekFile, "--dek-file " + *args.dekFile);
-        }
-
-        // The output path must be a real file at a real location - no
-        // symlink, junction, or other reparse point at or above it, and none
-        // followed to find out (see WalkToParent) - in folders
-        // hkdfguard_open_file would trust (RequireTrustedKeyFileFolders: no
-        // other account may create, delete or rename entries in any folder
-        // below the drive root). Checked here, before any KEK or DEK work,
-        // so a bad path is rejected cheaply; the write/overwrite code
-        // re-checks on its own handles regardless. wrap never creates a
-        // missing folder - a folder it made would inherit its parent's
-        // rights, create rights included - so the operator prepares the
-        // folder (docs/admin-guide.md) and a missing one is an error.
-        //
-        // Also fail before touching a key storage provider if the output
-        // path already exists and --force wasn't passed. WriteWrappedKeyFile's
-        // FILE_CREATE is the actual guarantee against the exists-then-create
-        // race; this is a fail-fast convenience.
-        const bool exists = ValidateOutputPathIsReal(args.keyFilePath);
-        if (exists && !args.force) {
-            throw CliError(args.keyFilePath + " already exists; pass --force|-f to overwrite");
-        }
-
-        // Resolved before any key storage provider work, so a bad --group
-        // name fails before an expensive (and, with --force, destructive)
-        // operation runs. Without --group: owner-only.
-        KeyFileSecurity security(
-            GetProcessOwnerSid(),
-            args.groupName ? std::optional<std::vector<BYTE>>(ResolveGroupSid(*args.groupName)) : std::nullopt);
+        const KeyFileTarget target =
+            PrepareKeyFileTarget(args.keyFilePath, args.groupName, args.force, "--dek-file", args.dekFile);
 
         if (args.envelope()) {
-            RunWrapEnvelope(args, security, DeliveryService(args.serviceName));
+            RunWrapEnvelope(args, target, DeliveryService(args.serviceName));
             return;
         }
 
@@ -3889,18 +4325,14 @@ namespace {
         std::vector<uint8_t> wrapped;
         {
             // Both the base64 text and the decoded DEK bytes are secret and
-            // live only in `scratch` (locked into RAM, see DekScratch), which
+            // live only in `scratch` (locked into RAM, see InputScratch), which
             // is wiped when this block ends - right after WrapDek, not
             // through the slow secure-overwrite and file write below.
             // hkdfguard_wrap_dek never zeroes the DEK it is given (see
             // aes_gcm.cpp), so this caller-side wipe is the one that counts.
-            DekScratch scratch;
-            if (args.dekFile) {
-                ReadDekFile(*args.dekFile, scratch);
-            } else {
-                ReadDekBase64FromStdin(scratch);
-            }
-            DecodeDek(scratch);
+            InputScratch scratch(kDekInput);
+            ReadInput(args.dekFile, scratch);
+            DecodeBase64(scratch);
             // The base64 text has served its only purpose.
             scratch.WipeText();
 
@@ -3928,17 +4360,37 @@ namespace {
         // still validated first.
         RequireMayPersistKeyFiles();
 
-        if (args.force) {
-            ReplaceWrappedKeyFile(args.keyFilePath, wrapped, security);
-        } else {
-            WriteWrappedKeyFile(args.keyFilePath, wrapped, security);
-        }
-
-        const std::string access =
-                args.groupName ? "owner read/write + " + *args.groupName + " read-only" : std::string("owner read/write");
+        const std::string fingerprint = ConfirmFingerprint(wrapped, args.fingerprint, service, "the DEK");
+        const std::string access = WriteKeyFile(target, wrapped);
         Printf(
             stdout, "wrapped key written to %s (%zu bytes, %s, service \"%s\")\n",
-            args.keyFilePath.c_str(), wrapped.size(), access.c_str(), service.c_str());
+            target.path.c_str(), wrapped.size(), access.c_str(), service.c_str());
+        Printf(stdout, "%s\n", fingerprint.c_str());
+    }
+
+    // Why the library refused a delivery, before anything was written.
+    std::string NotAccepted(const SealedInput &kind, const std::string &service, const hkdfguard::HkdfGuardError &e) {
+        return std::string(kind.subject) + " was not accepted: " +
+               (e.code() == HKDFGUARD_ERR_KEK_NOT_FOUND ? NoKekMessage(service) : DeliveryFailure(e)) +
+               "; nothing was written";
+    }
+
+    // Records a delivery as accepted, once its payload is out. `written` says
+    // where that is.
+    void CommitDelivery(hkdfguard::delivery::PendingDelivery &pending, const std::string &written,
+                        const SealedInput &kind) {
+        try {
+            pending.Commit();
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            throw CliError(written + ", but " + kind.subject +
+                           " was not recorded as accepted, so it could be delivered again until it expires: " +
+                           DeliveryFailure(e));
+        }
+    }
+
+    std::string DeliveredIn(const char *noun, const hkdfguard::delivery::PendingDelivery &pending) {
+        return std::string("delivered in ") + noun + " " + hkdfguard::delivery::Hex(pending.envelope_id()) +
+               ", signed by " + hkdfguard::delivery::Hex(pending.signer());
     }
 
     // wrap --dek-envelope-*: the delivery code verifies everything public,
@@ -3948,49 +4400,137 @@ namespace {
     // the envelope is recorded as accepted, so it can never be delivered
     // again. A failure before that records nothing: the envelope may be
     // delivered again until it expires.
-    void RunWrapEnvelope(WrapArgs &args, const KeyFileSecurity &security, const std::string &service) {
+    void RunWrapEnvelope(const WrapArgs &args, const KeyFileTarget &target, const std::string &service) {
         // Persisting a key file is a deployer's act (see RunWrap); checked
         // before the envelope is opened, so a refusal here costs no audit
         // record and no provider call.
         RequireMayPersistKeyFiles();
 
-        const std::vector<uint8_t> envelope = ReadEnvelope(args);
+        const std::vector<uint8_t> envelope = ReadSealed(kSealedDek, args.dekEnvelopeFile);
         std::array<uint8_t, hkdfguard::kTotalLen> payload{};
         std::optional<hkdfguard::delivery::PendingDelivery> pending;
         try {
             pending.emplace(hkdfguard::delivery::WrapFromEnvelope(service, envelope, payload));
         } catch (const hkdfguard::HkdfGuardError &e) {
-            if (e.code() == HKDFGUARD_ERR_KEK_NOT_FOUND) {
-                throw CliError(
-                    "the envelope was not accepted: no KEK is provisioned for service \"" + service + "\"; run `" +
-                    kProgramNameNarrow + " provision --service-name " + service + "` first; nothing was written");
-            }
-            throw CliError("the envelope was not accepted: " + DeliveryFailure(e) + "; nothing was written");
+            throw CliError(NotAccepted(kSealedDek, service, e));
         }
-        const std::string envelopeId = hkdfguard::delivery::Hex(pending->envelope_id());
-        const std::string signer = hkdfguard::delivery::Hex(pending->signer());
 
         const std::vector<uint8_t> wrapped(payload.begin(), payload.end());
-        if (args.force) {
-            ReplaceWrappedKeyFile(args.keyFilePath, wrapped, security);
-        } else {
-            WriteWrappedKeyFile(args.keyFilePath, wrapped, security);
-        }
+        // Dropping `pending` on a mismatch records nothing: the envelope may
+        // be delivered again.
+        const std::string fingerprint = ConfirmFingerprint(wrapped, args.fingerprint, service, "the DEK");
+        const std::string access = WriteKeyFile(target, wrapped);
+        CommitDelivery(*pending, "the wrapped key was written to " + target.path, kSealedDek);
 
-        try {
-            pending->Commit();
-        } catch (const hkdfguard::HkdfGuardError &e) {
-            throw CliError(
-                "the wrapped key was written to " + args.keyFilePath +
-                ", but the envelope was not recorded as accepted, so it could be delivered again until it expires: " +
-                DeliveryFailure(e));
-        }
-
-        const std::string access =
-            args.groupName ? "owner read/write + " + *args.groupName + " read-only" : std::string("owner read/write");
-        Printf(stdout, "wrapped key written to %s (%zu bytes, %s, service \"%s\")\n", args.keyFilePath.c_str(),
+        Printf(stdout, "wrapped key written to %s (%zu bytes, %s, service \"%s\")\n", target.path.c_str(),
                wrapped.size(), access.c_str(), service.c_str());
-        Printf(stdout, "delivered in envelope %s, signed by %s\n", envelopeId.c_str(), signer.c_str());
+        Printf(stdout, "%s\n", fingerprint.c_str());
+        Printf(stdout, "%s\n", DeliveredIn("envelope", *pending).c_str());
+    }
+
+    // MARK: - Run: protect
+
+    // `protect`: `wrap`, for a secret bound to a secret name. Written to a
+    // key file exactly as wrap writes one or, with --stdout, printed as
+    // base64 for the caller to store.
+    void RunProtect(ProtectArgs &args) {
+        const std::string service = DeliveryService(args.serviceName);
+        try {
+            hkdfguard::RequireSecretName(args.secretName.c_str());
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            throw CliError(std::string("--secret-name: ") + e.what());
+        }
+
+        // As in RunWrap: a plaintext secret, for a service the policy has
+        // opted into sealed ones only (DeliveryRequireSignedSecrets), is
+        // refused before it is read, a provider reached or a path looked at
+        // (event 2013).
+        if (!args.envelope()) {
+            bool allowed = false;
+            try {
+                allowed = hkdfguard::delivery::PlaintextSecretAllowed(service, args.secretName);
+            } catch (const hkdfguard::HkdfGuardError &e) {
+                throw CliError("the delivery policy could not be read: " + DeliveryFailure(e));
+            }
+            if (!allowed) {
+                throw CliError(
+                    "the policy requires signed secrets for service \"" + service +
+                    "\" (DeliveryRequireSignedSecrets): a plaintext secret is refused, and was not read. Deliver it "
+                    "sealed, with --secret-envelope-stdin or --secret-envelope-file <path> (" +
+                    StatusName(HKDFGUARD_ERR_SIGNED_DELIVERY_REQUIRED) + ")");
+            }
+        }
+
+        // Every check that needs nothing secret, first.
+        std::unique_ptr<const KeyFileTarget> target; // none: --stdout
+        if (args.keyFilePath) {
+            target = std::make_unique<const KeyFileTarget>(PrepareKeyFileTarget(
+                *args.keyFilePath, args.groupName, args.force, "--secret-file", args.secretFile));
+            RequireMayPersistKeyFiles();
+        }
+
+        std::vector<uint8_t> wrapped;
+        std::optional<hkdfguard::delivery::PendingDelivery> pending;
+        if (args.envelope()) {
+            const std::vector<uint8_t> sealed = ReadSealed(kSealedSecret, args.secretEnvelopeFile);
+            std::array<uint8_t, hkdfguard::kSecretTotalLen> payload{};
+            try {
+                pending.emplace(hkdfguard::delivery::WrapFromSealedSecret(service, args.secretName, sealed, payload));
+            } catch (const hkdfguard::HkdfGuardError &e) {
+                throw CliError(NotAccepted(kSealedSecret, service, e));
+            }
+            wrapped.assign(payload.begin(), payload.end());
+        } else {
+            // As in RunWrap: the plaintext lives only in `scratch`, wiped
+            // when this block ends.
+            InputScratch scratch(kSecretInput);
+            ReadInput(args.secretFile, scratch);
+            DecodeSecret(scratch, args.base64);
+            wrapped = WrapSecret(service, args.secretName, scratch.decoded(), scratch.decodedLen);
+        }
+
+        // Dropping `pending` on a failure from here on records nothing: the
+        // sealed secret may be delivered again.
+        const std::string fingerprint = ConfirmFingerprint(wrapped, args.fingerprint, service, "the secret");
+
+        if (target) {
+            const std::string access = WriteKeyFile(*target, wrapped);
+            if (pending) {
+                CommitDelivery(*pending, "the protected secret was written to " + target->path, kSealedSecret);
+            }
+            Printf(stdout, "protected secret written to %s (%zu bytes, %s, service \"%s\", secret \"%s\")\n",
+                   target->path.c_str(), wrapped.size(), access.c_str(), service.c_str(), args.secretName.c_str());
+            Printf(stdout, "%s\n", fingerprint.c_str());
+            if (pending) {
+                Printf(stdout, "%s\n", DeliveredIn("sealed secret", *pending).c_str());
+            }
+            return;
+        }
+
+        // stdout carries the payload alone, so it can be captured as is;
+        // everything else goes to stderr. WriteFile, checked: the payload is
+        // this command's whole product, so if it can't be written the sealed
+        // secret must not be recorded as delivered.
+        std::string text(hkdfguard::Base64EncodedLen(wrapped.size()), '\0');
+        hkdfguard::Base64Encode(wrapped, text.data());
+        text += "\n";
+        HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (out == nullptr || out == INVALID_HANDLE_VALUE) {
+            throw CliError("no stdout to write the protected secret to; nothing was stored");
+        }
+        WriteStdoutOnce(out, reinterpret_cast<const BYTE *>(text.data()), text.size(), "the protected secret");
+        if (pending) {
+            CommitDelivery(*pending, "the protected secret was written to standard output", kSealedSecret);
+        }
+        Printf(stderr,
+               "protected secret printed as base64 (%zu bytes wrapped, service \"%s\", secret \"%s\"). Store it where "
+               "only an administrator or a deployer can write: anyone who can replace it, and can wrap under this "
+               "service's KEK, can substitute a secret they know\n",
+               wrapped.size(), service.c_str(), args.secretName.c_str());
+        Printf(stderr, "%s\n", fingerprint.c_str());
+        if (pending) {
+            Printf(stderr, "%s\n", DeliveredIn("sealed secret", *pending).c_str());
+        }
     }
 
     // MARK: - Run: rewrap
@@ -4156,7 +4696,7 @@ namespace {
         {
             hkdfguard_nofollow::Handle leaf;
             DWORD err = 0;
-            if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, READ_CONTROL | FILE_READ_ATTRIBUTES,
+            if (!OpenExisting(chain.parent(), chain.leaf, READ_CONTROL | FILE_READ_ATTRIBUTES,
                                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
                                                   FILE_NON_DIRECTORY_FILE, nullptr, leaf, err)) {
                 throw CliError("failed to open " + path + ": " + FormatWin32Error(err));
@@ -4281,7 +4821,7 @@ namespace {
             const KeyFolderLock writers = LockKeyFolder(chain, path);
             {
                 hkdfguard_nofollow::Handle now_handle;
-                if (!hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+                if (!OpenExisting(chain.parent(), chain.leaf, FILE_READ_DATA | FILE_READ_ATTRIBUTES,
                                                       FILE_SHARE_READ, FILE_OPEN, FILE_NON_DIRECTORY_FILE, nullptr,
                                                       now_handle, err)) {
                     throw CliError("failed to open " + path + " again: " + FormatWin32Error(err));
@@ -4295,9 +4835,19 @@ namespace {
             }
 
             // Renamed relative to the folder's handle: the name is replaced
-            // in that folder, whatever its path now names.
-            const DWORD renameError =
-                hkdfguard::delivery::RenameThroughHandle(staged.get(), chain.parent(), chain.leaf, /*replace=*/true);
+            // in that folder, whatever its path now names. A reader that
+            // has the file open without sharing delete (hkdfguard_open_file,
+            // for a moment) makes the rename fail; retried briefly, as wrap
+            // --force does.
+            DWORD renameError = ERROR_SUCCESS;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                renameError = hkdfguard::delivery::RenameThroughHandle(staged.get(), chain.parent(), chain.leaf,
+                                                                       /*replace=*/true);
+                if (renameError != ERROR_ACCESS_DENIED && renameError != ERROR_SHARING_VIOLATION) {
+                    break;
+                }
+                Sleep(50);
+            }
             if (renameError != ERROR_SUCCESS) {
                 throw CliError("failed to replace " + path + ": " + FormatWin32Error(renameError));
             }
@@ -4522,17 +5072,17 @@ namespace {
     // Writes `len` bytes to stdout in one WriteFile, which has written all
     // of them or failed: a short or failed write (a closed pipe included) is
     // an error, never retried (section 15.5).
-    void WriteStdoutOnce(HANDLE out, const BYTE *data, size_t len) {
+    void WriteStdoutOnce(HANDLE out, const BYTE *data, size_t len, const char *what) {
         if (len == 0) {
             return;
         }
         DWORD written = 0;
         if (!WriteFile(out, data, static_cast<DWORD>(len), &written, nullptr)) {
-            throw CliError("could not write the plaintext to stdout: " + FormatWin32Error(GetLastError()));
+            throw CliError(std::string("could not write ") + what + " to stdout: " + FormatWin32Error(GetLastError()));
         }
         if (written != len) {
             throw CliError(
-                "could not write the plaintext to stdout: " + std::to_string(written) + " of " +
+                std::string("could not write ") + what + " to stdout: " + std::to_string(written) + " of " +
                 std::to_string(len) + " bytes written");
         }
     }
@@ -5024,7 +5574,7 @@ namespace {
         hkdfguard_nofollow::FolderChain chain = WalkToParent(FullPath(path), what);
         hkdfguard_nofollow::Handle existing;
         DWORD err = 0;
-        if (hkdfguard_nofollow::OpenRelative(chain.parent(), chain.leaf, FILE_READ_ATTRIBUTES,
+        if (OpenExisting(chain.parent(), chain.leaf, FILE_READ_ATTRIBUTES,
                                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN, 0,
                                              nullptr, existing, err) ||
             (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)) {
@@ -5170,6 +5720,62 @@ namespace {
         }
     }
 
+    // setup-key-dir: a folder for key files, created here with the right
+    // owner and permissions or not at all.
+    struct SetupKeyDirArgs {
+        std::string path;
+    };
+
+    ParseOutcome ParseSetupKeyDirArgs(int argc, char *argv[], SetupKeyDirArgs &out) {
+        std::optional<std::string> path;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                return ParseOutcome::Help;
+            }
+            if (arg == "--path") {
+                SetOnce(path, "--path", FlagValue(argc, argv, i, arg, "--path"));
+            } else {
+                throw CliError("unrecognized argument for `setup-key-dir`: " + ShownArgument(arg));
+            }
+        }
+        if (!path) throw CliError("setup-key-dir: missing required --path");
+        out.path = *path;
+        return ParseOutcome::Run;
+    }
+
+    void RunSetupKeyDir(SetupKeyDirArgs &args) {
+        const std::string what = "--path " + args.path;
+        const std::string path = TrimTrailingSeparators(args.path);
+        RequireExactPathNames(path, what);
+        RequireLocalDrivePath(path, what);
+        const std::string full = FullPath(path);
+        const std::optional<std::vector<BYTE>> deployers = hkdfguard::FindHkdfGuardDeployersSid();
+        std::vector<BYTE> group = deployers.value_or(std::vector<BYTE>());
+        try {
+            hkdfguard::delivery::CreateKeyDir(Utf8ToWide(full), group.empty() ? nullptr : group.data());
+        } catch (const hkdfguard::HkdfGuardError &e) {
+            throw CliError("the key folder was not created: " + DeliveryFailure(e));
+        }
+        // The writer lock, made now as Administrators rather than by the
+        // first deployer to need it, who would own it.
+        try {
+            const std::string inside = full + "\\key";
+            const hkdfguard_nofollow::FolderChain chain = WalkToParent(inside, what);
+            const KeyFolderLock made = LockKeyFolder(chain, inside);
+        } catch (const CliError &e) {
+            throw CliError(full + " was created, but its writer lock was not: " + e.message);
+        }
+        Printf(stdout, "%s: created\n", full.c_str());
+        if (!deployers) {
+            Printf(stderr, "note: this machine has no HkdfGuardDeployers group, so only administrators can write key "
+                           "files there\n");
+        } else if (hkdfguard::LoadSecurityModel() != hkdfguard::SecurityModel::Production) {
+            Printf(stderr, "note: under the developer security model HkdfGuardDeployers is not trusted in a key "
+                           "folder, so it was given no access; only administrators can write key files there\n");
+        }
+    }
+
     void RunDeliveryKey(DeliveryKeyArgs &args) {
         namespace delivery = hkdfguard::delivery;
         const std::string service = DeliveryService(args.serviceName);
@@ -5292,6 +5898,15 @@ namespace {
         } else {
             Printf(stdout, "%s\n", fingerprint.c_str());
         }
+        // Here the output is the trust anchor, and nothing authenticates the
+        // file it came from (ReadPublicFile checks no owner or DACL: a
+        // world-readable public key is normal). So the operator is told to
+        // check it against the value the pipeline gave out of band. On
+        // stderr, so stdout stays the fingerprint or command alone.
+        Printf(stderr,
+               "note: before pinning, compare this fingerprint with the one the pipeline's owner gave you "
+               "over a channel you trust; %s proves nothing by itself\n",
+               args.publicKey.c_str());
     }
 
     void RunSignerKey(SignerKeyArgs &args) {
@@ -5347,6 +5962,14 @@ namespace {
         if (!args.signKey) {
             RequireFreeOutput("--message-out", args.messageOut);
             RequireFreeOutput("--mu-out", args.muOut);
+            // Three different files: two outputs at one path would write the
+            // first and fail the second.
+            const std::string out = FullPath(args.out);
+            const std::string message = FullPath(args.messageOut);
+            const std::string mu = FullPath(args.muOut);
+            if (EqualsIgnoreCase(out, message) || EqualsIgnoreCase(out, mu) || EqualsIgnoreCase(message, mu)) {
+                throw CliError("seal-dek: --out, --message-out and --mu-out must be three different files");
+            }
         }
 
         // 1. The host's encapsulation key, pinned by its fingerprint.
@@ -5386,13 +6009,9 @@ namespace {
         try {
             // 3-4. The DEK, read and decoded as wrap --dek-* reads it, and
             // wiped as this block ends.
-            DekScratch scratch;
-            if (args.dekFile) {
-                ReadDekFile(*args.dekFile, scratch);
-            } else {
-                ReadDekBase64FromStdin(scratch);
-            }
-            DecodeDek(scratch);
+            InputScratch scratch(kDekInput);
+            ReadInput(args.dekFile, scratch);
+            DecodeBase64(scratch);
             scratch.WipeText();
             if (scratch.decodedLen != kDekLen) {
                 throw CliError("the DEK must decode to exactly " + std::to_string(kDekLen) + " bytes, got " +
@@ -5417,17 +6036,29 @@ namespace {
                                     ", sealed to delivery key " + HexString(args.toFingerprint) + ", expires in " +
                                     std::to_string(args.lifetimeSeconds) + " seconds";
 
-        WriteNewFile("--out", args.out, envelope, OutputAccess::OwnerOnly);
+        const hkdfguard_nofollow::Handle outFile = WriteNewFile("--out", args.out, envelope, OutputAccess::OwnerOnly);
         if (args.signKey) {
             Printf(stdout, "envelope written to %s (%zu bytes; %s)\n", args.out.c_str(), envelope.size(),
                    summary.c_str());
             return;
         }
-        // 6. For a signer outside this tool: M, and its mu.
+        // 6. For a signer outside this tool: M, and its mu. All three files
+        // or none: one that fails removes those written before it, so a
+        // rerun doesn't stop at "already exists".
         const std::vector<uint8_t> message = delivery::MessageOf(envelope);
         const std::array<uint8_t, delivery::kMuLen> mu = delivery::MuOf(envelope);
-        WriteNewFile("--message-out", args.messageOut, message, OutputAccess::OwnerOnly);
-        WriteNewFile("--mu-out", args.muOut, mu, OutputAccess::OwnerOnly);
+        hkdfguard_nofollow::Handle messageFile;
+        try {
+            messageFile = WriteNewFile("--message-out", args.messageOut, message, OutputAccess::OwnerOnly);
+            [[maybe_unused]] const hkdfguard_nofollow::Handle muFile =
+                WriteNewFile("--mu-out", args.muOut, mu, OutputAccess::OwnerOnly);
+        } catch (const CliError &e) {
+            if (messageFile.valid()) {
+                RemoveCreatedFile(messageFile, message.size());
+            }
+            RemoveCreatedFile(outFile, envelope.size());
+            throw CliError(e.message + "; nothing was written (the files written before it were removed)");
+        }
         Printf(stdout,
                "unsigned envelope written to %s (%zu bytes; %s)\n"
                "sign %s (the message), or %s (its 64-byte mu, for a signer that cannot take the message), with "
@@ -5488,7 +6119,22 @@ namespace {
 // above. Never defined in the tool's own build.
 #ifndef HKDFGUARD_CLI_NO_WMAIN
 int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): process entry point
-    // Before anything is read: this process holds a plaintext DEK (wrap) or
+    // First of all: every DLL loaded from now on - by this tool, or by a
+    // system component on its behalf (a key storage provider, netapi32,
+    // shell32) - comes from System32 alone, never from the current folder or
+    // PATH. This tool runs elevated and as SYSTEM, often from a folder other
+    // accounts can write, and the legacy search order would load a DLL
+    // planted there. HkdfGuard.dll, this tool's one import from its own
+    // folder, is already loaded (remediation CLI-7). The link flag
+    // /DEPENDENTLOADFLAG:0xA00 covers the static imports.
+    if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+        Printf(stderr, "error: the DLL search path could not be restricted to System32 (%lu); refusing to run\n",
+               GetLastError());
+        return 1;
+    }
+
+    // Before anything is read: this process holds a plaintext DEK (wrap), or
+    // a secret (protect) or
     // a decrypted secret (decrypt), so it
     // must not be dumpable, debuggable or injectable by other processes of
     // the same user - including through threads the key storage provider
@@ -5544,6 +6190,9 @@ int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): pr
     if (command == "wrap") {
         return Dispatch<WrapArgs>(argc, argv.data(), ParseWrapArgs, RunWrap);
     }
+    if (command == "protect") {
+        return Dispatch<ProtectArgs>(argc, argv.data(), ParseProtectArgs, RunProtect);
+    }
     if (command == "retire") {
         return Dispatch<RetireArgs>(argc, argv.data(), ParseRetireArgs, RunRetire);
     }
@@ -5573,6 +6222,9 @@ int wmain(int argc, wchar_t *wargv[]) { // NOLINT(misc-use-internal-linkage): pr
     }
     if (command == "setup-delivery-dirs") {
         return Dispatch<SetupDeliveryDirsArgs>(argc, argv.data(), ParseSetupDeliveryDirsArgs, RunSetupDeliveryDirs);
+    }
+    if (command == "setup-key-dir") {
+        return Dispatch<SetupKeyDirArgs>(argc, argv.data(), ParseSetupKeyDirArgs, RunSetupKeyDir);
     }
 
     Printf(stderr, "error: unknown subcommand %s: expected %s\n", ShownArgument(command).c_str(), kSubcommandList);
