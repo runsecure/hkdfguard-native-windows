@@ -3,7 +3,7 @@
 #
 #   uses: runsecure/hkdfguard-native-windows/.github/workflows/sign.yml@main
 #
-# Why a separate workflow (remediation REL-3): a tag push runs the
+# Why a separate workflow (remediation REL-3): a release runs the
 # release.yml of the tagged commit, which the tag's author controls. A check
 # that lives in that file can be deleted in that commit. This file is always
 # read from the default branch, whatever commit the tag is on, so its checks
@@ -102,7 +102,7 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
 
           [ "$REF" = "refs/tags/${TAG}" ] ||
-            fail "Sign runs only for a pushed tag; this run is for '${REF}'."
+            fail "Sign runs only on a tag; this run is for '${REF}'."
           [ -n "$DEFAULT_BRANCH" ] ||
             fail "The repository's default branch is unknown."
 

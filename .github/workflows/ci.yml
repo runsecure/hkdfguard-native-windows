@@ -27,7 +27,7 @@ concurrency:
 jobs:
   # Checks the workflows and every PowerShell script in seconds, before the
   # long Windows jobs, so a broken workflow or script syntax error fails
-  # early. It is also release.yml's only check before a tag is pushed.
+  # early. It is also release.yml's only check before a release is run.
   lint:
     runs-on: ubuntu-latest
     permissions:
