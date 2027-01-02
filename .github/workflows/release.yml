@@ -4,9 +4,12 @@
 # Signing, then publishes one versioned GitHub Release, giving consumers a
 # stable download URL rather than an ephemeral workflow artifact.
 #
-# Triggered by pushing a version tag (vX.Y.Z). Uses the repository's own
-# scripts/ rather than duplicating their logic. The jobs:
+# Started by hand, on a version tag (vX.Y.Z) that is already pushed; pushing
+# a tag releases nothing by itself. Uses the repository's own scripts/ rather
+# than duplicating their logic. The jobs:
 #
+#   check-ref  stops a run started on anything but a version tag, before the
+#            long builds. A convenience: sign.yml makes the check that counts.
 #   build    build.yml, the same reusable workflow ci.yml runs: per
 #            architecture, build, test, stage the UNSIGNED binaries. Holds no
 #            signing access at all.
@@ -30,7 +33,10 @@
 # To cut a release, from the default branch, with an SSH signing key listed
 # in .github/release-signers:
 #   git tag -s v0.9.1 -m "v0.9.1"; git push origin v0.9.1
+#   gh workflow run release.yml --ref v0.9.1
 # (git config gpg.format ssh; git config user.signingkey <path to the .pub>).
+# The last step can also be Actions > Release > Run workflow, choosing the tag
+# (not a branch) under "Use workflow from".
 # An unsigned, lightweight or otherwise-signed tag fails sign.yml's
 # tag-signature, and nothing is signed.
 # Any v0.x.y tag is published as a GitHub pre-release (pre-release testing);
@@ -47,10 +53,10 @@
 # See build.yml for the ARM64 runner-label caveat.
 name: Release
 
+# Manual only. The run's ref must be the release's tag: the build, sign.yml's
+# checks, the "release" environment and the attestation all go by it.
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_dispatch:
 
 # Least privilege by default; each job asks for exactly what it needs below.
 permissions:
@@ -67,9 +73,25 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-ref:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require a version tag
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ ! "$REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Run Release on a version tag, not '${REF}': gh workflow run release.yml --ref vX.Y.Z"
+            exit 1
+          fi
+
   # Build and test both architectures natively; uploads unsigned-win-x64
   # and unsigned-win-arm64. The same workflow ci.yml runs on every push.
   build:
+    needs: check-ref
     uses: ./.github/workflows/build.yml
     permissions:
       contents: read
